@@ -5,6 +5,8 @@
 
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::RECT;
+
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(80);
 pub const FALLBACK_REFRESH: Duration = Duration::from_secs(30);
 
@@ -27,6 +29,48 @@ pub fn is_pinned_tray_peer(automation_id: &str, class_name: &str, allow_classic:
         return class_name.contains("NotifyIcon");
     }
     allow_classic && class_name == "ToolbarWindow32" && !automation_id.contains("Chevron")
+}
+
+/// Most buttons one scan keeps (`PinnedTrayRead.cpp:81`).
+pub const MAX_TRAY_BUTTONS: usize = 512;
+
+fn rect_is_empty(r: &RECT) -> bool {
+    r.right <= r.left || r.bottom <= r.top
+}
+
+/// True when `inner` is non-empty and lies fully inside `outer` (`IntersectRect` + `EqualRect`).
+pub fn rect_contains(outer: &RECT, inner: &RECT) -> bool {
+    !rect_is_empty(inner)
+        && inner.left >= outer.left
+        && inner.top >= outer.top
+        && inner.right <= outer.right
+        && inner.bottom <= outer.bottom
+}
+
+/// Keeps a UIA button of the taskbar: right kind, on screen, and fully inside the taskbar root
+/// (`PinnedTrayRead.cpp:82-87`). Classic `ToolbarWindow32` buttons must also sit in `TrayNotifyWnd`.
+pub fn accept_tray_button(
+    automation_id: &str,
+    class_name: &str,
+    bounds: &RECT,
+    offscreen: bool,
+    root: &RECT,
+    root_offscreen: bool,
+    classic: Option<&RECT>,
+) -> bool {
+    let in_classic = classic.is_some_and(|c| rect_contains(c, bounds));
+    is_pinned_tray_peer(automation_id, class_name, in_classic)
+        && (root_offscreen || !offscreen)
+        && rect_contains(root, bounds)
+}
+
+/// Orders buttons along the taskbar: top-down when it is vertical, otherwise left-to-right.
+pub fn sort_by_taskbar_axis<T>(items: &mut [T], root: &RECT, bounds: impl Fn(&T) -> RECT) {
+    let vertical = root.bottom - root.top > root.right - root.left;
+    items.sort_by_key(|i| {
+        let b = bounds(i);
+        if vertical { b.top } else { b.left }
+    });
 }
 
 #[derive(Debug)]
@@ -53,6 +97,10 @@ impl Default for TrayMonitor {
 }
 
 impl TrayMonitor {
+    pub fn host_visible(&self) -> bool {
+        self.host_visible
+    }
+
     pub fn set_host_visible(&mut self, visible: bool, now: Instant) {
         if visible && !self.host_visible {
             // Reveal after hiding must refresh promptly without `Instant` underflow (`PinnedTray.cpp:142`).
@@ -111,6 +159,37 @@ impl TrayMonitor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT {
+        RECT { left: l, top: t, right: r, bottom: b }
+    }
+
+    #[test]
+    fn button_filter_and_axis_order() {
+        let root = rc(0, 0, 1000, 48);
+        let tray = rc(800, 0, 1000, 48);
+        let ok = |id, class, b: RECT, off, root_off, classic: Option<&RECT>| {
+            accept_tray_button(id, class, &b, off, &root, root_off, classic)
+        };
+        assert!(ok("SystemTrayIcon", "NotifyIconGenerated", rc(10, 4, 40, 44), false, false, None));
+        assert!(!ok("Start", "Button", rc(10, 4, 40, 44), false, false, None), "not a tray peer");
+        assert!(!ok("SystemTrayIcon", "NotifyIcon", rc(990, 4, 1020, 44), false, false, None), "sticks out of the root");
+        assert!(!ok("SystemTrayIcon", "NotifyIcon", rc(10, 10, 10, 40), false, false, None), "empty box");
+        assert!(!ok("SystemTrayIcon", "NotifyIcon", rc(10, 4, 40, 44), true, false, None), "button off-screen on a shown root");
+        assert!(ok("SystemTrayIcon", "NotifyIcon", rc(10, 4, 40, 44), true, true, None), "auto-hidden root keeps its pins");
+        // Classic toolbar buttons only count inside TrayNotifyWnd.
+        assert!(!ok("", "ToolbarWindow32", rc(10, 4, 40, 44), false, false, Some(&tray)));
+        assert!(ok("", "ToolbarWindow32", rc(810, 4, 840, 44), false, false, Some(&tray)));
+        assert!(!ok("", "ToolbarWindow32", rc(810, 4, 840, 44), false, false, None));
+
+        let mut v = [rc(50, 0, 60, 10), rc(10, 0, 20, 10), rc(30, 0, 40, 10)];
+        sort_by_taskbar_axis(&mut v, &root, |r| *r);
+        assert_eq!(v.map(|r| r.left), [10, 30, 50]);
+        let side = rc(0, 0, 48, 800);
+        let mut v = [rc(0, 90, 40, 120), rc(0, 10, 40, 40)];
+        sort_by_taskbar_axis(&mut v, &side, |r| *r);
+        assert_eq!(v.map(|r| r.top), [10, 90]);
+    }
 
     #[test]
     fn tray_monitor_stays_idle_when_hidden_and_coalesces_uia_bursts() {

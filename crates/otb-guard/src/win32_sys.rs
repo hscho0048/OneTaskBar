@@ -32,7 +32,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
     WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WS_EX_LAYERED, WS_EX_TRANSPARENT, WS_THICKFRAME,
 };
-use windows::core::{PCSTR, PCWSTR, PWSTR, w};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+use windows::Win32::UI::Accessibility::{CUIAutomation8, IUIAutomation, IUIAutomation2};
+use windows::core::{Interface, PCSTR, PCWSTR, PWSTR, w};
 
 use crate::lease::{AppBarLeaseEntry, GuardSystem, LeaseKind, WindowLeaseEntry};
 use crate::rules::WindowSignature;
@@ -322,6 +324,7 @@ impl GuardSystem for Win32GuardSystem {
                     .is_ok_and(|c| !c.is_invalid());
             let title_non_empty = GetWindowTextLengthW(hwnd) > 0;
             let covers_monitor = check_covers_monitor(hwnd);
+            let automation_id = shell_automation_id(hwnd, &class_name, &exe_name);
 
             Some((
                 pid,
@@ -336,7 +339,7 @@ impl GuardSystem for Win32GuardSystem {
                     band,
                     has_desktop_xaml_child,
                     has_direct_ui_child,
-                    automation_id: String::new(),
+                    automation_id,
                     title_non_empty,
                     covers_monitor,
                 },
@@ -553,6 +556,45 @@ where
         let _ = CloseHandle(proc_h);
         ok.then_some(code)
     }
+}
+
+thread_local! {
+    static AUTOMATION: RefCell<Option<IUIAutomation>> = const { RefCell::new(None) };
+}
+
+/// `AutomationId` of a shell flyout host (`NotificationCenter`, `ControlCenter`, ...) so the rules can tell it from a
+/// fullscreen app. Only `Windows.UI.Core.CoreWindow` of the shell hosts is asked, with short UIA timeouts so a hung
+/// shell process cannot hang the guard.
+fn shell_automation_id(hwnd: HWND, class_name: &str, exe_name: &str) -> String {
+    let shell_host = exe_name.eq_ignore_ascii_case("ShellExperienceHost.exe") || exe_name.eq_ignore_ascii_case("ShellHost.exe");
+    if class_name != "Windows.UI.Core.CoreWindow" || !shell_host {
+        return String::new();
+    }
+    AUTOMATION.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            // SAFETY: MTA init for this thread (an existing STA is fine too); never uninitialised, the guard thread lives as long as the process.
+            let automation = unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                CoCreateInstance::<_, IUIAutomation>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()
+            };
+            if let Some(limits) = automation.as_ref().and_then(|a| a.cast::<IUIAutomation2>().ok()) {
+                // SAFETY: plain timeout setters.
+                unsafe {
+                    let _ = limits.SetConnectionTimeout(500);
+                    let _ = limits.SetTransactionTimeout(500);
+                }
+            }
+            *slot = automation;
+        }
+        let Some(automation) = slot.as_ref() else {
+            return String::new();
+        };
+        // SAFETY: UIA read on a live window; a failure yields an empty id.
+        unsafe { automation.ElementFromHandle(hwnd).and_then(|e| e.CurrentAutomationId()) }
+            .map(|b| b.to_string())
+            .unwrap_or_default()
+    })
 }
 
 static CHORD_TARGET_PID: AtomicU32 = AtomicU32::new(0);

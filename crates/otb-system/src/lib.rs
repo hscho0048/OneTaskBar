@@ -5,6 +5,7 @@ pub mod brightness;
 pub mod buds_watcher;
 pub mod dnd;
 pub mod pinned_tray;
+pub mod pinned_tray_uia;
 pub mod software_update;
 pub mod sound_file;
 pub mod sqlite_snapshot;
@@ -27,6 +28,7 @@ pub use dnd::{
     DndBackend, DndCommand, DndService, DndState, FakeDndBackend, NullWin32DndBackend,
     PRIORITY_ONLY_PROFILE, evaluate_quiet_hours_profiles,
 };
+pub use pinned_tray_uia::{PINNED_TRAY_CHANGED, PinnedTrayCounters, PinnedTrayItem, PinnedTraySource};
 pub use pinned_tray::{
     DEFAULT_DEBOUNCE, FALLBACK_REFRESH, TrayMonitor, is_overflow_chevron, is_pinned_tray_peer,
 };
