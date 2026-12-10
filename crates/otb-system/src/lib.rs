@@ -8,6 +8,7 @@ pub mod pinned_tray;
 pub mod software_update;
 pub mod sound_file;
 pub mod sqlite_snapshot;
+pub mod tray_pixels;
 pub mod wifi;
 
 pub use audio::{
@@ -37,6 +38,7 @@ pub use sound_file::{SoundPlayer, is_valid_sound_path, play_chosen_sound, play_s
 pub use sqlite_snapshot::{
     DEFAULT_MAX_SNAPSHOT_BYTES, SqliteRow, SqliteSnapshot, SqliteSnapshotError, WinsqliteLib,
 };
+pub use tray_pixels::{FrameCapture, PixelFrame, TrayIconImage};
 pub use wifi::{
     FakeWifiBackend, WifiAuthKind, WifiBackend, WifiCommand, WifiConnectRequest, WifiNetwork,
     WifiProfileError, WifiService, WifiState, Win32WifiBackend, build_wlan_profile_xml,
