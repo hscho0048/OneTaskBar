@@ -296,6 +296,7 @@ dependencies = [
  "otb-theme",
  "otb-widgets",
  "otb-winrt",
+ "windows",
 ]
 
 [[package]]
@@ -358,6 +359,10 @@ version = "10.0.2"
 dependencies = [
  "otb-core",
  "otb-gfx",
+ "parking_lot",
+ "windows",
+ "windows-core",
+ "windows-numerics",
 ]
 
 [[package]]
@@ -368,6 +373,10 @@ dependencies = [
  "otb-gfx",
  "otb-i18n",
  "otb-theme",
+ "parking_lot",
+ "windows",
+ "windows-core",
+ "windows-numerics",
 ]
 
 [[package]]

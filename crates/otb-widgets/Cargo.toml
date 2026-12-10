@@ -13,3 +13,7 @@ otb-core = { path = "../otb-core" }
 otb-i18n = { path = "../otb-i18n" }
 otb-gfx = { path = "../otb-gfx" }
 otb-theme = { path = "../otb-theme" }
+parking_lot.workspace = true
+windows.workspace = true
+windows-core.workspace = true
+windows-numerics.workspace = true
