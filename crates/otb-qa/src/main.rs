@@ -1,5 +1,6 @@
 //! Dedicated integration tests, probes, and visual QA runner (excluded from production).
 
+mod dock_preview;
 mod guard_verify;
 
 use std::path::{Path, PathBuf};
@@ -24,6 +25,7 @@ const SHEET_HEIGHT: u32 = 640;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
+        Some("dock-preview") => std::process::exit(dock_preview::run(&args[2..])),
         Some("guard-verify") => std::process::exit(guard_verify::run(&args[2..])),
         Some("phase1-samples") => {
             let mut out_dir = PathBuf::from(".qa-data/phase1");

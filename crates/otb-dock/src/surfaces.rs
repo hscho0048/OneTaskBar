@@ -1,0 +1,189 @@
+//! The dock's three glass pieces (start, apps, status) as composition surfaces: placement from a [`DockLayout`],
+//! glass outline and plate drawing (`native/src/dock/Dock.cpp:279-386`, `Dock::DrawStart/DrawApps/DrawStatus` plates).
+//! Icons, text and motion are drawn on top of these plates by later slices.
+
+use otb_core::{Color, Rect};
+use otb_gfx::{GraphicsDevice, Surface, WinComp};
+use otb_theme::{
+    CornerShape, DrawCtx, GeometryCache, PaintCache, ThemeStyle, build_contour, draw_glass_plate, to_d2d_color,
+};
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct2D::ID2D1Geometry;
+use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::core::{Interface, Result as WinResult};
+
+use crate::layout::{DockLayout, HEIGHT, START_SIZE};
+
+/// Where the dock sits on its monitor (pixels) and the user's vertical spacing (DIPs).
+#[derive(Debug, Clone, Copy)]
+pub struct DockMetrics {
+    pub monitor: RECT,
+    pub work: RECT,
+    /// Replace mode reserves the band itself and floats from the monitor edge; preview mode floats above the taskbar.
+    pub replace: bool,
+    pub at_top: bool,
+    pub spacing: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Piece {
+    Start,
+    Apps,
+    Status,
+}
+
+pub struct DockSurfaces {
+    start: Surface,
+    apps: Surface,
+    status: Surface,
+    geom_cache: GeometryCache,
+    paint_cache: PaintCache,
+    style: ThemeStyle,
+}
+
+impl DockSurfaces {
+    pub fn new(comp: &WinComp, style: ThemeStyle) -> WinResult<Self> {
+        let make = |title: &str| -> WinResult<Surface> {
+            let mut s = Surface::new(comp, title, false, true)?;
+            s.set_dock_glass(true);
+            Ok(s)
+        };
+        Ok(Self {
+            start: make("One TaskBar \u{b7} start")?,
+            apps: make("One TaskBar \u{b7} apps")?,
+            status: make("One TaskBar \u{b7} status")?,
+            geom_cache: GeometryCache::new(16),
+            paint_cache: PaintCache::new(16, 8),
+            style,
+        })
+    }
+
+    pub fn surface(&self, piece: Piece) -> &Surface {
+        match piece {
+            Piece::Start => &self.start,
+            Piece::Apps => &self.apps,
+            Piece::Status => &self.status,
+        }
+    }
+
+    /// Pixel box of each piece for `layout` on `metrics` at `scale` (`px(dip)` = monitor left + round(dip*scale)).
+    pub fn boxes(layout: &DockLayout, metrics: &DockMetrics, scale: f32) -> [(Piece, RECT); 3] {
+        let px = |dip: f32| metrics.monitor.left + (dip * scale + 0.5) as i32;
+        let height = (HEIGHT * scale + 0.5) as i32;
+        let gap = (metrics.spacing * scale) as i32;
+        let top = if metrics.at_top {
+            (if metrics.replace { metrics.monitor.top } else { metrics.work.top }) + gap
+        } else {
+            (if metrics.replace { metrics.monitor.bottom } else { metrics.work.bottom }) - gap - height
+        };
+        let start_size = (START_SIZE * scale + 0.5) as i32;
+        let start_top = top + (2.0 * scale + 0.5) as i32;
+        let rect = |left: i32, top: i32, w: i32, h: i32| RECT { left, top, right: left + w, bottom: top + h };
+        [
+            (Piece::Start, rect(px(layout.start_x), start_top, start_size, start_size)),
+            (Piece::Apps, rect(px(layout.apps_x), top, (layout.apps_width * scale + 0.5) as i32, height)),
+            (Piece::Status, rect(px(layout.status_x), top, (layout.status_width * scale + 0.5) as i32, height)),
+        ]
+    }
+
+    /// Places, shapes, draws and shows the three pieces; returns their window rectangles in pixels.
+    pub fn show(
+        &mut self,
+        comp: &mut WinComp,
+        device: &GraphicsDevice,
+        monitor: HMONITOR,
+        metrics: &DockMetrics,
+        layout: &DockLayout,
+    ) -> WinResult<[(Piece, RECT); 3]> {
+        for piece in [&mut self.start, &mut self.apps, &mut self.status] {
+            piece.use_monitor_dpi(monitor);
+        }
+        let scale = self.apps.scale();
+        let boxes = Self::boxes(layout, metrics, scale);
+        for (piece, rect) in boxes {
+            let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+            let (w_dip, h_dip) = (w as f32 / scale, h as f32 / scale);
+            let shape = if piece == Piece::Start { CornerShape::Circle } else { CornerShape::Pill };
+            let style = self.style;
+            let Self { start, apps, status, geom_cache, paint_cache, .. } = self;
+            let surface = match piece {
+                Piece::Start => start,
+                Piece::Apps => apps,
+                Piece::Status => status,
+            };
+            surface.place(comp, rect.left, rect.top, w, h)?;
+            let bounds = Rect::from_xywh(0.0, 0.0, w_dip, h_dip);
+            let contour = build_contour(bounds, shape);
+            if let Ok(path) = contour.to_d2d_geometry(device.d2d_factory())
+                && let Ok(geometry) = path.cast::<ID2D1Geometry>()
+            {
+                let _ = surface.set_glass_outline(comp, device, &geometry);
+            }
+            surface.set_input_area(bounds);
+            let (factory, generation) = (device.d2d_factory(), device.generation());
+            surface.draw(comp, |ctx| {
+                // SAFETY: valid device context scaled to DIPs by `Surface::draw`.
+                unsafe { ctx.Clear(Some(&to_d2d_color(Color::from_rgba8(0, 0, 0, 0)))) };
+                let mut dc = DrawCtx { ctx, factory, geom_cache, paint_cache, generation };
+                let _ = draw_glass_plate(&mut dc, style, bounds, shape, true);
+            })?;
+            surface.set_plate_opacity(1.0);
+            surface.set_backdrop_opacity(1.0);
+            surface.show(comp)?;
+        }
+        Ok(boxes)
+    }
+
+    pub fn hide(&mut self) {
+        self.start.hide();
+        self.apps.hide();
+        self.status.hide();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::{ClockMode, DockInputs, PowerSlot};
+
+    #[test]
+    fn boxes_sit_on_the_work_area_bottom_and_scale_with_dpi() {
+        let inputs = DockInputs {
+            screen_width: 1440.0,
+            edge_gap: 12.0,
+            start_gap: 12.0,
+            search_button: true,
+            desktops_button: true,
+            apps_left: false,
+            unpinned: vec![false; 4],
+            forced_capacity: None,
+            media_space: 0.0,
+            media_inside: 0.0,
+            duo_status: false,
+            power: PowerSlot::Battery,
+            clock_mode: ClockMode::Both,
+            clock_widest: 90.0,
+            input_width: 0.0,
+            desktop_strip: false,
+            extras: 0,
+        };
+        let layout = DockLayout::compute(&inputs, |_, _| 0.0);
+        let monitor = RECT { left: 100, top: 0, right: 1540, bottom: 960 };
+        let work = RECT { left: 100, top: 0, right: 1540, bottom: 920 };
+        let m = DockMetrics { monitor, work, replace: false, at_top: false, spacing: 12.0 };
+        let boxes = DockSurfaces::boxes(&layout, &m, 1.0);
+        let apps = boxes[1].1;
+        assert_eq!((apps.bottom, apps.bottom - apps.top), (920 - 12, 44));
+        let start = boxes[0].1;
+        assert_eq!((start.top, start.right - start.left), (apps.top + 2, 40));
+        assert_eq!(start.left, 100 + layout.start_x.round() as i32);
+        // Replace mode floats from the monitor edge; 2x DPI doubles every pixel size.
+        let m2 = DockMetrics { replace: true, ..m };
+        let boxes2 = DockSurfaces::boxes(&layout, &m2, 2.0);
+        assert_eq!(boxes2[1].1.bottom, 960 - 24);
+        assert_eq!(boxes2[1].1.bottom - boxes2[1].1.top, 88);
+        // At the top the dock hangs below the edge.
+        let m3 = DockMetrics { at_top: true, ..m };
+        assert_eq!(DockSurfaces::boxes(&layout, &m3, 1.0)[1].1.top, 12);
+    }
+}
