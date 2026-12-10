@@ -9,6 +9,7 @@ pub mod pill_slider;
 pub mod scroll_view;
 pub mod text;
 pub mod text_field;
+pub mod text_field_host;
 pub mod touch_bridge;
 pub mod touch_input;
 

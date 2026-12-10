@@ -28,6 +28,8 @@ pub struct TextField {
     masked: bool,
     weight: u32,
     blink_start_ms: u64,
+    /// High surrogate waiting for its low half from a following `WM_CHAR`.
+    pending_high: Option<u16>,
     pub caret_point: Point,
     pub caret_height: f32,
     pub draw_scale: f32,
@@ -51,6 +53,7 @@ impl TextField {
             masked: false,
             weight: 400,
             blink_start_ms: 0,
+            pending_high: None,
             caret_point: Point::default(),
             caret_height: 16.0,
             draw_scale: 1.0,
@@ -264,6 +267,42 @@ impl TextField {
         self.blink_start_ms = now_ms;
     }
 
+    /// Drops an in-flight IME composition (`WM_IME_ENDCOMPOSITION`). Returns `true` if one existed.
+    pub fn clear_composition(&mut self, now_ms: u64) -> bool {
+        let had = !self.composition.is_empty();
+        self.composition.clear();
+        if had {
+            self.blink_start_ms = now_ms;
+        }
+        had
+    }
+
+    /// Inserts clipboard text as one line: CR/LF become spaces (`TextField.cpp:96-109`).
+    pub fn paste(&mut self, raw: &str, now_ms: u64) {
+        let line: String = raw.chars().map(|c| if c == '\r' || c == '\n' { ' ' } else { c }).collect();
+        self.insert(&line, now_ms);
+    }
+
+    /// Feeds one `WM_CHAR` UTF-16 unit, pairing surrogates so astral characters (emoji) arrive whole.
+    pub fn insert_utf16_unit(&mut self, unit: u16, now_ms: u64) {
+        let ch = if (0xD800..0xDC00).contains(&unit) {
+            self.pending_high = Some(unit);
+            return;
+        } else if (0xDC00..0xE000).contains(&unit) {
+            let Some(high) = self.pending_high.take() else {
+                return;
+            };
+            char::decode_utf16([high, unit]).next().and_then(Result::ok)
+        } else {
+            self.pending_high = None;
+            char::from_u32(u32::from(unit))
+        };
+        if let Some(c) = ch {
+            let mut buf = [0u8; 4];
+            self.insert(c.encode_utf8(&mut buf), now_ms);
+        }
+    }
+
     pub fn update_ime(&mut self, result_str: Option<&str>, comp_str: Option<&str>, now_ms: u64) {
         if let Some(res) = result_str {
             self.composition.clear();
@@ -475,6 +514,24 @@ fn char_to_byte_index(s: &str, char_idx: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paste_flattens_lines_and_wm_char_pairs_surrogates() {
+        let mut f = TextField::new(50);
+        f.paste("a\r\nb\nc", 0);
+        assert_eq!(f.committed(), "a  b c");
+        f.clear(0);
+        let units: Vec<u16> = "x😀".encode_utf16().collect();
+        for u in units {
+            f.insert_utf16_unit(u, 0);
+        }
+        assert_eq!(f.committed(), "x😀");
+        f.insert_utf16_unit(0xDC00, 0); // orphan low surrogate is dropped
+        assert_eq!(f.committed(), "x😀");
+        f.update_ime(None, Some("한"), 0);
+        assert!(f.clear_composition(1));
+        assert!(!f.clear_composition(2));
+    }
 
     #[test]
     fn handles_korean_ime_composition_selection_and_password_masking() {
