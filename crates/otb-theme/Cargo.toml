@@ -11,3 +11,7 @@ workspace = true
 [dependencies]
 otb-core = { path = "../otb-core" }
 otb-gfx = { path = "../otb-gfx" }
+parking_lot.workspace = true
+windows.workspace = true
+windows-core.workspace = true
+windows-numerics.workspace = true
