@@ -3,12 +3,14 @@ name = "otb-shell"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Shell windows, icon LRU, quick-xml package logo, virtual desktops, admin IPC client"
+description = "Shell windows, icon LRU, quick-xml package logo, virtual desktops, Win32 locale/date formatting, admin IPC client"
 
 [lints]
 workspace = true
 
 [dependencies]
 otb-core = { path = "../otb-core" }
-otb-storage = { path = "../otb-storage" }
+otb-i18n = { path = "../otb-i18n" }
 otb-search = { path = "../otb-search" }
+otb-storage = { path = "../otb-storage" }
+windows.workspace = true

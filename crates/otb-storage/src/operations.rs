@@ -219,14 +219,23 @@ impl DataStore {
         if app.key.is_empty() {
             return Err(OtbError::InvalidInput("empty app key".into()));
         }
-        if pinned && self.is_start_pinned(&app.key)? {
-            return Ok(true);
-        }
         self.edit_json_value(
             "start-pins.json",
             || Value::Array(Vec::new()),
             |val| {
                 let nodes: Vec<StartNode> = serde_json::from_value(val.clone())?;
+                let already_pinned = nodes.iter().any(|n| {
+                    same_key(&n.key, &app.key)
+                        || n.children
+                            .as_ref()
+                            .is_some_and(|cs| cs.iter().any(|c| same_key(&c.key, &app.key)))
+                });
+                if pinned && already_pinned {
+                    return Ok(false);
+                }
+                if !pinned && !already_pinned {
+                    return Ok(false);
+                }
                 let mut next = Vec::with_capacity(nodes.len());
                 let mut leaves = 0usize;
                 for mut node in nodes {
@@ -805,5 +814,29 @@ mod tests {
             store.load_native_lines("badge-seen.txt").unwrap(),
             vec!["app1\t2"]
         );
+    }
+
+    #[test]
+    fn set_start_pinned_checks_existing_inside_lock_and_skips_redundant_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DataStore::with_dirs(dir.path().join("Data"), dir.path().join("Native"));
+        let app = PinRow {
+            key: "App.Alpha".into(),
+            name: Some("Alpha".into()),
+            ..Default::default()
+        };
+        assert!(store.set_start_pinned(&app, true).unwrap());
+        let before_bytes = std::fs::read(store.path_for("start-pins.json")).unwrap();
+
+        // Already pinned -> returns Ok(false) and does not rewrite file.
+        assert!(!store.set_start_pinned(&app, true).unwrap());
+        assert_eq!(
+            std::fs::read(store.path_for("start-pins.json")).unwrap(),
+            before_bytes
+        );
+
+        // Unpin works, and unpinning again skips write.
+        assert!(store.set_start_pinned(&app, false).unwrap());
+        assert!(!store.set_start_pinned(&app, false).unwrap());
     }
 }

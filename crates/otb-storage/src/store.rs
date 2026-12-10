@@ -1,6 +1,4 @@
-use std::collections::hash_map::DefaultHasher;
 use std::fs::{self, File};
-use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,7 +6,7 @@ use std::time::Duration;
 
 use otb_core::text::to_wide_null;
 use otb_core::{OtbError, Result, Settings};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -21,8 +19,8 @@ use windows::Win32::Storage::FileSystem::{
     MoveFileExW, REPLACE_FILE_FLAGS, ReplaceFileW,
 };
 use windows::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcessId, INFINITE, OpenMutexW, ReleaseMutex, SYNCHRONIZATION_ACCESS_RIGHTS,
-    WaitForSingleObject,
+    CreateMutexW, GetCurrentProcessId, INFINITE, OpenMutexW, ReleaseMutex,
+    SYNCHRONIZATION_ACCESS_RIGHTS, WaitForSingleObject,
 };
 use windows::core::PCWSTR;
 
@@ -32,12 +30,51 @@ static PROCESS_LOCK: Mutex<()> = Mutex::new(());
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const CSHARP_MUTEX_NAME: &str = "Local\\OneTaskBar.Desktop";
+const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_64_PRIME: u64 = 0x0100_0000_01b3;
+const FACILITY_WIN32: u32 = 7;
+
+/// Deterministic 64-bit FNV-1a hash (stable across processes and Rust versions).
+pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = FNV1A_64_OFFSET_BASIS;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(FNV1A_64_PRIME);
+    }
+    hash
+}
+
+fn mutex_name_for_root(root: &Path) -> String {
+    let normalized = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let lowered = normalized.to_string_lossy().to_lowercase();
+    format!(
+        "Local\\OneTaskBar.DataStore.{:016x}",
+        fnv1a_64(lowered.as_bytes())
+    )
+}
+
+/// Extracts the Win32 error code from an `HRESULT` only when its facility is `FACILITY_WIN32` (7).
+pub(crate) fn win32_error_from_hresult(hresult: i32) -> Option<u32> {
+    let raw = hresult as u32;
+    let facility = (raw >> 16) & 0x1FFF;
+    if facility == FACILITY_WIN32 {
+        Some(raw & 0xFFFF)
+    } else {
+        None
+    }
+}
 
 /// Returns `true` when the legacy C# `OneTaskBar.exe` process holds its desktop mutex.
 pub fn csharp_running() -> bool {
     let name = to_wide_null(CSHARP_MUTEX_NAME);
     // SAFETY: `name` is a valid NUL-terminated UTF-16 string.
-    let handle = unsafe { OpenMutexW(SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000), false, PCWSTR(name.as_ptr())) };
+    let handle = unsafe {
+        OpenMutexW(
+            SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000),
+            false,
+            PCWSTR(name.as_ptr()),
+        )
+    };
     match handle {
         Ok(h) => {
             // SAFETY: `h` was returned by `OpenMutexW` and is closed once here.
@@ -59,17 +96,33 @@ struct ProcessMutexGuard {
 
 impl ProcessMutexGuard {
     fn acquire(root: &Path) -> Self {
-        let mut hasher = DefaultHasher::new();
-        root.to_string_lossy().to_ascii_lowercase().hash(&mut hasher);
-        let mutex_name = to_wide_null(&format!("Local\\OneTaskBar.DataStore.{:016x}", hasher.finish()));
-        // SAFETY: `mutex_name` is NUL-terminated UTF-16; if `CreateMutexW` succeeds we wait on it and
+        let name = mutex_name_for_root(root);
+        Self::acquire_named(&name)
+    }
+
+    fn acquire_named(mutex_name: &str) -> Self {
+        let mutex_wide = to_wide_null(mutex_name);
+        // SAFETY: `mutex_wide` is NUL-terminated UTF-16; if `CreateMutexW` succeeds we wait on it and
         // release + close it in `Drop`.
         unsafe {
-            let Ok(handle) = CreateMutexW(None, false, PCWSTR(mutex_name.as_ptr())) else {
-                return Self { handle: None };
+            let handle = match CreateMutexW(None, false, PCWSTR(mutex_wide.as_ptr())) {
+                Ok(h) => h,
+                Err(err) => {
+                    tracing::warn!(
+                        mutex = mutex_name,
+                        error = %err,
+                        "failed to create DataStore cross-process mutex; continuing with in-process lock only"
+                    );
+                    return Self { handle: None };
+                }
             };
             let wait = WaitForSingleObject(handle, INFINITE);
             if wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED {
+                tracing::warn!(
+                    mutex = mutex_name,
+                    wait_code = wait.0,
+                    "unexpected WaitForSingleObject result on DataStore mutex"
+                );
                 let _ = CloseHandle(handle);
                 return Self { handle: None };
             }
@@ -139,6 +192,12 @@ impl DataStore {
         self.native_dir.join(name)
     }
 
+    fn acquire_rmw_locks(&self) -> (MutexGuard<'static, ()>, ProcessMutexGuard) {
+        let in_proc = PROCESS_LOCK.lock();
+        let cross_proc = ProcessMutexGuard::acquire(&self.data_dir);
+        (in_proc, cross_proc)
+    }
+
     /// Reads and parses a JSON file in `data_dir`. Returns `Ok(None)` when absent; errors on invalid JSON.
     pub fn load_value(&self, name: &str) -> Result<Option<Value>> {
         let path = self.path_for(name);
@@ -174,8 +233,12 @@ impl DataStore {
     }
 
     pub fn save_json<T: Serialize + ?Sized>(&self, name: &str, value: &T) -> Result<()> {
+        if !self.writable() {
+            return Err(OtbError::CSharpRunning);
+        }
+        let _locks = self.acquire_rmw_locks();
         let serialized = serde_json::to_vec(value)?;
-        self.save_bytes_at(&self.path_for(name), &serialized, true)
+        self.save_bytes_at(&self.path_for(name), &serialized, false)
     }
 
     /// Atomically reads, mutates, and writes a JSON file under both in-process and cross-process locks.
@@ -188,8 +251,7 @@ impl DataStore {
         if !self.writable() {
             return Err(OtbError::CSharpRunning);
         }
-        let _in_proc = PROCESS_LOCK.lock();
-        let _cross_proc = ProcessMutexGuard::acquire(&self.data_dir);
+        let _locks = self.acquire_rmw_locks();
 
         let mut current = match self.load_value(name)? {
             Some(v) => v,
@@ -199,15 +261,12 @@ impl DataStore {
             return Ok(false);
         }
         let serialized = serde_json::to_vec(&current)?;
-        self.save_bytes_at(&self.path_for(name), &serialized, true)?;
+        self.save_bytes_at(&self.path_for(name), &serialized, false)?;
         Ok(true)
     }
 
     /// Atomically updates `settings.json` in place, preserving every existing key and `null`.
-    pub fn edit_settings_map(
-        &self,
-        mutate: impl FnOnce(&mut Map<String, Value>),
-    ) -> Result<()> {
+    pub fn edit_settings_map(&self, mutate: impl FnOnce(&mut Map<String, Value>)) -> Result<()> {
         self.edit_json_value(
             "settings.json",
             || Value::Object(Map::new()),
@@ -223,6 +282,7 @@ impl DataStore {
     }
 
     /// Atomically writes `bytes` to `target` using a temp file + `sync_all()` + `ReplaceFileW`.
+    /// Callers must hold any required RMW locks; this function does not acquire locks to avoid re-entrancy.
     pub fn save_bytes_at(&self, target: &Path, bytes: &[u8], check_csharp: bool) -> Result<()> {
         if check_csharp && !self.writable() {
             return Err(OtbError::CSharpRunning);
@@ -257,7 +317,8 @@ impl DataStore {
 
         for attempt in 0..4u32 {
             // SAFETY: `target_w` is NUL-terminated UTF-16.
-            let exists = unsafe { GetFileAttributesW(PCWSTR(target_w.as_ptr())) } != INVALID_FILE_ATTRIBUTES;
+            let exists = unsafe { GetFileAttributesW(PCWSTR(target_w.as_ptr())) }
+                != INVALID_FILE_ATTRIBUTES;
             let res = if exists {
                 // SAFETY: all three paths are valid NUL-terminated UTF-16 buffers.
                 unsafe {
@@ -287,12 +348,13 @@ impl DataStore {
                     break;
                 }
                 Err(err) => {
-                    let code = err.code().0 as u32 & 0xFFFF;
+                    let retryable = win32_error_from_hresult(err.code().0).is_some_and(|code| {
+                        code == ERROR_SHARING_VIOLATION.0
+                            || code == ERROR_ACCESS_DENIED.0
+                            || code == ERROR_LOCK_VIOLATION.0
+                            || code == ERROR_UNABLE_TO_REMOVE_REPLACED.0
+                    });
                     last_err = Some(err);
-                    let retryable = code == ERROR_SHARING_VIOLATION.0
-                        || code == ERROR_ACCESS_DENIED.0
-                        || code == ERROR_LOCK_VIOLATION.0
-                        || code == ERROR_UNABLE_TO_REMOVE_REPLACED.0;
                     if attempt == 3 || !retryable {
                         break;
                     }
@@ -345,13 +407,71 @@ impl DataStore {
             .collect())
     }
 
-    /// Atomically writes UTF-8 lines to `native_dir/<name>`.
+    /// Atomically writes UTF-8 lines to `native_dir/<name>` under the RMW lock.
     pub fn save_native_lines(&self, name: &str, lines: &[String]) -> Result<()> {
+        let _locks = self.acquire_rmw_locks();
         let mut out = String::new();
         for line in lines {
             out.push_str(line);
             out.push('\n');
         }
         self.save_bytes_at(&self.native_path_for(name), out.as_bytes(), false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fnv1a_64_matches_known_reference_vectors() {
+        assert_eq!(fnv1a_64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a_64(b"foobar"), 0x8594_4171_f739_67e8);
+        assert_eq!(
+            fnv1a_64(b"c:\\users\\test\\onetaskbar\\data"),
+            0xf5d4_e208_8e4a_5f96
+        );
+        assert_eq!(
+            mutex_name_for_root(Path::new("C:\\NonExistent_OTB_Path\\Data")),
+            format!(
+                "Local\\OneTaskBar.DataStore.{:016x}",
+                fnv1a_64(b"c:\\nonexistent_otb_path\\data")
+            )
+        );
+    }
+
+    #[test]
+    fn win32_error_extraction_checks_facility_win32() {
+        // FACILITY_WIN32 (7): ERROR_SHARING_VIOLATION (32) = 0x80070020
+        assert_eq!(win32_error_from_hresult(0x8007_0020u32 as i32), Some(32));
+        // FACILITY_NULL (0): E_FAIL = 0x80004005 (not a Win32 error)
+        assert_eq!(win32_error_from_hresult(0x8000_4005u32 as i32), None);
+        // FACILITY_ITF (4): 0x80040020 has lower 16 bits == 32, must NOT be treated as ERROR_SHARING_VIOLATION
+        assert_eq!(win32_error_from_hresult(0x8004_0020u32 as i32), None);
+    }
+
+    #[test]
+    fn mutex_acquire_failure_returns_none_without_panicking() {
+        // Backslashes after `Local\` are invalid in Win32 object names, forcing `CreateMutexW` to fail.
+        let invalid = "Local\\OneTaskBar\\Invalid\\Subpath";
+        let guard = ProcessMutexGuard::acquire_named(invalid);
+        assert!(guard.handle.is_none());
+    }
+
+    #[test]
+    fn save_json_and_save_native_lines_hold_locks_without_deadlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DataStore::with_dirs(dir.path().join("Data"), dir.path().join("Native"));
+        store
+            .save_json("sample.json", &serde_json::json!({"ok": true}))
+            .unwrap();
+        store
+            .save_native_lines("seen.txt", &["item-1".into(), "item-2".into()])
+            .unwrap();
+        assert_eq!(store.load_value("sample.json").unwrap().unwrap()["ok"], true);
+        assert_eq!(
+            store.load_native_lines("seen.txt").unwrap(),
+            vec!["item-1", "item-2"]
+        );
     }
 }

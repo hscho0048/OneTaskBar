@@ -233,6 +233,7 @@ Every visual awkwardness and defect found in the full review is listed here toge
   - `phf` + `aho-corasick`: replace `LocTables.cpp` / `LocNative.cpp` (3,394 lines).
   - `zeroize`, `sha2` (or Win32 CNG `bcrypt`), `parking_lot` + `std::thread` / `crossbeam-channel` (a small fixed set of workers and channels; no `tokio` runtime, because its resident threads and memory conflict with the §4 targets).
   - SQLite: keep loading the system `winsqlite3.dll` dynamically as today (`system/Sqlite.cpp:10`). A bundled `rusqlite` build only adds binary size and memory.
+- **Target architecture policy**: the primary baseline target is Windows ARM64 (`aarch64-pc-windows-msvc`); builds, unit/integration tests, visual samples, and performance measurements all run natively on ARM64. To co-distribute for existing x64 users, `x86_64-pc-windows-msvc` compile compatibility is maintained on every verification pass with `cargo test --workspace`, `cargo check --workspace --target x86_64-pc-windows-msvc`, and `cargo clippy --workspace --all-targets -- -D warnings`. Avoid architecture-specific code (pointer sizes, struct alignment, hooks/injection, inline assembly, x64-only DLL loads), or gate both targets with `#[cfg(target_arch)]` where unavoidable.
 
 ### 3.2 Cargo workspace of 21 crates (17 libraries + 4 binaries) and dependency DAG
 
@@ -259,7 +260,7 @@ Layer 2 (Graphics & Shared UI Engine)
 
 Layer 1 (Platform, OS & Domain Backends)
   ├── otb-activity     (Activities, ClockApp Hive Parser, LiveSources split into 7 modules)
-  ├── otb-shell        (AppWindows, Icons LRU, PackageLogo quick-xml, PackageIdentity, PhoneCompanion, StartKey, AppControl, DesktopMenuEntry, LogonTask, OutsideRun, Maintenance, AdminSupport IPC)
+  ├── otb-shell        (AppWindows, Icons LRU, PackageLogo quick-xml, PackageIdentity, PhoneCompanion, StartKey, AppControl, DesktopMenuEntry, LogonTask, OutsideRun, Maintenance, AdminSupport IPC, Win32 GetUserDefaultUILanguage / GetDateFormatEx)
   ├── otb-system       (singleton Audio/Brightness/Wifi/DND/BudsWatcher/Bluetooth/DeviceLevels/PowerMode/SamsungPerf/PinnedTray/TrayIcons/Weather/YouTubeArtwork/SoftwareUpdate/SoundFile)
   ├── otb-winrt        (singleton MediaSession on the windows crate, NotificationFeed/Activation/Images, Radios, WallpaperPreset, Geolocator)
   ├── otb-guard        (atomic WindowLease: Takeover/OsdGate/ToastGate/Look/MediaFlight/FullscreenBand)
@@ -267,7 +268,7 @@ Layer 1 (Platform, OS & Domain Backends)
 
 Layer 0 (Zero-Win32 Pure Rust — 100% unit-testable)
   ├── otb-search       (pre-folded Korean/English two-set-keyboard and initial-consonant SearchText, Catalog, History, Linear Web URL — WindowsIndex (ADO/COM) and Walker (file system) depend on Win32, so they sit behind a trait and are implemented in otb-shell)
-  ├── otb-i18n         (UTF-8 embedded/external tables + phf + Aho-Corasick)
+  ├── otb-i18n         (Zero-Win32 pure Rust: UTF-8 embedded tables + phf + Aho-Corasick + date format pattern mapping)
   └── otb-core         (Settings schema, errors, logging, shared math/colour)
 ```
 
@@ -566,6 +567,8 @@ The legacy C# (`src/`, 392 files, 48,831 lines) has already been replaced by `na
 4. **Keep `Package.appxmanifest:3,7` and `data::CSharpRunning()` continuous**:
    - Keep the Windows notification-identity version floor (`:3`, `Identity Version`) and the existing MSIX app-ID mapping (`Id="Native"` → `Native\OneTaskBarNative.exe` at `:7`) so existing users' notification consent is not reset. If the executable name changes, this entry must change with it (see the note in §3.2).
    - `data::CSharpRunning()` (`shell/DataStore.cpp:44`) looks at the C# app's mutex `Local\OneTaskBar.Desktop`, not at an exe name. While the C# app may still be on users' PCs, keep only this mutex check (do not write the C# data files while the C# app is running) for minimal compatibility, and clean up everything else.
+5. **Split ARM64 and x64 architecture packages (Phase 8)**:
+   - Split the current single `ProcessorArchitecture="x64"` `Package.appxmanifest` and the installer/signing scripts into separate `aarch64-pc-windows-msvc` (ARM64) and `x86_64-pc-windows-msvc` (x64) packages in Phase 8. Leave the existing manifest and install scripts untouched during Phases 0–7.
 
 - **Final cleanup targets (executed in Phase 8)**:
   - `src/` (392 C# files), `Build.ps1`, `OneTaskBar.exe.config`, `Enable-Notifications.ps1`, `Read-Apps.ps1`, `Install.ps1`, `Uninstall.ps1`, `Uninstall.cmd`, `tools-package.py`, `QuickWidgetChecks.cs` (0 B), and the legacy-only `tools/*.{cs,ps1}` (`Guard.cs`, `BuildInstaller.ps1`, `Publish-Release.ps1`, `Test-UI.ps1`, and so on) — delete them after creating a separate archive tag.
@@ -589,7 +592,7 @@ Every phase keeps the existing `%LOCALAPPDATA%\OneTaskBar\Data\*.json` data 100%
 | **Phase 5**<br>Desktop widgets, fullscreen, flight | `otb-desktop`: blur-backdrop cache, add the missing G2 clips to `WidgetGallery` / `FullscreenTiles`, full release in `WidgetGallery::Hide()`, the `FullscreenTiles` `rotate` fix + a better selection outline, remove the `FullscreenMedia` 500 ms fullscreen repaint, move `MediaFlight` to the GPU (remove the 44 MB CPU mips), remove the `WidgetEditing` modal UAF | Frame-capture verification of all 20 widget kinds + editing + gallery + fullscreen + flight |
 | **Phase 6**<br>Settings window and IconStudio | `otb-settings`: strongly typed `SectionId` / `Block`, 13 declarative page modules, merge `FluidSpeedPercent` / `FluidMotionSpeed` into a single `FluidMotionSpeed` slider + the one-time migration (§5.1-2), remove the 6 UAFs, change the `r=4` input to G2 `12` and fix segmented contrast / left-card strokes / the double pass, `IconStudio` off-screen ICO export + 512 px downscale on import + path validation + a G2 list clip | Navigation / search / input / save / preview of all 13 settings pages + PNG / ICO export verification for `IconStudio` |
 | **Phase 7**<br>Full QA, curvature audit and optimization pass | 1. Screenshot comparison of every screen at 1× / 2× DPI with the dedicated `otb-qa` binary<br>2. An automatic audit of G2 curvature vs. Circle (zero squircled circles, zero inset gaps)<br>3. Measure Fresh / Used idle CPU, Private WS and frame time with `Measure-Runtime.ps1`, and tune to the targets (<65 MiB / <100 MiB) | Every KPI met, `clippy -D warnings` passes, zero regressions |
-| **Phase 8**<br>Release switch-over and retiring the legacy | 1. Fully switch `.github/workflows/signed-candidate.yml`, `windows-build.yml` and `native/packaging/Build-Package.ps1` to Rust artifacts; if the executable is renamed, change `Package.appxmanifest`, `Measure-Runtime.ps1` and the apply scripts at the same time<br>2. Create an archive tag, then delete `native/` (C++), the legacy `src/` (C#) and the root legacy scripts<br>3. Update `README.md` / `README-ko.md` / `docs/` / `AGENTS.md` / `native/AGENTS.md` | The release-package build, install, recovery and update pipeline is verified |
+| **Phase 8**<br>Release switch-over and retiring the legacy | 1. Fully switch `.github/workflows/signed-candidate.yml`, `windows-build.yml` and `native/packaging/Build-Package.ps1` to Rust artifacts; if the executable is renamed, change `Package.appxmanifest`, `Measure-Runtime.ps1` and the apply scripts at the same time, and split packaging into ARM64 and x64 dual-architecture packages<br>2. Create an archive tag, then delete `native/` (C++), the legacy `src/` (C#) and the root legacy scripts<br>3. Update `README.md` / `README-ko.md` / `docs/` / `AGENTS.md` / `native/AGENTS.md` | The release-package (ARM64/x64) build, install, recovery and update pipeline is verified |
 
 ---
 

@@ -233,6 +233,7 @@ pub enum CornerShape {
   - `phf` + `aho-corasick`: `LocTables.cpp`/`LocNative.cpp`(3,394줄) 대체.
   - `zeroize`, `sha2`(또는 Win32 CNG `bcrypt`), `parking_lot` + `std::thread`/`crossbeam-channel`(고정 소수 워커·채널; `tokio` 런타임은 상주 스레드·메모리가 §4 목표와 상충하므로 쓰지 않는다).
   - SQLite: 지금처럼 시스템 `winsqlite3.dll` 동적 로드를 유지한다(`system/Sqlite.cpp:10`). `rusqlite` 번들 빌드는 바이너리·메모리만 늘린다.
+- **타깃 아키텍처 정책**: 기준 타깃은 Windows ARM64(`aarch64-pc-windows-msvc`)이며 빌드·단위/통합 테스트·시각 샘플·성능 측정은 모두 ARM64 네이티브로 수행한다. 기존 x64 사용자용 병행 배포를 위해 `x86_64-pc-windows-msvc` 컴파일 호환을 유지하며, 매 검증마다 `cargo test --workspace`, `cargo check --workspace --target x86_64-pc-windows-msvc`, `cargo clippy --workspace --all-targets -- -D warnings` 3종을 실행한다. 포인터 크기/구조체 정렬/인라인 어셈블리/x64 전용 DLL 등 아키텍처 의존 코드는 금지하며 불가피 시 `#[cfg(target_arch)]`로 양쪽 모두 구현한다.
 
 ### 3.2 21개 Cargo Workspace 크레이트(라이브러리 17 + 바이너리 4) 구조 및 의존성 DAG
 
@@ -259,7 +260,7 @@ Layer 2 (Graphics & Shared UI Engine)
 
 Layer 1 (Platform, OS & Domain Backends)
   ├── otb-activity     (Activities, ClockApp Hive Parser, LiveSources 7모듈 분리)
-  ├── otb-shell        (AppWindows, Icons LRU, PackageLogo quick-xml, PackageIdentity, PhoneCompanion, StartKey, AppControl, DesktopMenuEntry, LogonTask, OutsideRun, Maintenance, AdminSupport IPC)
+  ├── otb-shell        (AppWindows, Icons LRU, PackageLogo quick-xml, PackageIdentity, PhoneCompanion, StartKey, AppControl, DesktopMenuEntry, LogonTask, OutsideRun, Maintenance, AdminSupport IPC, Win32 GetUserDefaultUILanguage / GetDateFormatEx)
   ├── otb-system       (싱글턴 Audio/Brightness/Wifi/DND/BudsWatcher/Bluetooth/DeviceLevels/PowerMode/SamsungPerf/PinnedTray/TrayIcons/Weather/YouTubeArtwork/SoftwareUpdate/SoundFile)
   ├── otb-winrt        (windows crate 기반 싱글턴 MediaSession, NotificationFeed/Activation/Images, Radios, WallpaperPreset, Geolocator)
   ├── otb-guard        (원자적 WindowLease: Takeover/OsdGate/ToastGate/Look/MediaFlight/FullscreenBand)
@@ -267,7 +268,7 @@ Layer 1 (Platform, OS & Domain Backends)
 
 Layer 0 (Zero-Win32 Pure Rust — 100% 단위 테스트 가능)
   ├── otb-search       (Pre-folded 한/영 2벌식·초성 SearchText, Catalog, History, Linear Web URL — 단, WindowsIndex(ADO/COM)·Walker(파일시스템)는 Win32 의존이므로 trait 뒤로 빼 `otb-shell`에 구현)
-  ├── otb-i18n         (UTF-8 embedded/external tables + phf + Aho-Corasick)
+  ├── otb-i18n         (Zero-Win32 순수 Rust: UTF-8 embedded tables + phf + Aho-Corasick + 날짜 서식 패턴 매핑)
   └── otb-core         (Settings 스키마, 에러, 로깅, 공통 수학/색상)
 ```
 
@@ -566,6 +567,8 @@ Layer 0 (Zero-Win32 Pure Rust — 100% 단위 테스트 가능)
 4. **`Package.appxmanifest:3,7` 및 `data::CSharpRunning()` 연속성 유지**:
    - Windows 알림 아이덴티티 버전 플로어(`:3` `Identity Version`)와 기존 MSIX 앱 ID 매핑(`:7`의 `Id="Native"` → `Native\OneTaskBarNative.exe`)을 유지해 기존 사용자 알림 동의가 초기화되지 않게 한다. 실행 파일 이름을 바꾸면 이 엔트리도 함께 바꿔야 한다(§3.2 주의).
    - `data::CSharpRunning()`(`shell/DataStore.cpp:44`)은 exe 이름이 아니라 C# 앱의 뮤텍스 `Local\OneTaskBar.Desktop`을 본다. C# 앱이 사용자 PC에 남아 있을 수 있는 동안 이 뮤텍스 검사(C# 실행 중에는 C# 데이터 파일에 쓰지 않음)만 최소 호환용으로 남기고 정리한다.
+5. **ARM64·x64 두 아키텍처 패키지 분리 (Phase 8)**:
+   - 현재 `Package.appxmanifest`의 `ProcessorArchitecture="x64"` 단일 설정과 설치·서명 스크립트를 Phase 8에서 `aarch64-pc-windows-msvc`(ARM64)와 `x86_64-pc-windows-msvc`(x64) 두 패키지로 분리해 빌드·서명·배포한다. Phase 0~7 동안은 기존 매니페스트·설치 스크립트를 건드리지 않는다.
 
 - **최종 정리 대상 (Phase 8 실행)**:
   - `src/` (392개 C# 파일), `Build.ps1`, `OneTaskBar.exe.config`, `Enable-Notifications.ps1`, `Read-Apps.ps1`, `Install.ps1`, `Uninstall.ps1`, `Uninstall.cmd`, `tools-package.py`, `QuickWidgetChecks.cs` (0B), 레거시 전용 `tools/*.{cs,ps1}` (`Guard.cs`, `BuildInstaller.ps1`, `Publish-Release.ps1`, `Test-UI.ps1` 등) — 별도 아카이브 태그 생성 후 삭제.
@@ -589,7 +592,7 @@ Layer 0 (Zero-Win32 Pure Rust — 100% 단위 테스트 가능)
 | **Phase 5**<br>데스크톱 위젯·풀스크린·플라이트 | `otb-desktop`: 블러 백드롭 캐시, `WidgetGallery`/`FullscreenTiles` 누락 G2 클립 추가, `WidgetGallery::Hide()` 전체 해제, `FullscreenTiles` `rotate` 수정 + 선택 윤곽선 개선, `FullscreenMedia` 500ms 풀스크린 리페인트 제거, `MediaFlight` GPU 전환(CPU 44 MB 밉맵 제거), `WidgetEditing` 모달 UAF 제거 | 전체 20종 위젯 + 편집 + 갤러리 + 풀스크린 + 플라이트 프레임 캡처 검증 |
 | **Phase 6**<br>설정 창 & IconStudio | `otb-settings`: 강타입 `SectionId`/`Block`, 13개 선언적 페이지 모듈, `FluidSpeedPercent`/`FluidMotionSpeed` → `FluidMotionSpeed` 단일 슬라이더 통합 + 1회 마이그레이션(§5.1-2), 6개 UAF 제거, `r=4` 입력창 → G2 `12` 및 세그먼트 대비/좌측 카드 스트로크/더블패스 수정, `IconStudio` 오프스크린 ICO 내보내기 + 임포트 512px 다운스케일 + 경로 검증 + G2 리스트 클립 | 13개 설정 페이지 네비게이션/검색/입력/저장/프리뷰 + `IconStudio` PNG/ICO 내보내기 검증 |
 | **Phase 7**<br>전수 QA · 곡률 감사 · 최적화 패스 | 1. `otb-qa` 전용 바이너리로 전 화면 1×/2× DPI 스크린샷 비교<br>2. G2 연속곡률 vs Circle 자동 감사(원형 요소 스쿼클화 0건, 인셋 틈새 0건)<br>3. `Measure-Runtime.ps1`로 Fresh/Used Idle CPU·Private WS·프레임 타임 측정 및 목표치(<65 MiB / <100 MiB) 달성 튜닝 | 모든 KPI 달성, `clippy -D warnings` 통과, 회귀 0건 |
-| **Phase 8**<br>배포 전환 & 레거시 퇴역 | 1. `.github/workflows/signed-candidate.yml`·`windows-build.yml` & `native/packaging/Build-Package.ps1`을 Rust 산출물로 완전 전환, 실행 파일 개명 시 `Package.appxmanifest`·`Measure-Runtime.ps1`·적용 스크립트 동시 수정<br>2. `native/`(C++) 및 레거시 `src/`(C#)·루트 레거시 스크립트 아카이브 태그 생성 후 삭제<br>3. `README.md` / `README-ko.md` / `docs/` / `AGENTS.md` / `native/AGENTS.md` 최신화 | 릴리스 패키지 빌드·설치·복구·업데이트 파이프라인 검증 완료 |
+| **Phase 8**<br>배포 전환 & 레거시 퇴역 | 1. `.github/workflows/signed-candidate.yml`·`windows-build.yml` & `native/packaging/Build-Package.ps1`을 Rust 산출물로 완전 전환, 실행 파일 개명 시 `Package.appxmanifest`·`Measure-Runtime.ps1`·적용 스크립트 동시 수정 및 ARM64·x64 두 아키텍처 패키지 분리<br>2. `native/`(C++) 및 레거시 `src/`(C#)·루트 레거시 스크립트 아카이브 태그 생성 후 삭제<br>3. `README.md` / `README-ko.md` / `docs/` / `AGENTS.md` / `native/AGENTS.md` 최신화 | 릴리스 패키지(ARM64/x64) 빌드·설치·복구·업데이트 파이프라인 검증 완료 |
 
 ---
 

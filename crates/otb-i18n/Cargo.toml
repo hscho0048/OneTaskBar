@@ -3,7 +3,7 @@ name = "otb-i18n"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Localization tables compiled with phf + Aho-Corasick phrase joining and Windows date formatting"
+description = "Pure-Rust localization tables compiled with phf + Aho-Corasick phrase joining"
 
 [lints]
 workspace = true
@@ -13,7 +13,6 @@ aho-corasick.workspace = true
 otb-core = { path = "../otb-core" }
 parking_lot.workspace = true
 phf.workspace = true
-windows.workspace = true
 
 [build-dependencies]
 phf_codegen.workspace = true

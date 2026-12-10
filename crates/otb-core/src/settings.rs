@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Deserializer, Serialize};
+#[cfg(test)]
+use serde::Serialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 fn de_bool_true<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
@@ -81,10 +83,15 @@ fn default_30() -> f64 {
     30.0
 }
 
-/// Complete typed schema for `settings.json`, matching C# `PreferenceData` and C++ `Style` / `SettingsPages`.
+/// Complete read-only typed schema for `settings.json`, matching C# `PreferenceData` and C++ `Style` / `SettingsPages`.
 ///
 /// Unregistered keys (including legacy `FluidSpeedPercent`) are preserved losslessly in `extra`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// **Write rule**: Production code must never serialize `Settings` back to disk directly (which would materialize
+/// defaults or drop explicit JSON `null` distinctions). All writes to `settings.json` must go through
+/// `otb_storage::DataStore::edit_settings_map` (and its typed wrappers).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 pub struct Settings {
     #[serde(rename = "UIVersion", default = "def_i32_85", deserialize_with = "de_i32_85")]
     pub ui_version: i32,

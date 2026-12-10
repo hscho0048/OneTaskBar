@@ -114,8 +114,11 @@ impl<'a> MakeWriter<'a> for RotatingLogWriter {
 }
 
 /// Initialize global `tracing` subscriber writing to `log_path` with a 2 MiB rotation cap.
-/// Safe to call multiple times; subsequent calls are no-ops.
+/// Safe to call multiple times; subsequent calls return immediately without opening the file.
 pub fn init_logging(log_path: impl AsRef<Path>) -> io::Result<()> {
+    if LOG_INIT.get().is_some() {
+        return Ok(());
+    }
     let path = log_path.as_ref().to_path_buf();
     let writer = RotatingLogWriter::new(&path, DEFAULT_MAX_LOG_BYTES)?;
     LOG_INIT.get_or_init(|| {
@@ -145,5 +148,18 @@ mod tests {
         let backup = dir.path().join("native.log.1");
         assert!(backup.exists(), "backup log should exist after rotation");
         assert!(fs::metadata(&log_path).unwrap().len() <= 1024);
+    }
+
+    #[test]
+    fn init_logging_returns_early_without_opening_file_after_init() {
+        let dir = tempfile::tempdir().unwrap();
+        let first_log = dir.path().join("first.log");
+        init_logging(&first_log).unwrap();
+
+        // Use an existing regular file as parent so `create_dir_all` / `open` would fail if reached.
+        let blocker = dir.path().join("regular_file");
+        fs::write(&blocker, b"x").unwrap();
+        let impossible_log = blocker.join("nested.log");
+        assert!(init_logging(&impossible_log).is_ok());
     }
 }

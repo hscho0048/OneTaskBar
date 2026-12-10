@@ -1,4 +1,4 @@
-//! Compile-time `phf` translation tables + `aho-corasick` phrase composition for OneTaskBar.
+//! Pure-Rust Layer 0 compile-time `phf` translation tables + `aho-corasick` phrase composition.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -6,12 +6,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use otb_core::Settings;
-use otb_core::text::{from_wide_slice, to_wide_null};
 use parking_lot::RwLock;
-use windows::Win32::Foundation::SYSTEMTIME;
-use windows::Win32::Globalization::{ENUM_DATE_FORMATS_FLAGS, GetDateFormatEx, GetUserDefaultUILanguage};
-use windows::Win32::System::SystemServices::{LANG_CHINESE, LANG_JAPANESE, LANG_KOREAN};
-use windows::core::PCWSTR;
 
 include!(concat!(env!("OUT_DIR"), "/i18n_tables.rs"));
 
@@ -35,26 +30,20 @@ pub enum Language {
 }
 
 impl Language {
-    pub fn from_code(code: &str) -> Self {
+    /// Parses an explicit language code (`"ko"`, `"en"`, `"ja"`, `"zh"`), returning `None` for `"auto"` or unknown.
+    pub fn from_explicit_code(code: &str) -> Option<Self> {
         match code {
-            "ko" => Self::Korean,
-            "en" => Self::English,
-            "ja" => Self::Japanese,
-            "zh" => Self::Chinese,
-            _ => Self::from_system_ui(),
+            "ko" => Some(Self::Korean),
+            "en" => Some(Self::English),
+            "ja" => Some(Self::Japanese),
+            "zh" => Some(Self::Chinese),
+            _ => None,
         }
     }
 
-    pub fn from_system_ui() -> Self {
-        // SAFETY: `GetUserDefaultUILanguage` takes no pointers and returns a Win32 LANGID.
-        let lang_id = unsafe { GetUserDefaultUILanguage() };
-        let primary = (lang_id & 0x03FF) as u32;
-        match primary {
-            LANG_KOREAN => Self::Korean,
-            LANG_JAPANESE => Self::Japanese,
-            LANG_CHINESE => Self::Chinese,
-            _ => Self::English,
-        }
+    /// Parses a language code (`"auto"` resolves to `system_fallback`).
+    pub fn from_code_or(code: &str, system_fallback: Self) -> Self {
+        Self::from_explicit_code(code).unwrap_or(system_fallback)
     }
 
     pub const fn bcp47(self) -> &'static str {
@@ -89,8 +78,8 @@ static CACHE: LazyLock<RwLock<CacheState>> = LazyLock::new(|| {
     })
 });
 
-pub fn reload(settings: &Settings) {
-    set_language(Language::from_code(settings.language_code()));
+pub fn reload_settings(settings: &Settings, system_fallback: Language) {
+    set_language(Language::from_code_or(settings.language_code(), system_fallback));
 }
 
 pub fn set_language(lang: Language) {
@@ -268,41 +257,6 @@ pub fn date_format_pattern(lang: Language, korean_format: &str) -> String {
     }
 }
 
-/// Formats a `SYSTEMTIME` using Win32 `GetDateFormatEx` and the localized format pattern.
-pub fn format_date(day: &SYSTEMTIME, korean_format: &str) -> String {
-    format_date_for(current_language(), day, korean_format)
-}
-
-/// Formats a `SYSTEMTIME` for an explicit `Language`.
-pub fn format_date_for(lang: Language, day: &SYSTEMTIME, korean_format: &str) -> String {
-    let pattern = date_format_pattern(lang, korean_format);
-    let locale_wide = to_wide_null(lang.bcp47());
-    let format_wide = to_wide_null(&pattern);
-    let mut buf = [0u16; 96];
-
-    // SAFETY: `locale_wide` and `format_wide` are NUL-terminated UTF-16 slices, `day` points to a valid
-    // `SYSTEMTIME`, and `buf` is a mutable 96-element `u16` buffer passed with its exact length.
-    let len = unsafe {
-        GetDateFormatEx(
-            PCWSTR(locale_wide.as_ptr()),
-            ENUM_DATE_FORMATS_FLAGS(0),
-            Some(day),
-            PCWSTR(format_wide.as_ptr()),
-            Some(&mut buf),
-            None,
-        )
-    };
-    if len == 0 {
-        return String::new();
-    }
-    from_wide_slice(&buf)
-}
-
-/// Returns a null `PCWSTR` (`LOCALE_NAME_USER_DEFAULT`) when Korean is active.
-pub fn win32_locale_or_user_default() -> PCWSTR {
-    PCWSTR::null()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,37 +290,35 @@ mod tests {
     }
 
     #[test]
-    fn date_formatting_works_across_all_languages() {
-        let day = SYSTEMTIME {
-            wYear: 2026,
-            wMonth: 11,
-            wDayOfWeek: 1,
-            wDay: 30,
-            wHour: 9,
-            wMinute: 5,
-            wSecond: 0,
-            wMilliseconds: 0,
-        };
+    fn date_format_patterns_match_expected_rules() {
         assert_eq!(
-            format_date_for(Language::English, &day, "M월 d일 dddd"),
-            "Monday, November 30"
+            date_format_pattern(Language::English, "M월 d일 dddd"),
+            "dddd, MMMM d"
         );
         assert_eq!(
-            format_date_for(Language::English, &day, "yyyy년 M월"),
-            "November 2026"
+            date_format_pattern(Language::English, "yyyy년 M월"),
+            "MMMM yyyy"
         );
         assert_eq!(
-            format_date_for(Language::Japanese, &day, "yyyy년 M월"),
-            "2026年 11月"
+            date_format_pattern(Language::Japanese, "yyyy년 M월 d일"),
+            "yyyy年 M月 d日"
         );
         assert_eq!(
-            format_date_for(Language::Chinese, &day, "M월 d일"),
-            "11月 30日"
+            date_format_pattern(Language::Chinese, "M월 d일"),
+            "M月 d日"
+        );
+        assert_eq!(
+            date_format_pattern(Language::Korean, "M월 d일 dddd"),
+            "M월 d일 dddd"
         );
     }
 
     #[test]
-    fn language_switch_updates_cache_and_which() {
+    fn language_switch_and_key_counts_are_consistent() {
+        assert_eq!(EN_MAP.len(), JA_MAP.len());
+        assert_eq!(EN_MAP.len(), ZH_MAP.len());
+        assert!(EN_MAP.len() >= 1371);
+
         set_language(Language::English);
         assert_eq!(which(), 1);
         assert!(!is_korean());

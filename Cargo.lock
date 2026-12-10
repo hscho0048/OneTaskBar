@@ -235,7 +235,6 @@ dependencies = [
  "phf",
  "phf_codegen",
  "serde_json",
- "windows",
 ]
 
 [[package]]
@@ -319,8 +318,10 @@ name = "otb-shell"
 version = "10.0.2"
 dependencies = [
  "otb-core",
+ "otb-i18n",
  "otb-search",
  "otb-storage",
+ "windows",
 ]
 
 [[package]]

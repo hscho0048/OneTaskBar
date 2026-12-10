@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -11,6 +11,28 @@ fn has_hangul(text: &str) -> bool {
 
 fn trimmed_char_count(text: &str) -> usize {
     text.trim_matches([' ', '\t', '\n']).chars().count()
+}
+
+fn verify_identical_key_sets(tables: &[(&str, &BTreeMap<String, String>)]) {
+    let union: BTreeSet<&String> = tables.iter().flat_map(|(_, m)| m.keys()).collect();
+    let mut diffs = Vec::new();
+    for (lang, map) in tables {
+        let missing: Vec<&str> = union
+            .iter()
+            .filter(|k| !map.contains_key(**k))
+            .map(|k| k.as_str())
+            .collect();
+        if !missing.is_empty() {
+            diffs.push(format!(
+                "{lang} is missing {} key(s): {:?}",
+                missing.len(),
+                missing
+            ));
+        }
+    }
+    if !diffs.is_empty() {
+        panic!("i18n key set mismatch across assets/i18n/*.json:\n{}", diffs.join("\n"));
+    }
 }
 
 fn write_table(out: &mut BufWriter<File>, name: &str, entries: &BTreeMap<String, String>) {
@@ -30,20 +52,25 @@ fn main() {
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap();
     let i18n_dir = Path::new(&manifest_dir).join("../../assets/i18n");
 
+    let ko_path = i18n_dir.join("ko.json");
     let en_path = i18n_dir.join("en.json");
     let ja_path = i18n_dir.join("ja.json");
     let zh_path = i18n_dir.join("zh.json");
 
-    for p in [&en_path, &ja_path, &zh_path] {
+    for p in [&ko_path, &en_path, &ja_path, &zh_path] {
         println!("cargo:rerun-if-changed={}", p.display());
     }
 
+    let ko: BTreeMap<String, String> =
+        serde_json::from_reader(File::open(&ko_path).unwrap()).unwrap();
     let en: BTreeMap<String, String> =
         serde_json::from_reader(File::open(&en_path).unwrap()).unwrap();
     let ja: BTreeMap<String, String> =
         serde_json::from_reader(File::open(&ja_path).unwrap()).unwrap();
     let zh: BTreeMap<String, String> =
         serde_json::from_reader(File::open(&zh_path).unwrap()).unwrap();
+
+    verify_identical_key_sets(&[("ko", &ko), ("en", &en), ("ja", &ja), ("zh", &zh)]);
 
     let mut pieces: Vec<&str> = en
         .keys()
