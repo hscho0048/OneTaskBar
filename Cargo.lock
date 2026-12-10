@@ -264,6 +264,7 @@ dependencies = [
  "otb-system",
  "otb-theme",
  "otb-widgets",
+ "serde_json",
 ]
 
 [[package]]
