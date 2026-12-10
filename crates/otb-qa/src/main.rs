@@ -368,8 +368,8 @@ fn draw_phase1_comparison_sheet(
     }
 
     let menu_items = vec![
-        GlassMenuItem::action(1, "Pin to OneTaskBar"),
-        GlassMenuItem::action(2, "Quick Settings"),
+        GlassMenuItem { glyph: Some("home"), ..GlassMenuItem::action(1, "Pin to OneTaskBar") },
+        GlassMenuItem { glyph: Some("power"), ..GlassMenuItem::action(2, "Quick Settings") },
         GlassMenuItem::separator(),
         GlassMenuItem::action(3, "Close panel"),
     ];
@@ -387,6 +387,7 @@ fn draw_phase1_comparison_sheet(
         &menu_layout,
         Some(1),
         None,
+        &mut otb_theme::GlyphPathCache::default(),
     )?;
 
     Ok(())

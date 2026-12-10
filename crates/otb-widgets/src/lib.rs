@@ -2,6 +2,7 @@
 
 pub mod battery_pill;
 pub mod glass_menu;
+pub mod glass_menu_host;
 pub mod marquee;
 pub mod outside_click;
 pub mod outside_click_hook;
@@ -21,6 +22,7 @@ pub use glass_menu::{
     GlassMenuItem, GlassMenuLayout, MENU_GLASS95_RADIUS, MENU_PADDING, MENU_ROW_HEIGHT,
     draw_glass_menu, measure_glass_menu,
 };
+pub use glass_menu_host::{GlassMenuHost, MenuSession};
 pub use marquee::{Marquee, MarqueeEnvironment};
 pub use outside_click::{OutsideClickManager, OutsideClickToken};
 pub use outside_click_hook::OutsideClickHook;

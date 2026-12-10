@@ -2,9 +2,16 @@
 
 use otb_core::{Color, Point, Rect};
 use otb_theme::{
-    CornerShape, DrawCtx, ThemeStyle, concentric, draw_card, fill_shape, text_color,
+    CornerShape, DrawCtx, GlyphPathCache, ThemeStyle, concentric, draw_card, fill_shape, lookup_svg_glyph,
+    text_color,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID, D2D1_LINE_JOIN_ROUND, D2D1_STROKE_STYLE_PROPERTIES1,
+    D2D1_STROKE_TRANSFORM_TYPE_NORMAL, ID2D1Geometry, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
+use windows::core::Interface;
+use windows_numerics::Matrix3x2;
 use windows::core::Result as WinResult;
 
 use crate::text::{TextAlign, TextFormatCache, draw_text, measure_text_width};
@@ -143,6 +150,40 @@ impl GlassMenuLayout {
     }
 }
 
+/// Row icon size and stroke in the 24-unit glyph space (`Glyphs.cpp:154-161`).
+const GLYPH_SIZE: f32 = 18.0;
+const GLYPH_STROKE: f32 = 1.8;
+
+/// Strokes the SVG-path glyph `kind` (24x24 design grid) scaled to `size` and centred on `center`.
+/// Returns `Ok(false)` when `kind` is not a path glyph (nothing drawn).
+pub fn draw_svg_glyph(
+    dc: &mut DrawCtx<'_>,
+    cache: &mut GlyphPathCache,
+    stroke: &ID2D1StrokeStyle,
+    kind: &str,
+    ink: Color,
+    center: Point,
+    size: f32,
+) -> WinResult<bool> {
+    let Some(svg) = lookup_svg_glyph(kind) else {
+        return Ok(false);
+    };
+    let path = cache.get_or_build_for(dc.factory, dc.generation, svg)?;
+    let geometry: ID2D1Geometry = path.cast()?;
+    let brush = dc.paint_cache.brush(dc.ctx, dc.generation, ink)?;
+    let k = size / 24.0;
+    let to_row = Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: center.x - size / 2.0, M32: center.y - size / 2.0 };
+    // SAFETY: valid context; the previous transform is restored right after the stroke.
+    unsafe {
+        let mut before = Matrix3x2::identity();
+        dc.ctx.GetTransform(&mut before);
+        dc.ctx.SetTransform(&(to_row * before));
+        dc.ctx.DrawGeometry(&geometry, &brush, GLYPH_STROKE, Some(stroke));
+        dc.ctx.SetTransform(&before);
+    }
+    Ok(true)
+}
+
 /// Renders a measured `GlassMenuLayout` onto `dc` at `origin` with G2 card + concentric hover highlight.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_glass_menu(
@@ -155,7 +196,24 @@ pub fn draw_glass_menu(
     layout: &GlassMenuLayout,
     hover_index: Option<usize>,
     open_parent: Option<usize>,
+    glyphs: &mut GlyphPathCache,
 ) -> WinResult<()> {
+    let stroke: Option<ID2D1StrokeStyle> = if items.iter().any(|i| i.glyph.is_some()) {
+        let props = D2D1_STROKE_STYLE_PROPERTIES1 {
+            transformType: D2D1_STROKE_TRANSFORM_TYPE_NORMAL,
+            startCap: D2D1_CAP_STYLE_ROUND,
+            endCap: D2D1_CAP_STYLE_ROUND,
+            dashCap: D2D1_CAP_STYLE_ROUND,
+            lineJoin: D2D1_LINE_JOIN_ROUND,
+            miterLimit: 10.0,
+            dashStyle: D2D1_DASH_STYLE_SOLID,
+            dashOffset: 0.0,
+        };
+        // SAFETY: plain stroke-style creation on the live factory.
+        Some(unsafe { dc.factory.CreateStrokeStyle(&props, None)? }.cast::<ID2D1StrokeStyle>()?)
+    } else {
+        None
+    };
     let bounds = Rect::from_xywh(origin.x, origin.y, layout.width, layout.height);
     draw_card(dc, style, bounds, layout.outer_shape, 1.0)?;
     let text_fmt = formats.message(write_factory, 13.0, 400, TextAlign::Leading, false)?;
@@ -183,6 +241,10 @@ pub fn draw_glass_menu(
             )?;
         }
         let ink = text_color(style, if item.enabled { 1.0 } else { 0.4 });
+        if let (Some(kind), Some(stroke)) = (item.glyph, stroke.as_ref()) {
+            let middle = (row.top + row.bottom) / 2.0;
+            draw_svg_glyph(dc, glyphs, stroke, kind, ink, Point::new(row.left + MENU_LEFT_PAD + 9.0, middle), GLYPH_SIZE)?;
+        }
         let mut right = row.right - MENU_RIGHT_PAD;
         if !item.children.is_empty() {
             draw_text(

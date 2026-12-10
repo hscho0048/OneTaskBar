@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1Geometry};
 use windows::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows::Win32::Graphics::Gdi::{
-    CreateRectRgn, DeleteObject, EqualRect, HBRUSH, HRGN, MonitorFromWindow,
+    CreateRectRgn, DeleteObject, EqualRect, HBRUSH, HMONITOR, HRGN, MonitorFromWindow,
     MONITOR_DEFAULTTOPRIMARY, SetWindowRgn,
 };
 use windows::Win32::Graphics::Imaging::{
@@ -101,7 +101,8 @@ struct Backing {
     content: Layer,
 }
 
-type DpiChangedCallback = Box<dyn FnMut(f32, Option<RECT>)>;
+/// Called with the new total scale (DPI x zoom) and the system-suggested window rect (`WM_DPICHANGED`).
+pub type DpiChangedCallback = Box<dyn FnMut(f32, Option<RECT>)>;
 
 struct WindowOwnerInner {
     scale: f32,
@@ -465,6 +466,62 @@ impl Surface {
         let dpi = unsafe { GetDpiForWindow(self.hwnd) };
         let base = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
         self.rescale(base * factor);
+    }
+
+    /// Registers (or clears) the `WM_DPICHANGED` observer.
+    pub fn set_dpi_changed_handler(&mut self, handler: Option<DpiChangedCallback>) {
+        self.owner.borrow_mut().on_dpi_changed = handler;
+    }
+
+    /// Adopts the DPI of `monitor` before the window is shown there (`Surface.cpp:162`).
+    pub fn use_monitor_dpi(&mut self, monitor: HMONITOR) {
+        let mut x = 96u32;
+        let mut y = 96u32;
+        // SAFETY: `monitor` comes from the caller; `x`/`y` are initialised locals.
+        if monitor.is_invalid() || unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) }.is_err() {
+            return;
+        }
+        let zoom = self.owner.borrow().zoom;
+        self.rescale(x as f32 / 96.0 * zoom);
+    }
+
+    /// Makes DWM read the live backdrop again by nudging the window 1 px and back (`Surface.cpp:168`).
+    /// No-op while hidden or without a backdrop.
+    pub fn resample(&mut self) {
+        let has_backdrop = self.backing.as_ref().is_some_and(|b| b.backdrop.is_some());
+        if !self.owner.borrow().shown || !has_backdrop {
+            return;
+        }
+        self.owner.borrow_mut().nudged = false;
+        // SAFETY: `self.hwnd` is live; no `RefCell` borrow is held across the call.
+        unsafe {
+            SetTimer(Some(self.hwnd), RESAMPLE_TIMER_ID, 16, None);
+        }
+    }
+
+    /// Glass windows only: clips the live blur to any outline given in DIPs (`Surface.cpp:327`).
+    pub fn set_glass_outline(
+        &mut self,
+        comp: &WinComp,
+        device: &GraphicsDevice,
+        outline_dips: &ID2D1Geometry,
+    ) -> WinResult<()> {
+        if !self.glass {
+            return Ok(());
+        }
+        let Some(backdrop) = self.backing.as_ref().and_then(|b| b.backdrop.as_ref()) else {
+            return Ok(());
+        };
+        let scale = self.owner.borrow().scale;
+        let matrix = windows_numerics::Matrix3x2::scale(scale, scale);
+        // SAFETY: `outline_dips` is a live geometry.
+        let pixels = unsafe { device.d2d_factory().CreateTransformedGeometry(outline_dips, &matrix)? };
+        let clip = comp.geometry_clip(&pixels.cast::<ID2D1Geometry>()?)?;
+        backdrop.SetClip(&clip)?;
+        // The next rounded-shape request must be applied again.
+        self.glass_clip_key = None;
+        self.glass_shape = None;
+        Ok(())
     }
 
     pub fn rescale(&mut self, next_scale: f32) {
@@ -1152,6 +1209,42 @@ mod tests {
         surf.ensure_backing(&comp).expect("Surface rebind");
         assert_eq!(surf.generation, new_gen);
         assert!(surf.backing_allocated());
+    }
+
+    #[test]
+    fn dpi_outline_and_resample_apis_are_safe_on_a_glass_surface() {
+        let _com = ComApartment::sta().expect("COM STA");
+        let dev = GraphicsDevice::new().expect("graphics device");
+        let comp = WinComp::new(&dev).expect("WinComp");
+        let mut surf = Surface::new(&comp, "test-dpi", false, true).expect("surface");
+        surf.ensure_backing(&comp).expect("backing");
+
+        // Invalid monitor leaves the scale untouched; the DPI observer can be set and cleared.
+        let before = surf.scale();
+        surf.use_monitor_dpi(HMONITOR::default());
+        assert_eq!(surf.scale(), before);
+        surf.set_dpi_changed_handler(Some(Box::new(|_, _| {})));
+        surf.set_dpi_changed_handler(None);
+
+        // Hidden surface: resample must not arm the nudge timer.
+        surf.resample();
+        assert!(!surf.owner.borrow().nudged);
+
+        // SAFETY: simple rectangle geometry on the active factory.
+        let geom: ID2D1Geometry = unsafe {
+            dev.d2d_factory()
+                .CreateRectangleGeometry(&windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: 20.0,
+                    bottom: 20.0,
+                })
+                .expect("rect geom")
+                .cast()
+                .expect("cast")
+        };
+        surf.set_glass_outline(&comp, &dev, &geom).expect("outline");
+        assert!(surf.glass_clip_key.is_none(), "next rounded shape must be re-applied");
     }
 
     #[test]
