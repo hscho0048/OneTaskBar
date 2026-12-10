@@ -1,0 +1,268 @@
+//! Software update release version ordering, strict offer validation, HTTPS redirect policy,
+//! and TOCTOU-free handle-held SHA-256 verification before launching installer
+//! (`native/src/system/SoftwareUpdate.cpp`, §6.1 / §6.3).
+
+use std::fmt::Write as _;
+use std::fs::{File, OpenOptions};
+use std::io::Read;
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::Path;
+
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use windows::Win32::Networking::WinHttp::WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+pub const MAX_SETUP_BYTES: u64 = 64 * 1024 * 1024;
+pub const ALLOWED_DOWNLOAD_PREFIX: &str =
+    "https://github.com/Bundelldebug/OneTaskBar/releases/download/";
+/// Enforced by WinHTTP transport (`WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP`).
+pub const REDIRECT_POLICY: u32 = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemVerRelease {
+    pub version: [u32; 3],
+    pub suffix: String,
+}
+
+impl SemVerRelease {
+    /// Parses tags such as `"9.5.13-A1Z8"`, `"v10.0.0-A1A9-beta"`, or `"10.0.1a"`
+    /// (`SoftwareUpdate.cpp:65-81`).
+    pub fn parse(text: &str) -> Option<Self> {
+        let s = text.strip_prefix('v').or_else(|| text.strip_prefix('V')).unwrap_or(text);
+        let mut parts = [0u32; 3];
+        let mut cursor = s;
+        for (idx, slot) in parts.iter_mut().enumerate() {
+            let digits: String = cursor.chars().take_while(char::is_ascii_digit).collect();
+            if digits.is_empty() || digits.len() > 6 {
+                return None;
+            }
+            *slot = digits.parse().ok()?;
+            cursor = &cursor[digits.len()..];
+            if idx < 2 {
+                cursor = cursor.strip_prefix('.')?;
+            }
+        }
+
+        let after_sep = cursor.strip_prefix([' ', '_', '-']);
+        let suffix = if let Some(rest) = after_sep
+            && rest.len() >= 4
+            && let b = rest.as_bytes()
+            && b[0].is_ascii_alphabetic()
+            && b[1].is_ascii_digit()
+            && b[2].is_ascii_alphabetic()
+            && b[3].is_ascii_digit()
+            && rest.as_bytes().get(4).is_none_or(|c| !c.is_ascii_alphanumeric())
+        {
+            rest[..4].to_ascii_uppercase()
+        } else if let Some(ch) = cursor.chars().next()
+            && ch.is_ascii_lowercase()
+            && cursor[ch.len_utf8()..].chars().next().is_none_or(|c| !c.is_ascii_alphanumeric())
+        {
+            ch.to_string()
+        } else {
+            String::new()
+        };
+
+        Some(Self {
+            version: parts,
+            suffix,
+        })
+    }
+
+    pub fn is_newer_than(&self, other: &Self) -> bool {
+        if self.version != other.version {
+            return self.version > other.version;
+        }
+        suffix_sort_key(&self.suffix) > suffix_sort_key(&other.suffix)
+    }
+}
+
+fn suffix_sort_key(suffix: &str) -> String {
+    if suffix.is_empty() {
+        "0".to_owned()
+    } else if suffix.len() == 1 {
+        format!("1{suffix}")
+    } else {
+        format!("2{suffix}")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateOffer {
+    pub url: String,
+    pub sha256_hex: String,
+    pub size: u64,
+}
+
+impl UpdateOffer {
+    /// Strict validation (`§6.3`): GitHub release download prefix, exact 64-char hex digest, `1..=64 MiB`.
+    pub fn validate(&self) -> Result<(), UpdateVerifyError> {
+        if !self.url.starts_with(ALLOWED_DOWNLOAD_PREFIX) {
+            return Err(UpdateVerifyError::UntrustedUrl);
+        }
+        if self.size == 0 || self.size > MAX_SETUP_BYTES {
+            return Err(UpdateVerifyError::InvalidSize);
+        }
+        if self.sha256_hex.len() != 64 || !self.sha256_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(UpdateVerifyError::MalformedDigest);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum UpdateVerifyError {
+    #[error("untrusted download URL")]
+    UntrustedUrl,
+    #[error("installer size is zero or exceeds 64 MiB")]
+    InvalidSize,
+    #[error("SHA-256 digest must be 64 hexadecimal characters")]
+    MalformedDigest,
+    #[error("failed to open installer with read-only sharing: {0}")]
+    OpenFailed(String),
+    #[error("failed reading installer: {0}")]
+    ReadFailed(String),
+    #[error("size mismatch: expected {expected} bytes, got {actual}")]
+    SizeMismatch { expected: u64, actual: u64 },
+    #[error("SHA-256 checksum mismatch")]
+    DigestMismatch,
+}
+
+pub trait InstallerLauncher {
+    fn launch_verified(&self, path: &Path, verified_handle: &File) -> Result<(), String>;
+}
+
+/// Opens `path` with `FILE_SHARE_READ` (blocking concurrent writers!), verifies size + SHA-256 from that
+/// open handle, and executes `launcher` **while keeping the file handle open** so nothing can replace the
+/// binary between hash verification and execution (`TOCTOU` defense).
+pub fn verify_and_launch_held(
+    path: &Path,
+    offer: &UpdateOffer,
+    launcher: &dyn InstallerLauncher,
+) -> Result<String, UpdateVerifyError> {
+    offer.validate()?;
+
+    let mut file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(path)
+        .map_err(|e| UpdateVerifyError::OpenFailed(e.to_string()))?;
+
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| UpdateVerifyError::ReadFailed(e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > offer.size {
+            return Err(UpdateVerifyError::SizeMismatch {
+                expected: offer.size,
+                actual: total,
+            });
+        }
+        hasher.update(&buf[..n]);
+    }
+
+    if total != offer.size {
+        return Err(UpdateVerifyError::SizeMismatch {
+            expected: offer.size,
+            actual: total,
+        });
+    }
+
+    let digest = hasher.finalize();
+    let mut actual_hex = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(actual_hex, "{b:02x}");
+    }
+    let expected_lower = offer.sha256_hex.to_ascii_lowercase();
+    if actual_hex != expected_lower {
+        return Err(UpdateVerifyError::DigestMismatch);
+    }
+
+    launcher
+        .launch_verified(path, &file)
+        .map_err(UpdateVerifyError::OpenFailed)?;
+    Ok(actual_hex)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    struct FakeLauncher {
+        launched_while_locked: Cell<bool>,
+    }
+
+    impl InstallerLauncher for FakeLauncher {
+        fn launch_verified(&self, path: &Path, _verified_handle: &File) -> Result<(), String> {
+            // Confirm exclusive-write lock: another opener requesting write access MUST fail!
+            let write_attempt = OpenOptions::new().write(true).open(path);
+            assert!(
+                write_attempt.is_err(),
+                "file must stay protected against concurrent modification until launched"
+            );
+            self.launched_while_locked.set(true);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn semver_ordering_matches_cpp_rules() {
+        let base = SemVerRelease::parse("10.0.0").expect("base");
+        let letter = SemVerRelease::parse("10.0.0a").expect("letter");
+        let build = SemVerRelease::parse("v10.0.0-A1B2-beta").expect("build");
+        assert!(letter.is_newer_than(&base));
+        assert!(build.is_newer_than(&letter));
+    }
+
+    #[test]
+    fn holds_read_share_handle_through_sha256_verify_and_launch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exe = dir.path().join("OneTaskBar-Setup.exe");
+        let payload = b"MZ-verified-installer-payload";
+        std::fs::write(&exe, payload).expect("write installer");
+
+        let mut hasher = Sha256::new();
+        hasher.update(payload);
+        let mut hex = String::new();
+        for b in hasher.finalize() {
+            let _ = write!(hex, "{b:02x}");
+        }
+
+        let offer = UpdateOffer {
+            url: format!("{ALLOWED_DOWNLOAD_PREFIX}v10.0.2/OneTaskBar-Setup.exe"),
+            sha256_hex: hex.clone(),
+            size: payload.len() as u64,
+        };
+        let launcher = FakeLauncher {
+            launched_while_locked: Cell::new(false),
+        };
+        let verified = verify_and_launch_held(&exe, &offer, &launcher).expect("verified launch");
+        assert_eq!(verified, hex);
+        assert!(launcher.launched_while_locked.get());
+
+        // Corrupted digest & bad URL rejected cleanly.
+        let bad_hash = UpdateOffer {
+            sha256_hex: "0".repeat(64),
+            ..offer.clone()
+        };
+        assert_eq!(
+            verify_and_launch_held(&exe, &bad_hash, &launcher),
+            Err(UpdateVerifyError::DigestMismatch)
+        );
+        let bad_url = UpdateOffer {
+            url: "https://example.com/OneTaskBar-Setup.exe".into(),
+            ..offer
+        };
+        assert_eq!(bad_url.validate(), Err(UpdateVerifyError::UntrustedUrl));
+    }
+}

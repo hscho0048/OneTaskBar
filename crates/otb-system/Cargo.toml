@@ -12,3 +12,15 @@ workspace = true
 otb-core = { path = "../otb-core" }
 otb-storage = { path = "../otb-storage" }
 otb-winrt = { path = "../otb-winrt" }
+crossbeam-channel.workspace = true
+parking_lot.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+windows.workspace = true
+windows-core.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

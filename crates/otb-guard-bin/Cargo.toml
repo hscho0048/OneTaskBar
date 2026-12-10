@@ -15,3 +15,6 @@ workspace = true
 [dependencies]
 otb-core = { path = "../otb-core" }
 otb-guard = { path = "../otb-guard" }
+otb-storage = { path = "../otb-storage" }
+tracing.workspace = true
+windows.workspace = true

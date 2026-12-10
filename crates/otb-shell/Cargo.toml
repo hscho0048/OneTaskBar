@@ -13,4 +13,14 @@ otb-core = { path = "../otb-core" }
 otb-i18n = { path = "../otb-i18n" }
 otb-search = { path = "../otb-search" }
 otb-storage = { path = "../otb-storage" }
+parking_lot.workspace = true
+quick-xml.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
 windows.workspace = true
+windows-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

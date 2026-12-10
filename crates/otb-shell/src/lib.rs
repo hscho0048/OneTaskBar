@@ -1,5 +1,25 @@
-//! Shell windows, icon LRU, quick-xml package logo, virtual desktops, Win32 locale/date formatting, admin IPC client.
+//! Shell windows, icon LRU, quick-xml package logo, Start/Switcher chord state, search walker,
+//! Win32 locale/date formatting, and authenticated Admin Named Pipe IPC.
 
+pub mod admin_pipe;
 pub mod i18n;
+pub mod icons;
+pub mod package_logo;
+pub mod search_impl;
+pub mod start_key;
 
-pub const CRATE_NAME: &str = "otb-shell";
+pub use admin_pipe::{
+    AdminRequest, AdminResponse, DEFAULT_ADMIN_PIPE_NAME, MAX_PIPE_FRAME_BYTES,
+    OwnedSecurityDescriptor, PipeAuthError, PipeClientPolicy, accept_and_handle_one,
+    create_current_user_pipe_server, current_process_user_sid_string, decode_request_frame,
+    process_image_path, send_pipe_request, verify_connected_client,
+};
+pub use icons::{
+    DEFAULT_ICON_CACHE_CAP, DecodedIcon, FAILED_ICON_RETRY_TTL, IconCache, IconDecoder, IconKey,
+    compute_decode_dimensions,
+};
+pub use package_logo::{
+    MAX_MANIFEST_BYTES, extract_target_size, parse_app_square44_logo, resolve_unplated_logo_in_dir,
+};
+pub use search_impl::{Win32FileWalker, Win32WindowsIndex};
+pub use start_key::{KeyReaction, ModifierState, StartKeyCommand, StartKeyState};

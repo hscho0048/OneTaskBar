@@ -11,3 +11,11 @@ workspace = true
 [dependencies]
 otb-core = { path = "../otb-core" }
 otb-storage = { path = "../otb-storage" }
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+windows.workspace = true
+windows-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

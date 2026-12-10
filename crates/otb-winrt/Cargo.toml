@@ -10,3 +10,13 @@ workspace = true
 
 [dependencies]
 otb-core = { path = "../otb-core" }
+crossbeam-channel.workspace = true
+parking_lot.workspace = true
+quick-xml.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+windows.workspace = true
+windows-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
