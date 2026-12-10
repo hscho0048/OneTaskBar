@@ -10,7 +10,7 @@ use windows::core::PCWSTR;
 
 use otb_core::text::to_wide_null;
 
-use crate::rules::{ShellWindowRole, WindowSignature, classify_window};
+use crate::rules::{ShellWindowRole, WindowSignature, classify_window, is_browser_executable};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LeaseKind {
@@ -174,7 +174,12 @@ fn role_matches_kind(kind: LeaseKind, sig: &WindowSignature) -> bool {
         LeaseKind::Overflow => role == Some(ShellWindowRole::Overflow),
         LeaseKind::Osd => role == Some(ShellWindowRole::SystemOsd),
         LeaseKind::Toast => role == Some(ShellWindowRole::ToastNotification),
-        LeaseKind::BrowserFullscreen => role == Some(ShellWindowRole::BrowserFullscreen),
+        // After a crash the user may already have left fullscreen, so the monitor-cover/caption traits no
+        // longer hold; PID + start-time + "is a browser" is enough to safely undo our style changes.
+        LeaseKind::BrowserFullscreen => {
+            role == Some(ShellWindowRole::BrowserFullscreen)
+                || is_browser_executable(&sig.exe_name, &sig.exe_full_path)
+        }
         LeaseKind::RoundedCorner | LeaseKind::MediaFlightTarget => true,
     }
 }

@@ -8,7 +8,8 @@
 //!   persistently across client sessions (`serve_one_on_persistent_pipe`) to eliminate pipe-squatting windows.
 //! - `GetTokenInformation` buffers are 8-byte aligned (`Vec<u64>`) and bounds-checked before reading.
 //! - Policy fails CLOSED if `allowed_image_paths` is empty.
-//! - Unauthorized clients are disconnected immediately without a blocking drain `read()` (prevents DoS).
+//! - Unauthorized/malformed clients are disconnected immediately: no `read()`, no reply and no
+//!   `FlushFileBuffers` (a server-side flush blocks until the client reads, so a silent client would hang the loop).
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -22,8 +23,8 @@ use otb_core::text::to_wide_null;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_PIPE_CONNECTED, FILETIME, GENERIC_READ,
-    GENERIC_WRITE, GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, FILETIME, GetLastError, HANDLE, HLOCAL,
+    INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -38,11 +39,12 @@ use windows::Win32::Security::{
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE,
-    FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-    PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT,
+    GetNamedPipeServerProcessId, PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE,
+    PIPE_WAIT, SetNamedPipeHandleState, WaitNamedPipeW,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_NAME_FORMAT,
@@ -52,6 +54,10 @@ use windows::core::{PCWSTR, PWSTR};
 
 pub const DEFAULT_ADMIN_PIPE_NAME: &str = r"\\.\pipe\OneTaskBar.AdminHelper.v1";
 pub const MAX_PIPE_FRAME_BYTES: usize = 4096;
+
+/// `FILE_GENERIC_READ | (FILE_GENERIC_WRITE & !FILE_APPEND_DATA)`. `FILE_APPEND_DATA` (0x4) equals
+/// `FILE_CREATE_PIPE_INSTANCE`, which would let a client create extra server instances.
+const PIPE_CLIENT_ACCESS: u32 = 0x0012_019B;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -109,12 +115,12 @@ pub struct OwnedSecurityDescriptor {
 impl OwnedSecurityDescriptor {
     pub fn current_user_dacl() -> Result<(Self, String), PipeAuthError> {
         let user_sid = current_process_user_sid_string()?;
-        // Least-privilege DACL (`GRGW`: Read + Write ONLY; no `GA`/`WRITE_DAC`/`FILE_CREATE_PIPE_INSTANCE`).
-        let mut sddl = format!("D:(A;;GRGW;;;{user_sid})");
+        // Least-privilege DACL: explicit mask, no `GA`/`WRITE_DAC`/`FILE_CREATE_PIPE_INSTANCE`.
+        let mut sddl = format!("D:(A;;0x{PIPE_CLIENT_ACCESS:X};;;{user_sid})");
 
         #[cfg(test)]
         for rsid in current_process_restricted_sids() {
-            sddl.push_str(&format!("(A;;GRGW;;;{rsid})"));
+            sddl.push_str(&format!("(A;;0x{PIPE_CLIENT_ACCESS:X};;;{rsid})"));
         }
 
         // Production enforces Medium-IL minimum (`ME`). Tests inside a Low-IL sandbox match Low (`LW`).
@@ -136,12 +142,14 @@ impl OwnedSecurityDescriptor {
         Ok((Self { raw: sd }, sddl))
     }
 
-    pub fn as_security_attributes(&self) -> SECURITY_ATTRIBUTES {
-        SECURITY_ATTRIBUTES {
+    /// Runs `f` with `SECURITY_ATTRIBUTES` whose pointer cannot outlive `self`.
+    pub fn with_security_attributes<R>(&self, f: impl FnOnce(&SECURITY_ATTRIBUTES) -> R) -> R {
+        let sa = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: self.raw.0,
             bInheritHandle: false.into(),
-        }
+        };
+        f(&sa)
     }
 }
 
@@ -194,11 +202,9 @@ pub fn current_process_user_sid_string() -> Result<String, PipeAuthError> {
         let mut sid_str = PWSTR::null();
         ConvertSidToStringSidW(token_user.User.Sid, &mut sid_str)
             .map_err(|e| PipeAuthError::SecurityError(e.to_string()))?;
-        let text = sid_str
-            .to_string()
-            .map_err(|e| PipeAuthError::SecurityError(e.to_string()))?;
+        let text = sid_str.to_string();
         let _ = LocalFree(Some(HLOCAL(sid_str.0.cast())));
-        Ok(text)
+        text.map_err(|e| PipeAuthError::SecurityError(e.to_string()))
     }
 }
 
@@ -420,11 +426,10 @@ pub fn decode_request_frame(raw: &[u8]) -> Result<AdminRequest, PipeAuthError> {
 /// Creates a first-instance, remote-rejected, current-user SID-locked duplex message Named Pipe server.
 pub fn create_current_user_pipe_server(pipe_name: &str) -> Result<OwnedHandle, PipeAuthError> {
     let (sd, _sddl) = OwnedSecurityDescriptor::current_user_dacl()?;
-    let sa = sd.as_security_attributes();
     let wide = to_wide_null(pipe_name);
     // SAFETY: `wide` & `sa` stay live across `CreateNamedPipeW`. Enforces `FILE_FLAG_FIRST_PIPE_INSTANCE`
     // against squatting and `PIPE_REJECT_REMOTE_CLIENTS` against remote SMB clients.
-    let handle = unsafe {
+    let handle = sd.with_security_attributes(|sa| unsafe {
         CreateNamedPipeW(
             PCWSTR(wide.as_ptr()),
             PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
@@ -433,9 +438,9 @@ pub fn create_current_user_pipe_server(pipe_name: &str) -> Result<OwnedHandle, P
             MAX_PIPE_FRAME_BYTES as u32,
             MAX_PIPE_FRAME_BYTES as u32,
             250,
-            Some(&raw const sa),
+            Some(std::ptr::from_ref(sa)),
         )
-    };
+    });
     if handle == INVALID_HANDLE_VALUE || handle.is_invalid() {
         return Err(PipeAuthError::IoError("CreateNamedPipeW failed".into()));
     }
@@ -474,69 +479,88 @@ where
                 Ok(n) => match decode_request_frame(&buf[..n]) {
                     Ok(req) => {
                         let resp = handler(&req, pid, &img);
-                        if let Ok(bytes) = serde_json::to_vec(&resp) {
-                            let _ = borrowed.write_all(&bytes);
-                            let _ = borrowed.flush();
+                        if let Ok(bytes) = serde_json::to_vec(&resp)
+                            && borrowed.write_all(&bytes).is_ok()
+                        {
+                            // Only an authenticated client that just sent a request reaches this flush and it
+                            // is waiting for the reply; flushing lets it read before the disconnect.
+                            // SAFETY: `raw_h` is the open persistent server pipe.
+                            unsafe {
+                                let _ = FlushFileBuffers(raw_h);
+                            }
                         }
                         Ok((req, resp))
                     }
-                    Err(e) => {
-                        let resp = AdminResponse::Rejected {
-                            reason: "invalid request frame".into(),
-                        };
-                        if let Ok(bytes) = serde_json::to_vec(&resp) {
-                            let _ = borrowed.write_all(&bytes);
-                            let _ = borrowed.flush();
-                        }
-                        Err(e)
-                    }
+                    // Malformed frame: drop the client without a reply (no flush => nothing can stall).
+                    Err(e) => Err(e),
                 },
                 Err(e) => Err(PipeAuthError::IoError(e.to_string())),
             }
         }
-        Err(e) => {
-            // Write rejection directly WITHOUT blocking on `read()` so 0-byte clients cannot stall the loop.
-            let resp = AdminResponse::Rejected {
-                reason: e.to_string(),
-            };
-            if let Ok(bytes) = serde_json::to_vec(&resp) {
-                let _ = borrowed.write_all(&bytes);
-                let _ = borrowed.flush();
-            }
-            Err(e)
-        }
+        // Unauthenticated: never read, write or flush; just disconnect below.
+        Err(e) => Err(e),
     };
 
-    // SAFETY: flushes and disconnects current client session while keeping `server_pipe` handle alive.
+    // SAFETY: disconnects the current client session while keeping `server_pipe` handle alive.
     unsafe {
-        let _ = FlushFileBuffers(raw_h);
         let _ = DisconnectNamedPipe(raw_h);
     }
     result
 }
 
+/// Opens the pipe with the minimal access mask. The single-instance server is briefly `ERROR_PIPE_BUSY` between
+/// sessions (disconnected, not yet listening), so wait for it a bounded number of times.
+fn open_pipe_client(wide: &[u16], flags: FILE_FLAGS_AND_ATTRIBUTES) -> windows::core::Result<HANDLE> {
+    let mut attempt = 0;
+    loop {
+        // SAFETY: `wide` is a NUL-terminated pipe name that outlives the call.
+        let opened = unsafe {
+            CreateFileW(PCWSTR(wide.as_ptr()), PIPE_CLIENT_ACCESS, FILE_SHARE_NONE, None, OPEN_EXISTING, flags, None)
+        };
+        match opened {
+            Err(e) if attempt < 5 && e.code() == ERROR_PIPE_BUSY.to_hresult() => {
+                attempt += 1;
+                // SAFETY: bounded wait for a pipe instance to become available.
+                let _ = unsafe { WaitNamedPipeW(PCWSTR(wide.as_ptr()), 200) };
+            }
+            other => return other,
+        }
+    }
+}
+
 /// Sends a single JSON-framed [`AdminRequest`] to a local Named Pipe server.
-pub fn send_pipe_request(pipe_name: &str, req: &AdminRequest) -> Result<AdminResponse, PipeAuthError> {
+///
+/// The pipe is opened with identification-only impersonation (the server cannot act as the caller), message
+/// read mode, and the server's PID must resolve to `expected_server_image` (blocks a squatting server).
+pub fn send_pipe_request(
+    pipe_name: &str,
+    expected_server_image: &Path,
+    req: &AdminRequest,
+) -> Result<AdminResponse, PipeAuthError> {
     let payload = serde_json::to_vec(req).map_err(|_| PipeAuthError::InvalidFrame)?;
     if payload.len() > MAX_PIPE_FRAME_BYTES {
         return Err(PipeAuthError::InvalidFrame);
     }
     let wide = to_wide_null(pipe_name);
-    // SAFETY: opens existing local Named Pipe with read/write access and wraps handle in `File`.
-    let handle = unsafe {
-        CreateFileW(
-            PCWSTR(wide.as_ptr()),
-            GENERIC_READ.0 | GENERIC_WRITE.0,
-            FILE_SHARE_NONE,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAGS_AND_ATTRIBUTES(0),
-            None,
-        )
-    }
-    .map_err(|e| PipeAuthError::IoError(e.to_string()))?;
-    // SAFETY: `handle` is freshly opened and uniquely owned by `File`.
+    let handle = open_pipe_client(&wide, FILE_FLAGS_AND_ATTRIBUTES(SECURITY_SQOS_PRESENT.0 | SECURITY_IDENTIFICATION.0))
+        .map_err(|e| PipeAuthError::IoError(e.to_string()))?;
+    // SAFETY: `handle` is freshly opened and uniquely owned by `File` (closed on every early return).
     let mut file = unsafe { File::from_raw_handle(handle.0) };
+
+    let mut server_pid = 0u32;
+    let mode = PIPE_READMODE_MESSAGE;
+    // SAFETY: `handle` stays open for the calls; `server_pid`/`mode` outlive them.
+    unsafe {
+        GetNamedPipeServerProcessId(handle, &mut server_pid)
+            .map_err(|e| PipeAuthError::IoError(e.to_string()))?;
+        SetNamedPipeHandleState(handle, Some(&raw const mode), None, None)
+            .map_err(|e| PipeAuthError::IoError(e.to_string()))?;
+    }
+    match process_image_path(server_pid) {
+        Some(img) if normalize_path(&img) == normalize_path(expected_server_image) => {}
+        _ => return Err(PipeAuthError::ImageQueryFailed(server_pid)),
+    }
+
     file.write_all(&payload)
         .and_then(|()| file.flush())
         .map_err(|e| PipeAuthError::IoError(e.to_string()))?;
@@ -621,7 +645,8 @@ mod tests {
     #[test]
     fn sddl_uses_grgw_not_ga_and_serves_persistently_across_sessions() {
         let (_sd, sddl) = OwnedSecurityDescriptor::current_user_dacl().expect("user sddl");
-        assert!(sddl.contains("GRGW;;;S-1-5-"));
+        assert!(sddl.contains("A;;0x12019B;;;S-1-5-"));
+        assert_eq!(PIPE_CLIENT_ACCESS & 0x4, 0, "FILE_CREATE_PIPE_INSTANCE must not be granted");
         assert!(!sddl.contains("GA;;;"));
         assert!(sddl.contains("S:(ML;;NW;;;"));
 
@@ -651,30 +676,18 @@ mod tests {
             (r1, r2)
         });
 
-        let resp1 = send_pipe_request(&pipe_name, &AdminRequest::Ping).expect("ping resp");
+        let (server_exe, _) = process_identity_info(std::process::id()).expect("server info");
+        let resp1 = send_pipe_request(&pipe_name, &server_exe, &AdminRequest::Ping).expect("ping resp");
         assert_eq!(resp1, AdminResponse::Ok);
 
-        // Unauthorized client opens pipe WITHOUT sending bytes and must receive Rejected without DoS hang!
+        // Unauthorized client opens pipe WITHOUT sending bytes: the server must disconnect it (no reply, no
+        // flush, no hang), so the client's read ends with EOF/broken pipe instead of blocking forever.
         let wide = to_wide_null(&pipe_name);
-        // SAFETY: test client opens pipe cleanly to verify non-blocking rejection response.
-        let h = unsafe {
-            CreateFileW(
-                PCWSTR(wide.as_ptr()),
-                GENERIC_READ.0 | GENERIC_WRITE.0,
-                FILE_SHARE_NONE,
-                None,
-                OPEN_EXISTING,
-                FILE_FLAGS_AND_ATTRIBUTES(0),
-                None,
-            )
-        }
-        .expect("open pipe for 0-byte check");
+        let h = open_pipe_client(&wide, FILE_FLAGS_AND_ATTRIBUTES(0)).expect("open pipe for 0-byte check");
         // SAFETY: owns raw client pipe handle for read check.
         let mut client_file = unsafe { File::from_raw_handle(h.0) };
         let mut resp_buf = [0u8; 512];
-        let n = client_file.read(&mut resp_buf).expect("read rejected");
-        let resp2: AdminResponse = serde_json::from_slice(&resp_buf[..n]).expect("parse rejected");
-        assert!(matches!(resp2, AdminResponse::Rejected { .. }));
+        assert!(matches!(client_file.read(&mut resp_buf), Ok(0) | Err(_)));
 
         let (srv1, srv2) = server_thread.join().expect("join");
         assert!(srv1.is_ok());

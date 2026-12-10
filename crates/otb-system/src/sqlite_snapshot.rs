@@ -2,7 +2,9 @@
 //! (`native/src/system/Sqlite.cpp`, §6.2 #14).
 //!
 //! Always copies the target DB (+ optional `-wal` / `-shm`) into a private `TempDir` and opens
-//! ONLY the snapshot read-only (`SQLITE_OPEN_READONLY`). If copy or open fails, callers receive `Err`
+//! ONLY the snapshot. WAL-mode databases cannot be recovered through a `SQLITE_OPEN_READONLY` connection when
+//! the live `-shm` is absent (`SQLITE_READONLY_RECOVERY`), so the private copy is opened read-write and
+//! locked down with `PRAGMA query_only = ON`. If copy or open fails, callers receive `Err`
 //! and skip that cycle cleanly without ever blocking or locking a browser profile.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -179,8 +181,8 @@ impl SqliteSnapshot {
             .map_err(|_| SqliteSnapshotError::InvalidPath)?;
         let mut db: *mut c_void = std::ptr::null_mut();
 
-        // SAFETY: opens the isolated temporary copy with `SQLITE_OPEN_READONLY`.
-        let rc = unsafe { (lib.open_v2)(c_path.as_ptr(), &mut db, SQLITE_OPEN_READONLY, std::ptr::null()) };
+        // SAFETY: opens the isolated temporary copy read-write so WAL recovery can rebuild the missing `-shm`.
+        let rc = unsafe { (lib.open_v2)(c_path.as_ptr(), &mut db, SQLITE_OPEN_READWRITE, std::ptr::null()) };
         if rc != SQLITE_OK || db.is_null() {
             if !db.is_null() {
                 // SAFETY: closes failed connection handle if allocated.
@@ -196,12 +198,33 @@ impl SqliteSnapshot {
             let _ = (lib.busy_timeout)(db, 200);
         }
 
-        Ok(Self {
+        let snapshot = Self {
             lib,
             db,
             _temp_dir: temp_dir,
             snapshot_path: snap_db,
-        })
+        };
+        // Fail closed: if the connection cannot be made query-only, drop it (closes the handle).
+        snapshot.run_statement("PRAGMA query_only = ON;")?;
+        Ok(snapshot)
+    }
+
+    fn run_statement(&self, sql: &str) -> Result<(), SqliteSnapshotError> {
+        let c_sql = CString::new(sql).map_err(|_| SqliteSnapshotError::InvalidPath)?;
+        let mut stmt: *mut c_void = std::ptr::null_mut();
+        // SAFETY: prepares, steps once and finalizes a statement on the open snapshot handle.
+        unsafe {
+            let rc = (self.lib.prepare_v2)(self.db, c_sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut());
+            if rc != SQLITE_OK || stmt.is_null() {
+                return Err(SqliteSnapshotError::SqliteCode(rc));
+            }
+            let step_rc = (self.lib.step)(stmt);
+            let _ = (self.lib.finalize)(stmt);
+            if step_rc != SQLITE_DONE && step_rc != SQLITE_ROW {
+                return Err(SqliteSnapshotError::SqliteCode(step_rc));
+            }
+        }
+        Ok(())
     }
 
     pub fn snapshot_path(&self) -> &Path {
@@ -355,6 +378,47 @@ fn write_temp_sqlite_fixture(path: &Path, sql_statements: &[&str]) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WAL database with an uncheckpointed row and no `-shm` copy (what Chrome/Edge/wpndatabase look like live).
+    #[test]
+    fn reads_uncheckpointed_wal_rows_without_shm() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("wal.db");
+        let Ok(lib) = WinsqliteLib::load_system() else {
+            return;
+        };
+        let c_path = CString::new(db_path.to_string_lossy().as_bytes()).expect("path");
+        let mut db: *mut c_void = std::ptr::null_mut();
+        // SAFETY: fixture connection stays open (so the WAL is not checkpointed) until the end of the test.
+        unsafe {
+            assert_eq!(
+                (lib.open_v2)(c_path.as_ptr(), &mut db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, std::ptr::null()),
+                SQLITE_OK
+            );
+            for sql in [
+                c"PRAGMA journal_mode=WAL;",
+                c"PRAGMA wal_autocheckpoint=0;",
+                c"CREATE TABLE t (v TEXT);",
+                c"INSERT INTO t VALUES ('in-wal');",
+            ] {
+                let mut stmt: *mut c_void = std::ptr::null_mut();
+                assert_eq!((lib.prepare_v2)(db, sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut()), SQLITE_OK);
+                let _ = (lib.step)(stmt);
+                let _ = (lib.finalize)(stmt);
+            }
+        }
+        assert!(PathBuf::from(format!("{}-wal", db_path.display())).is_file());
+
+        let snap = SqliteSnapshot::open_readonly(&db_path, DEFAULT_MAX_SNAPSHOT_BYTES).expect("wal snapshot");
+        let rows = snap.query_rows("SELECT v FROM t", |r| r.text(0)).expect("query wal rows");
+        assert_eq!(rows, vec!["in-wal".to_owned()]);
+        assert!(snap.run_statement("INSERT INTO t VALUES ('x')").is_err(), "query_only must reject writes");
+        drop(snap);
+        // SAFETY: closes the fixture connection.
+        unsafe {
+            let _ = (lib.close_v2)(db);
+        }
+    }
 
     #[test]
     fn opens_temp_snapshot_readonly_and_skips_missing_or_oversized_source() {

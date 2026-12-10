@@ -2,11 +2,13 @@
 //! pre-exit crash dump event signaling, emergency chord detector (`Ctrl+Shift+Tab+1`),
 //! and Win32 runtime `GuardSystem` adapter.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use otb_core::text::to_wide_null;
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, HWND, RECT, SetLastError, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, HWND, LPARAM, LRESULT, RECT, SetLastError, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows::Win32::Graphics::Gdi::{
@@ -15,16 +17,20 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::{
     CreateEventW, GetExitCodeProcess, GetProcessTimes, OpenMutexW, OpenProcess,
-    PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    QueryFullProcessImageNameW, SYNCHRONIZATION_ACCESS_RIGHTS, WaitForMultipleObjects,
-    WaitForSingleObject,
+    PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    QueryFullProcessImageNameW, SYNCHRONIZATION_ACCESS_RIGHTS, SetEvent, TerminateProcess,
+    WaitForMultipleObjects, WaitForSingleObject,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_1, VK_CONTROL, VK_SHIFT, VK_TAB};
 use windows::Win32::UI::Shell::{ABM_REMOVE, ABM_SETSTATE, APPBARDATA, SHAppBarMessage};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GA_ROOT, GetAncestor, GetClassNameW, GetWindowLongPtrW,
-    GetWindowRect, GetWindowTextLengthW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
-    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LWA_COLORKEY, SetLayeredWindowAttributes,
-    SetWindowLongPtrW, WS_EX_LAYERED,
+    CallNextHookEx, DispatchMessageW, FindWindowExW, FindWindowW, GA_ROOT, GWL_EXSTYLE, GWL_STYLE,
+    GetAncestor, GetClassNameW, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowThreadProcessId, HC_ACTION, IsWindow, IsWindowVisible, KBDLLHOOKSTRUCT,
+    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LWA_COLORKEY, MSG, RemovePropW, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+    WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WS_EX_LAYERED, WS_EX_TRANSPARENT, WS_THICKFRAME,
 };
 use windows::core::{PCSTR, PCWSTR, PWSTR, w};
 
@@ -215,6 +221,28 @@ fn checked_set_window_long(hwnd: HWND, index: windows::Win32::UI::WindowsAndMess
     }
 }
 
+/// Forces a non-client/frame recalculation after `GWL_STYLE` / `GWL_EXSTYLE` was restored.
+fn refresh_frame(hwnd: HWND) -> bool {
+    // SAFETY: position/size/z-order untouched; only `SWP_FRAMECHANGED` is requested.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        )
+        .is_ok()
+    }
+}
+
+/// Restores only the bits in `managed` from `original`, preserving every other live bit.
+fn merge_style_bits(current: isize, original: isize, managed: isize) -> isize {
+    (current & !managed) | (original & managed)
+}
+
 /// Real Win32 runtime adapter for `otb-guard-bin` / recovery checks.
 pub struct Win32GuardSystem;
 
@@ -278,7 +306,7 @@ impl GuardSystem for Win32GuardSystem {
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
             let (exe_name, exe_full_path, start_100ns) =
                 query_process_info(pid).unwrap_or_default();
-            let style = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWL_STYLE);
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
             let is_root = GetAncestor(hwnd, GA_ROOT) == hwnd;
             let visible = IsWindowVisible(hwnd).as_bool();
             let band = query_window_band(hwnd);
@@ -360,11 +388,19 @@ impl GuardSystem for Win32GuardSystem {
                 LeaseKind::BrowserFullscreen => {
                     let mut ok = true;
                     if let Some(orig_style) = entry.style {
-                        ok &= checked_set_window_long(
+                        // Only `WS_THICKFRAME` is toggled by the app; keep any other live style bit.
+                        let cur = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                        let managed = WS_THICKFRAME.0 as isize;
+                        ok &= checked_set_window_long(hwnd, GWL_STYLE, merge_style_bits(cur, orig_style, managed));
+                    }
+                    if let Some(border) = entry.dwm_border {
+                        ok &= DwmSetWindowAttribute(
                             hwnd,
-                            windows::Win32::UI::WindowsAndMessaging::GWL_STYLE,
-                            orig_style,
-                        );
+                            windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(DWMWA_BORDER_COLOR as i32),
+                            (&border as *const i32).cast(),
+                            std::mem::size_of::<i32>() as u32,
+                        )
+                        .is_ok();
                     }
                     if let Some(corner) = entry.dwm_corner {
                         ok &= DwmSetWindowAttribute(
@@ -375,13 +411,20 @@ impl GuardSystem for Win32GuardSystem {
                         )
                         .is_ok();
                     }
+                    ok &= refresh_frame(hwnd);
                     ok
                 }
                 LeaseKind::Taskbar | LeaseKind::Overflow | LeaseKind::Osd | LeaseKind::Toast => {
+                    // Drop the guard-owned mask properties so a stale mask can't re-apply after recovery.
+                    let _ = RemovePropW(hwnd, w!("OneTaskBar.TaskbarMask.v1"));
+                    let _ = RemovePropW(hwnd, w!("OneTaskBar.TaskbarMaskColor.v1"));
+                    // Restore only the layered/transparent bits the app added; keep other live ex-style bits.
+                    let cur_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                    let managed_ex = (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as isize;
                     let mut ok = checked_set_window_long(
                         hwnd,
-                        windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE,
-                        entry.ex_style,
+                        GWL_EXSTYLE,
+                        merge_style_bits(cur_ex, entry.ex_style, managed_ex),
                     );
                     if (entry.ex_style & (WS_EX_LAYERED.0 as isize)) != 0 {
                         let flags = entry.layered_flags & (LWA_ALPHA.0 | LWA_COLORKEY.0);
@@ -398,12 +441,9 @@ impl GuardSystem for Win32GuardSystem {
                         .is_ok();
                     }
                     if let Some(orig_style) = entry.style {
-                        ok &= checked_set_window_long(
-                            hwnd,
-                            windows::Win32::UI::WindowsAndMessaging::GWL_STYLE,
-                            orig_style,
-                        );
+                        ok &= checked_set_window_long(hwnd, GWL_STYLE, orig_style);
                     }
+                    ok &= refresh_frame(hwnd);
                     ok
                 }
             }
@@ -451,21 +491,39 @@ pub enum WatchedOutcome {
     CrashSignaledWhileAlive,
 }
 
-/// Waits on BOTH `watched_pid` and optional `crash_event_name`. If `crash_event_name` is signaled
-/// BEFORE the watched process exits, calls `on_crash_alive(pid)` while the process is STILL LIVE so
-/// `MiniDumpWriteDump` captures valid live memory before termination!
+/// Waits on BOTH `pid` and optional `crash_event_name`. If the event is signaled BEFORE the watched process exits,
+/// calls `on_crash_alive(pid)` while the process is STILL LIVE (`MiniDumpWriteDump` needs live memory), then
+/// signals `<crash_event_name>.Done` so the app can finish exiting, and keeps waiting for the REAL exit: a
+/// stray/early signal never ends the guard while the app is alive.
+///
+/// `expected_start_100ns` (from `--watched-start`) is verified with `GetProcessTimes`; a mismatch means the PID
+/// was reused and returns `None` without watching an unrelated process.
 pub fn watch_process_until_exit_or_crash<F>(
     pid: u32,
+    expected_start_100ns: Option<u64>,
     crash_event_name: Option<&str>,
     mut on_crash_alive: F,
 ) -> Option<u32>
 where
     F: FnMut(u32),
 {
-    // SAFETY: waits on target process + optional named event handle using documented Win32 synchronization APIs.
+    // SAFETY: waits on target process + optional named event handles using documented Win32 synchronization APIs.
     unsafe {
         let proc_h =
             OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        if let Some(expected) = expected_start_100ns {
+            let mut created = Default::default();
+            let mut exit = Default::default();
+            let mut kernel = Default::default();
+            let mut user = Default::default();
+            let times_ok = GetProcessTimes(proc_h, &mut created, &mut exit, &mut kernel, &mut user).is_ok();
+            let actual = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+            if !times_ok || actual != expected {
+                let _ = CloseHandle(proc_h);
+                return None;
+            }
+        }
+
         let event_h = crash_event_name.and_then(|name| {
             let wide = to_wide_null(name);
             CreateEventW(None, true, false, PCWSTR(wide.as_ptr())).ok()
@@ -476,7 +534,14 @@ where
             let signaled = WaitForMultipleObjects(&handles, false, u32::MAX);
             if signaled.0 == WAIT_OBJECT_0.0 + 1 {
                 on_crash_alive(pid);
-                let _ = WaitForSingleObject(proc_h, 5000);
+                if let Some(name) = crash_event_name {
+                    let done = to_wide_null(&format!("{name}.Done"));
+                    if let Ok(done_h) = CreateEventW(None, true, false, PCWSTR(done.as_ptr())) {
+                        let _ = SetEvent(done_h);
+                        let _ = CloseHandle(done_h);
+                    }
+                }
+                let _ = WaitForSingleObject(proc_h, u32::MAX);
             }
             let _ = CloseHandle(ev);
         } else {
@@ -490,14 +555,99 @@ where
     }
 }
 
+static CHORD_TARGET_PID: AtomicU32 = AtomicU32::new(0);
+static CHORD_TARGET_START: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static CHORD: RefCell<EmergencyChordDetector> = RefCell::new(EmergencyChordDetector::default());
+}
+
+/// Terminates the watched app (after a PID-reuse check) so the guard's wait ends and lease recovery runs.
+fn terminate_watched_process() {
+    let pid = CHORD_TARGET_PID.load(Ordering::Relaxed);
+    let expected_start = CHORD_TARGET_START.load(Ordering::Relaxed);
+    if pid == 0 {
+        return;
+    }
+    if expected_start != 0 && query_process_info(pid).is_none_or(|(_, _, start)| start != expected_start) {
+        return;
+    }
+    // SAFETY: opens the verified watched process with `PROCESS_TERMINATE` only and closes the handle.
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+            let _ = TerminateProcess(h, 1);
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
+unsafe extern "system" fn chord_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && lparam.0 != 0 {
+        // SAFETY: for `HC_ACTION` + `WH_KEYBOARD_LL`, `lparam` points to a valid `KBDLLHOOKSTRUCT`.
+        let vk = unsafe { (*(lparam.0 as *const KBDLLHOOKSTRUCT)).vkCode };
+        let msg = wparam.0 as u32;
+        let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+        if is_down || msg == WM_KEYUP || msg == WM_SYSKEYUP {
+            // The current key's async state is not updated yet inside an LL hook, so OR in the event's own vk.
+            // SAFETY: `GetAsyncKeyState` is a read-only keyboard state query.
+            let held = |k: u16| unsafe { GetAsyncKeyState(i32::from(k)) } < 0;
+            let ctrl = held(VK_CONTROL.0);
+            let shift = held(VK_SHIFT.0);
+            let tab = vk == u32::from(VK_TAB.0) || held(VK_TAB.0);
+            let one = vk == u32::from(VK_1.0) || held(VK_1.0);
+            if CHORD.with(|c| c.borrow_mut().on_key(is_down, ctrl, shift, tab, one)) {
+                terminate_watched_process();
+            }
+        }
+    }
+    // SAFETY: forwards to the next hook in the chain with the original arguments.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// Installs the global `Ctrl+Shift+Tab+1` escape hatch (`Takeover.cpp:196-212`) on its own message-loop thread.
+/// On the chord the watched app is terminated, which ends the guard's wait and restores the taskbar/windows.
+pub fn spawn_emergency_chord_thread(watched_pid: u32, watched_start_100ns: Option<u64>) -> std::io::Result<()> {
+    CHORD_TARGET_PID.store(watched_pid, Ordering::Relaxed);
+    CHORD_TARGET_START.store(watched_start_100ns.unwrap_or(0), Ordering::Relaxed);
+    std::thread::Builder::new()
+        .name("otb-guard-chord".into())
+        .spawn(|| {
+            // SAFETY: installs a low-level hook on this thread, pumps its message loop and unhooks on exit.
+            unsafe {
+                let Ok(hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(chord_hook_proc), None, 0) else {
+                    tracing::warn!("emergency chord hook unavailable");
+                    return;
+                };
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    DispatchMessageW(&msg);
+                }
+                let _ = UnhookWindowsHookEx(hook);
+            }
+        })
+        .map(|_| ())
+}
+
 /// Legacy single-handle wait helper preserved for compatibility.
 pub fn wait_for_watched_process(pid: u32) -> Option<u32> {
-    watch_process_until_exit_or_crash(pid, None, |_| {})
+    watch_process_until_exit_or_crash(pid, None, None, |_| {})
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn style_bit_merge_keeps_unmanaged_bits() {
+        assert_eq!(merge_style_bits(0b1010, 0b0101, 0b0011), 0b1001);
+    }
+
+    #[test]
+    fn watch_rejects_reused_pid_by_start_time() {
+        let pid = std::process::id();
+        let (_, _, start) = query_process_info(pid).expect("self info");
+        assert_eq!(watch_process_until_exit_or_crash(pid, Some(start.wrapping_add(1)), None, |_| {}), None);
+    }
 
     #[test]
     fn parses_guard_cli_with_crash_event_and_probes_live_window_signature() {

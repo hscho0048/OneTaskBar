@@ -78,6 +78,9 @@ pub struct KeyReaction {
     /// When `true`, caller injects [`VK_UNUSED_MASK`] (`0xE8`) down/up to suppress Windows' Start menu
     /// activation while completing the custom chord (`StartKey.cpp:156, 170, 184`).
     pub emit_mask_key: bool,
+    /// Set when the physical Win key-up was swallowed: the caller must also inject a synthetic key-up for this
+    /// VK (`KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP`, `StartKey.cpp:156`) or the system keeps Win logically held.
+    pub release_win_vk: Option<u32>,
     pub commands: Vec<StartKeyCommand>,
 }
 
@@ -112,6 +115,7 @@ impl StartKeyState {
                 if self.solo_win && !other_mods && self.take_start {
                     out.swallow = true;
                     out.emit_mask_key = true;
+                    out.release_win_vk = Some(vk);
                     out.commands.push(StartKeyCommand::OpenStart);
                     return out;
                 }
@@ -235,12 +239,13 @@ mod tests {
         assert!(!sk.on_key(VK_LWIN, true, ModifierState::default()).swallow);
         let rel = sk.on_key(VK_LWIN, false, ModifierState::default());
         assert!(rel.swallow && rel.emit_mask_key);
+        assert_eq!(rel.release_win_vk, Some(VK_LWIN), "swallowed solo Win-up needs a synthetic Win-up");
         assert_eq!(rel.commands, vec![StartKeyCommand::OpenStart]);
 
         // Win+S triggers OpenSearch with mask key; Win+Shift+S passes through to Windows!
         sk.on_key(VK_LWIN, true, ModifierState { win: true, ..Default::default() });
         let win_s = sk.on_key(VK_S, true, ModifierState { win: true, ..Default::default() });
-        assert!(win_s.swallow && win_s.emit_mask_key);
+        assert!(win_s.swallow && win_s.emit_mask_key && win_s.release_win_vk.is_none());
         assert_eq!(win_s.commands, vec![StartKeyCommand::OpenSearch]);
         assert!(sk.on_key(VK_S, false, ModifierState::default()).swallow);
         assert!(!sk.on_key(VK_LWIN, false, ModifierState::default()).swallow);

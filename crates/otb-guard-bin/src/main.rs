@@ -4,7 +4,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use otb_guard::{
     LeaseStore, MiniDumpKind, Win32GuardSystem, format_dump_filename, parse_guard_cli,
-    recover_leases, watch_process_until_exit_or_crash, write_process_minidump,
+    recover_leases, spawn_emergency_chord_thread, watch_process_until_exit_or_crash,
+    write_process_minidump,
 };
 
 fn main() {
@@ -21,10 +22,15 @@ fn main() {
         .unwrap_or_else(|| format!("Local\\OneTaskBar.CrashDump.{}", opts.watched_pid));
     let dump_dir = opts.dump_dir.clone();
 
+    // Escape hatch must be live BEFORE the app starts hiding the taskbar.
+    if let Err(err) = spawn_emergency_chord_thread(opts.watched_pid, opts.watched_start_100ns) {
+        tracing::warn!(error = %err, "emergency chord thread not started");
+    }
+
     // Wait on BOTH watched process termination AND pre-exit crash signal so MiniDumpWriteDump
     // captures memory WHILE the watched process is still alive (never post-mortem on dead/reused PID!).
     let _exit_code =
-        watch_process_until_exit_or_crash(opts.watched_pid, Some(&crash_event), |live_pid| {
+        watch_process_until_exit_or_crash(opts.watched_pid, opts.watched_start_100ns, Some(&crash_event), |live_pid| {
             if let Some(ref dir) = dump_dir {
                 let ts = SystemTime::now()
                     .duration_since(UNIX_EPOCH)

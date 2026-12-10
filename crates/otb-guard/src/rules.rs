@@ -6,6 +6,7 @@
 
 /// Desktop/shell Z-order band constants observed on Windows 10/11 (`OsdGate.cpp:52`).
 pub const ZBID_DESKTOP: u32 = 1;
+pub const ZBID_IMMERSIVE_NOTIFICATION: u32 = 4;
 pub const ZBID_ABOVELOCK_UX: u32 = 18;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +130,7 @@ pub fn classify_window(sig: &WindowSignature) -> Option<ShellWindowRole> {
         if sig.automation_id == "ToastCenterWindow"
             || sig.automation_id == "ToastWindow"
             || sig.band == ZBID_ABOVELOCK_UX
+            || sig.band == ZBID_IMMERSIVE_NOTIFICATION
             || (sig.automation_id.is_empty() && sig.has_desktop_xaml_child)
         {
             return Some(ShellWindowRole::ToastNotification);

@@ -148,13 +148,16 @@ pub fn safe_within(folder: &Path, relative: &str) -> Option<PathBuf> {
             return None;
         }
     }
-    if folder.exists()
-        && joined.exists()
-        && let (Ok(canon_root), Ok(canon_target)) =
+    if folder.exists() && joined.exists() {
+        // Fail closed: if either side cannot be canonicalized, refuse the path.
+        let (Ok(canon_root), Ok(canon_target)) =
             (std::fs::canonicalize(folder), std::fs::canonicalize(&joined))
-        && !canon_target.starts_with(&canon_root)
-    {
-        return None;
+        else {
+            return None;
+        };
+        if !canon_target.starts_with(&canon_root) {
+            return None;
+        }
     }
     Some(joined)
 }
