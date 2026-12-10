@@ -4,10 +4,12 @@ pub mod battery_pill;
 pub mod glass_menu;
 pub mod marquee;
 pub mod outside_click;
+pub mod outside_click_hook;
 pub mod pill_slider;
 pub mod scroll_view;
 pub mod text;
 pub mod text_field;
+pub mod touch_bridge;
 pub mod touch_input;
 
 pub use battery_pill::{
@@ -20,6 +22,7 @@ pub use glass_menu::{
 };
 pub use marquee::{Marquee, MarqueeEnvironment};
 pub use outside_click::{OutsideClickManager, OutsideClickToken};
+pub use outside_click_hook::OutsideClickHook;
 pub use pill_slider::{
     PillSliderFill, PillSliderLayout, compute_classic_slider_layout, compute_glass_slider_layout,
     draw_classic_slider, draw_glass_slider,
@@ -30,6 +33,7 @@ pub use text::{
     quantize_half_pt, quantized_pt,
 };
 pub use text_field::TextField;
+pub use touch_bridge::{WindowMessage, handle_window_message, sample_from_message};
 pub use touch_input::{
     CONTEXT_HOLD_MS, EmittedMouseEvent, HOLD_MS, PointerEventKind, PointerSample, TouchInput,
     TouchScroll, WHEEL_DELTA,
