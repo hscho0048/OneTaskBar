@@ -76,6 +76,19 @@ impl TextFormatCache {
     }
 
     pub fn with_capacity(write_factory: &IDWriteFactory, capacity: usize) -> Self {
+        let locale = query_user_locale_w();
+        Self::with_capacity_and_locale_w(write_factory, capacity, locale)
+    }
+
+    pub fn with_locale(write_factory: &IDWriteFactory, capacity: usize, locale: &str) -> Self {
+        Self::with_capacity_and_locale_w(write_factory, capacity, to_wide_null(locale))
+    }
+
+    fn with_capacity_and_locale_w(
+        write_factory: &IDWriteFactory,
+        capacity: usize,
+        locale: Vec<u16>,
+    ) -> Self {
         let ui_family = if font_exists(write_factory, "Segoe UI Variable Text") {
             "Segoe UI Variable Text".to_owned()
         } else {
@@ -91,9 +104,24 @@ impl TextFormatCache {
             ui_family,
             symbol_family,
             message_family,
-            locale: to_wide_null("ko-kr"),
+            locale,
             lru: LruCache::new(capacity),
         }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.lru.clear();
+    }
+
+    #[inline]
+    pub fn locale_name(&self) -> String {
+        let end = self
+            .locale
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(self.locale.len());
+        String::from_utf16_lossy(&self.locale[..end])
     }
 
     #[inline]
@@ -300,6 +328,22 @@ fn font_exists(write_factory: &IDWriteFactory, family: &str) -> bool {
     }
 }
 
+fn query_user_locale_w() -> Vec<u16> {
+    let mut buf = [0u16; 85];
+    // SAFETY: `buf` is a 85-`u16` (`LOCALE_NAME_MAX_LENGTH`) mutable slice passed to `GetUserDefaultLocaleName`.
+    let written = unsafe { windows::Win32::Globalization::GetUserDefaultLocaleName(&mut buf) };
+    if written > 0 {
+        let len = (written as usize).min(buf.len());
+        let mut out = buf[..len].to_vec();
+        if out.last() != Some(&0) {
+            out.push(0);
+        }
+        out
+    } else {
+        vec![0]
+    }
+}
+
 fn query_message_font_family() -> String {
     let mut metrics = NONCLIENTMETRICSW {
         cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
@@ -337,6 +381,7 @@ mod tests {
         assert_eq!(quantize_half_pt(12.26), 25);
         assert_eq!(quantized_pt(12.26), 12.5);
 
+        let _com = otb_gfx::ComApartment::sta().expect("COM STA");
         let dev = GraphicsDevice::new().expect("graphics device");
         let mut cache = TextFormatCache::with_capacity(dev.write_factory(), 2);
 
@@ -359,5 +404,11 @@ mod tests {
             .ui(dev.write_factory(), 16.0, 400, TextAlign::Leading)
             .expect("fmt 16.0");
         assert_eq!(cache.len(), 2);
+
+        cache.clear();
+        assert!(cache.is_empty());
+
+        let en = TextFormatCache::with_locale(dev.write_factory(), 4, "en-us");
+        assert_eq!(en.locale_name(), "en-us");
     }
 }

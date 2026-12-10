@@ -1,11 +1,15 @@
 //! Capsule sliders (Glass & Classic) preserving `Pill` tracks and low-value `Circle` dots (`native/src/ui/PillSlider.h`, `PillSlider.cpp`).
 
 use otb_core::{Color, Rect};
-use otb_theme::{CornerShape, DrawCtx, ThemeStyle, fill_shape, on_face_color, stroke_shape};
-use windows::Win32::Graphics::Direct2D::Common::D2D1_GRADIENT_STOP;
+use otb_gfx::LayerGuard;
+use otb_theme::{
+    CornerShape, DrawCtx, ThemeStyle, fill_shape, on_face_color, stroke_g2_with_brush, stroke_shape,
+};
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_GRADIENT_STOP, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_BRUSH_PROPERTIES, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, ID2D1RenderTarget,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BRUSH_PROPERTIES, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, ID2D1Brush, ID2D1RenderTarget,
 };
 use windows::core::{Interface, Result as WinResult};
 use windows_numerics::{Matrix3x2, Vector2};
@@ -111,6 +115,33 @@ pub fn draw_glass_slider(
     }
 
     if let Some(fill) = layout.fill {
+        dc.geom_cache.bind_generation(dc.generation);
+        let track_mask = dc
+            .geom_cache
+            .get_or_build(dc.factory, layout.track_rect, layout.track_shape)?;
+        let layer_params = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: D2D_RECT_F {
+                left: layout.track_rect.left,
+                top: layout.track_rect.top,
+                right: layout.track_rect.right,
+                bottom: layout.track_rect.bottom,
+            },
+            geometricMask: std::mem::ManuallyDrop::new(Some(track_mask)),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2 {
+                M11: 1.0,
+                M12: 0.0,
+                M21: 0.0,
+                M22: 1.0,
+                M31: layout.track_rect.left,
+                M32: layout.track_rect.top,
+            },
+            opacity: 1.0,
+            opacityBrush: std::mem::ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+        };
+        let _layer = LayerGuard::push(dc.ctx, &layer_params, None);
+        let _ = std::mem::ManuallyDrop::into_inner(layer_params.geometricMask);
         let fill_color = if style.glass95() {
             on_face_color(style, 1.0)
         } else {
@@ -120,7 +151,7 @@ pub fn draw_glass_slider(
     }
 
     if style.glass95() && optics {
-        // Soft glass optics rim at 0.65 DIP (`PillSlider.cpp:62-80`).
+        // Soft glass optics rim at 0.65 DIP (`PillSlider.cpp:62-80`), matching inset via `stroke_g2_with_brush` (§1.5-C #8, #10).
         let rim_stops = [
             D2D1_GRADIENT_STOP {
                 position: 0.0,
@@ -139,25 +170,16 @@ pub fn draw_glass_slider(
                 color: to_d2d_color(Color::from_rgba8(84, 108, 142, 58)),
             },
         ];
-        let (inset_rect, inset_shape) = otb_theme::stroke_g2(rect, CornerShape::Pill, 1.3);
-        let geom = dc
-            .geom_cache
-            .get_or_build(dc.factory, inset_rect, inset_shape)?;
-        let bw = inset_rect.width();
-        // SAFETY: gradient collection and linear gradient brush constructed cleanly on `dc.ctx`.
-        unsafe {
+        let bw = (rect.width() - 0.65).max(0.0);
+        let bh = (rect.height() - 0.65).max(0.0);
+        // SAFETY: `rim_stops` stays alive during `CreateGradientStopCollection` and `CreateLinearGradientBrush`.
+        let rim_brush: ID2D1Brush = unsafe {
             let rt: ID2D1RenderTarget = dc.ctx.cast()?;
             let collection =
                 rt.CreateGradientStopCollection(&rim_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
             let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                startPoint: Vector2 {
-                    X: inset_rect.left + bw * 0.18,
-                    Y: inset_rect.top,
-                },
-                endPoint: Vector2 {
-                    X: inset_rect.left + bw * 0.78,
-                    Y: inset_rect.bottom,
-                },
+                startPoint: Vector2 { X: bw * 0.18, Y: 0.0 },
+                endPoint: Vector2 { X: bw * 0.78, Y: bh },
             };
             let brush_props = D2D1_BRUSH_PROPERTIES {
                 opacity: 1.0,
@@ -170,11 +192,11 @@ pub fn draw_glass_slider(
                     M32: 0.0,
                 },
             };
-            let rim_brush = dc
-                .ctx
-                .CreateLinearGradientBrush(&props, Some(&brush_props), &collection)?;
-            dc.ctx.DrawGeometry(&geom, &rim_brush, 0.65, None);
-        }
+            dc.ctx
+                .CreateLinearGradientBrush(&props, Some(&brush_props), &collection)?
+                .cast()?
+        };
+        stroke_g2_with_brush(dc, rect, CornerShape::Pill, 0.65, &rim_brush)?;
     }
     Ok(())
 }
@@ -228,5 +250,39 @@ mod tests {
         let high_fill = high.fill.expect("fill at 55%");
         assert_eq!(high_fill.shape, CornerShape::Pill);
         assert!((high_fill.rect.width() - 116.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn glass_slider_draws_0_5_100_percent_with_outer_pill_clip_and_065_rim() {
+        let _com = otb_gfx::ComApartment::sta().expect("COM STA");
+        let dev = otb_gfx::GraphicsDevice::new().expect("GraphicsDevice");
+        let dir = std::env::temp_dir().join(format!("otb-slider-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        for pct in [0, 5, 100] {
+            let out = dir.join(format!("slider-{pct}.png"));
+            otb_gfx::render_offscreen_to_png(&dev, 240, 60, 1.0, &out, |ctx| {
+                let mut geom_cache = otb_theme::GeometryCache::default();
+                let mut paint_cache = otb_theme::PaintCache::default();
+                let mut dc = DrawCtx {
+                    ctx,
+                    factory: dev.d2d_factory(),
+                    geom_cache: &mut geom_cache,
+                    paint_cache: &mut paint_cache,
+                    generation: dev.generation(),
+                };
+                draw_glass_slider(
+                    &mut dc,
+                    ThemeStyle::default(),
+                    Rect::from_xywh(20.0, 14.0, 200.0, 32.0),
+                    pct,
+                    true,
+                    false,
+                )
+                .expect("draw_glass_slider");
+            })
+            .expect("render offscreen");
+            assert!(std::fs::metadata(&out).expect("png metadata").len() > 100);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

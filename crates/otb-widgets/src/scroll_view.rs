@@ -1,6 +1,7 @@
 //! Vertically scrolled feathered viewport + `Pill` thumb (`native/src/ui/ScrollView.h`, `ScrollView.cpp`).
 
 use otb_core::{Color, Rect};
+use otb_gfx::{ClipGuard, LayerGuard};
 use otb_theme::{CornerShape, DrawCtx, fill_shape, to_d2d_color};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_GRADIENT_STOP, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
@@ -79,19 +80,24 @@ impl ScrollView {
             let t = (self.offset / self.range).clamp(0.0, 1.0);
             let top = view.top + (height - length) * t;
             self.thumb = Some(Rect::from_ltrb(view.right - self.bar, top, view.right, top + length));
+        } else {
+            self.dragging = false;
         }
         let above = self.range > 1.0 && self.offset > 1.0;
         let below = self.range > 1.0 && self.range - self.offset > 1.0;
         (above, below)
     }
 
-    /// Begins clipped/feathered scroll viewport (`ScrollView.cpp:7-40`).
-    pub fn begin(
+    /// Draws clipped/feathered scroll viewport and `Pill` thumb (`ScrollView.cpp:7-52`).
+    ///
+    /// Uses RAII [`LayerGuard`] / [`ClipGuard`] so early `?` returns from `body` always pop cleanly (§1.5-D #11).
+    pub fn draw(
         &mut self,
-        dc: &DrawCtx<'_>,
+        dc: &mut DrawCtx<'_>,
         area: Rect,
         at: f32,
         content_height: f32,
+        body: impl FnOnce(&mut DrawCtx<'_>) -> WinResult<()>,
     ) -> WinResult<()> {
         let (above, below) = self.update_layout(area, at, content_height);
         let height = area.height().max(0.0);
@@ -123,8 +129,8 @@ impl ScrollView {
                     color: to_d2d_color(Color::new(0.0, 0.0, 0.0, if below { 0.0 } else { 1.0 })),
                 },
             ];
-            // SAFETY: gradient mask & layer match `end()` pop order.
-            unsafe {
+            // SAFETY: `stops` lives across `CreateGradientStopCollection` and `CreateLinearGradientBrush`.
+            let mask = unsafe {
                 let rt: ID2D1RenderTarget = dc.ctx.cast()?;
                 let collection = rt.CreateGradientStopCollection(
                     &stops,
@@ -149,40 +155,34 @@ impl ScrollView {
                         M32: 0.0,
                     },
                 };
-                let mask = dc
-                    .ctx
-                    .CreateLinearGradientBrush(&props, Some(&brush_props), &collection)?;
-                let params = D2D1_LAYER_PARAMETERS1 {
-                    contentBounds: clip_rect,
-                    geometricMask: std::mem::ManuallyDrop::new(None),
-                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_ALIASED,
-                    maskTransform: brush_props.transform,
-                    opacity: 1.0,
-                    opacityBrush: std::mem::ManuallyDrop::new(Some(mask.into())),
-                    layerOptions: D2D1_LAYER_OPTIONS1_NONE,
-                };
-                dc.ctx.PushLayer(&params, None);
-                let _ = std::mem::ManuallyDrop::into_inner(params.opacityBrush);
-                self.layered = true;
-            }
+                dc.ctx
+                    .CreateLinearGradientBrush(&props, Some(&brush_props), &collection)?
+            };
+            let params = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: clip_rect,
+                geometricMask: std::mem::ManuallyDrop::new(None),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_ALIASED,
+                maskTransform: Matrix3x2 {
+                    M11: 1.0,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: 1.0,
+                    M31: 0.0,
+                    M32: 0.0,
+                },
+                opacity: 1.0,
+                opacityBrush: std::mem::ManuallyDrop::new(Some(mask.into())),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            let _layer = LayerGuard::push(dc.ctx, &params, None);
+            let _ = std::mem::ManuallyDrop::into_inner(params.opacityBrush);
+            self.layered = true;
+            body(dc)?;
+        } else {
+            let _clip = ClipGuard::push(dc.ctx, &clip_rect, D2D1_ANTIALIAS_MODE_ALIASED);
+            body(dc)?;
         }
-        if !self.layered {
-            // SAFETY: paired with `PopAxisAlignedClip` in `end()`.
-            unsafe { dc.ctx.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_ALIASED) };
-        }
-        Ok(())
-    }
 
-    /// Ends scroll clip and renders `Pill` thumb (`ScrollView.cpp:42-52`).
-    pub fn end(&mut self, dc: &mut DrawCtx<'_>) -> WinResult<()> {
-        // SAFETY: closes the matching layer or clip pushed in `begin()`.
-        unsafe {
-            if self.layered {
-                dc.ctx.PopLayer();
-            } else {
-                dc.ctx.PopAxisAlignedClip();
-            }
-        }
         if let Some(thumb) = self.thumb {
             fill_shape(
                 dc,
@@ -260,5 +260,22 @@ mod tests {
         assert!((moved - 75.0).abs() < 1e-3);
         assert!(sv.pointer(ScrollPointerKind::Up, 198.0, 40.0).is_some());
         assert!(!sv.dragging());
+    }
+
+    #[test]
+    fn repro_scroll_view_clears_dragging_if_thumb_disappears() {
+        let mut sv = ScrollView::new(4.0);
+        let view = Rect::from_xywh(0.0, 0.0, 200.0, 100.0);
+        sv.update_layout(view, 0.0, 250.0);
+        assert!(sv.pointer(ScrollPointerKind::Down, 198.0, 10.0).is_some());
+        assert!(sv.dragging());
+
+        // Content shrinks below viewport while dragging -> thumb becomes None.
+        sv.update_layout(view, 0.0, 50.0);
+        assert!(sv.thumb().is_none());
+        assert!(
+            !sv.dragging(),
+            "dragging must reset when content shrinks so thumb disappears"
+        );
     }
 }

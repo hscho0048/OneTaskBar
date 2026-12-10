@@ -5,6 +5,7 @@
 //! `GlyphPathCache` compiles and caches `ID2D1PathGeometry`.
 
 use otb_core::Point;
+use otb_gfx::DeviceGeneration;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_BEZIER_SEGMENT, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
     D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D_SIZE_F,
@@ -123,6 +124,7 @@ pub fn parse_svg_path(text: &str) -> Vec<SvgFigure> {
         if pos >= bytes.len() {
             break;
         }
+        let iter_start = pos;
         if bytes[pos].is_ascii_alphabetic() {
             cmd = bytes[pos];
             pos += 1;
@@ -203,6 +205,9 @@ pub fn parse_svg_path(text: &str) -> Vec<SvgFigure> {
                 }
             }
             _ => pos += 1,
+        }
+        if pos <= iter_start {
+            break;
         }
     }
 
@@ -287,8 +292,9 @@ pub fn figures_to_d2d_geometry(
     }
 }
 
-/// Owned LRU cache of parsed SVG glyph geometries (no global static COM objects).
+/// Owned LRU cache of parsed SVG glyph geometries invalidated on `DeviceGeneration` change.
 pub struct GlyphPathCache {
+    generation: DeviceGeneration,
     lru: LruCache<&'static str, ID2D1PathGeometry>,
 }
 
@@ -301,8 +307,26 @@ impl Default for GlyphPathCache {
 impl GlyphPathCache {
     pub fn new(capacity: usize) -> Self {
         Self {
+            generation: DeviceGeneration::default(),
             lru: LruCache::new(capacity),
         }
+    }
+
+    pub fn bind_generation(&mut self, generation: DeviceGeneration) {
+        if self.generation != generation {
+            self.lru.clear();
+            self.generation = generation;
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.lru.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.lru.is_empty()
     }
 
     pub fn get_or_build(
@@ -317,6 +341,16 @@ impl GlyphPathCache {
         let geom = figures_to_d2d_geometry(factory, &figures)?;
         self.lru.insert(svg, geom.clone());
         Ok(geom)
+    }
+
+    pub fn get_or_build_for(
+        &mut self,
+        factory: &ID2D1Factory1,
+        generation: DeviceGeneration,
+        svg: &'static str,
+    ) -> WinResult<ID2D1PathGeometry> {
+        self.bind_generation(generation);
+        self.get_or_build(factory, svg)
     }
 
     pub fn clear(&mut self) {
@@ -358,5 +392,53 @@ mod tests {
         let power = parse_svg_path(lookup_svg_glyph("power").expect("power glyph"));
         assert_eq!(power.len(), 2);
         assert!(matches!(power[1].commands[0], SvgCommand::Arc { large: true, sweep_cw: false, .. }));
+    }
+
+    #[test]
+    fn repro_parse_svg_path_terminates_on_malformed_inputs() {
+        for bad in ["M0,0 Z 10,20", "M-", "M0,0 L."] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = parse_svg_path(bad);
+                let _ = tx.send(());
+            });
+            assert!(
+                rx.recv_timeout(std::time::Duration::from_millis(150)).is_ok(),
+                "parse_svg_path hung on malformed input {bad:?}"
+            );
+        }
+        // Fuzz 5,000 arbitrary short byte sequences from SVG alphabet to guarantee termination.
+        let alphabet = b"MLQCAZmlqcaz0123456789.,- \t\n!?";
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        for _ in 0..5000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let len = ((seed >> 32) % 24) as usize;
+            let mut s = String::with_capacity(len);
+            let mut cur = seed;
+            for _ in 0..len {
+                cur = cur.rotate_left(13) ^ cur.wrapping_mul(0xBF58476D1CE4E5B9);
+                s.push(alphabet[(cur as usize) % alphabet.len()] as char);
+            }
+            let _ = parse_svg_path(&s);
+        }
+    }
+
+    #[test]
+    fn glyph_cache_flushes_on_device_recreate() {
+        let _com = otb_gfx::ComApartment::sta().expect("COM STA");
+        let mut dev = otb_gfx::GraphicsDevice::new().expect("device");
+        let mut cache = GlyphPathCache::new(16);
+        let svg = lookup_svg_glyph("power").expect("power glyph");
+        let _g1 = cache
+            .get_or_build_for(dev.d2d_factory(), dev.generation(), svg)
+            .expect("glyph 1");
+        assert_eq!(cache.len(), 1);
+        let gen2 = dev.recreate().expect("recreate");
+        cache.bind_generation(gen2);
+        assert_eq!(cache.len(), 0);
+        let _g2 = cache
+            .get_or_build_for(dev.d2d_factory(), gen2, svg)
+            .expect("glyph 2");
+        assert_eq!(cache.len(), 1);
     }
 }

@@ -146,23 +146,37 @@ impl FramePacer {
 
     /// Waits until the next frame deadline (respecting 60 Hz limit) while waking immediately on Win32 messages.
     ///
-    /// Replaces `while (clock.Early()) FramePacer::Wait();` (`FrameClock.cpp:164`) so Win32 input/paint
-    /// messages never suffer up to 15 ms pacing stalls (§5.1-3). `pump_messages` should return `false` to quit.
+    /// Replaces both blocking `FramePacer::Wait()` and fixed-4ms polling (`FrameClock.cpp:164`, §1.5-E #17) so
+    /// Win32 input/paint messages never stall and only the remaining deadline duration is waited.
     pub fn wait_pumping(
         &self,
         clock: &FrameClock,
         mut pump_messages: impl FnMut() -> bool,
     ) -> bool {
+        if !pump_messages() {
+            return false;
+        }
         let freq = qpc_frequency();
-        self.wait_frame();
-        while clock.is_early_60hz(qpc_now(), freq) {
+        let initial_wait_ms = clock.remaining_frame_wait_ms(qpc_now(), freq, self.interval_ms);
+        if initial_wait_ms > 0 {
+            // SAFETY: no object handles passed; waits only up to remaining deadline or `QS_ALLINPUT` message arrival.
+            unsafe {
+                let _ = MsgWaitForMultipleObjectsEx(
+                    None,
+                    initial_wait_ms,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                );
+            }
             if !pump_messages() {
                 return false;
             }
-            // Wait up to 4 ms or wake immediately if any Win32 input/message arrives.
-            // SAFETY: no object handles passed; waits only on `QS_ALLINPUT` with `MWMO_INPUTAVAILABLE`.
+        }
+        while clock.is_early_60hz(qpc_now(), freq) {
+            let rem_ms = clock.remaining_60hz_wait_ms(qpc_now(), freq).max(1);
+            // SAFETY: no object handles passed; waits only the remaining 60 Hz deadline and wakes on `QS_ALLINPUT`.
             unsafe {
-                let _ = MsgWaitForMultipleObjectsEx(None, 4, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                let _ = MsgWaitForMultipleObjectsEx(None, rem_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             }
             if !pump_messages() {
                 return false;
@@ -213,5 +227,50 @@ mod tests {
     fn frame_pacer_initializes_cleanly() {
         let pacer = FramePacer::new();
         assert!(pacer.interval_ms() >= 1);
+    }
+
+    #[test]
+    fn repro_wait_pumping_pumps_pending_message_before_blocking_wait() {
+        let pacer = FramePacer::new();
+        let clock = FrameClock::new();
+        // Force a posted Win32 message on this thread before calling wait_pumping.
+        // `pump_messages` returns false immediately on first pump -> should NOT wait a whole VBlank/compositor interval (~8-16ms).
+        // SAFETY: `PostThreadMessageW` posts `WM_NULL` to the calling thread's message queue.
+        unsafe {
+            let tid = windows::Win32::System::Threading::GetCurrentThreadId();
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(
+                tid,
+                windows::Win32::UI::WindowsAndMessaging::WM_NULL,
+                windows::Win32::Foundation::WPARAM(0),
+                windows::Win32::Foundation::LPARAM(0),
+            );
+        }
+        let mut pumped = false;
+        let t0 = std::time::Instant::now();
+        let cont = pacer.wait_pumping(&clock, || {
+            pumped = true;
+            false
+        });
+        let elapsed = t0.elapsed();
+        assert!(!cont);
+        assert!(pumped, "pump_messages must be called before blocking wait");
+        assert!(
+            elapsed < std::time::Duration::from_millis(5),
+            "wait_pumping stalled {elapsed:?} in wait_frame before checking pending messages"
+        );
+    }
+
+    #[test]
+    fn wait_pumping_waits_remaining_60hz_deadline_not_fixed_4ms() {
+        let mut clock = FrameClock::new();
+        clock.set_limit_60hz(true);
+        let freq = 10_000_000i64;
+        let _h = clock.spawn_fn(|_, _| crate::frame_clock::StepControl::Continue);
+        // Set `last_ticks` to 10 ms ago: 1/66s is ~15.15 ms -> remaining is ~6 ms (not fixed 4 ms).
+        let base = 1_000_000_000i64;
+        clock.tick_qpc(base, freq);
+        let elapsed_10ms = base + freq / 100;
+        let rem = clock.remaining_60hz_wait_ms(elapsed_10ms, freq);
+        assert!((5..=7).contains(&rem), "expected ~6 ms remaining, got {rem} ms");
     }
 }

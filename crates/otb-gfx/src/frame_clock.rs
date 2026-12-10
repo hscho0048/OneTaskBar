@@ -23,17 +23,57 @@ pub enum StepControl {
     Finish,
 }
 
+/// Context passed to each [`AnimTask::step`] invocation to request post-tick state changes (§1.5-E #16).
+///
+/// Stop and deferred-work requests are buffered during the tick loop and applied after it finishes.
+pub struct StepContext {
+    self_id: AnimId,
+    self_stopped: bool,
+    pending_remove: Vec<AnimId>,
+    later: Vec<DeferredJob>,
+}
+
+impl StepContext {
+    /// Requests that the currently executing task stop at the end of this step.
+    pub fn stop_self(&mut self) {
+        self.self_stopped = true;
+    }
+
+    /// Requests that another animation task (or self) be stopped after the current tick finishes.
+    pub fn stop(&mut self, id: AnimId) {
+        if id == self.self_id {
+            self.self_stopped = true;
+        } else {
+            self.pending_remove.push(id);
+        }
+    }
+
+    /// Schedules `work` once per `key` at the end of the current frame.
+    pub fn later(&mut self, key: u64, work: impl FnOnce() + 'static) {
+        for job in &mut self.later {
+            if job.key == key {
+                job.work = Some(Box::new(work));
+                return;
+            }
+        }
+        self.later.push(DeferredJob {
+            key,
+            work: Some(Box::new(work)),
+        });
+    }
+}
+
 /// Frame-driven animation task whose state lives inside `self` (no closure capture trap).
 pub trait AnimTask {
-    fn step(&mut self, dt_seconds: f64) -> StepControl;
+    fn step(&mut self, dt_seconds: f64, ctx: &mut StepContext) -> StepControl;
 }
 
 impl<F> AnimTask for F
 where
-    F: FnMut(f64) -> StepControl,
+    F: FnMut(f64, &mut StepContext) -> StepControl,
 {
-    fn step(&mut self, dt_seconds: f64) -> StepControl {
-        (self)(dt_seconds)
+    fn step(&mut self, dt_seconds: f64, ctx: &mut StepContext) -> StepControl {
+        (self)(dt_seconds, ctx)
     }
 }
 
@@ -99,7 +139,7 @@ impl Default for FrameClock {
 }
 
 impl FrameClock {
-    pub const DEFAULT_FIRST_DT: f64 = 1.0 / 120.0;
+    pub const DEFAULT_FIRST_DT: f64 = 0.0;
     pub const DEFAULT_MAX_DT: f64 = 0.1;
 
     pub fn new() -> Self {
@@ -166,6 +206,14 @@ impl FrameClock {
             .count()
     }
 
+    /// Registers a new closure-based animation task and returns an RAII `AnimHandle`.
+    pub fn spawn_fn(
+        &mut self,
+        f: impl FnMut(f64, &mut StepContext) -> StepControl + 'static,
+    ) -> AnimHandle {
+        self.spawn_boxed(Box::new(f))
+    }
+
     /// Registers a new animation task and returns an RAII `AnimHandle`.
     pub fn spawn(&mut self, task: impl AnimTask + 'static) -> AnimHandle {
         self.spawn_boxed(Box::new(task))
@@ -213,14 +261,46 @@ impl FrameClock {
 
     /// Returns `true` when 60 Hz limit is active and `< 1/66` s has elapsed since `last_ticks`.
     pub fn is_early_60hz(&self, now_ticks: i64, qpc_freq: i64) -> bool {
+        self.remaining_60hz_wait_ms(now_ticks, qpc_freq) > 0
+    }
+
+    /// Returns milliseconds remaining until the 60 Hz (`1/66` s) frame deadline, or `0` when ready.
+    pub fn remaining_60hz_wait_ms(&self, now_ticks: i64, qpc_freq: i64) -> u32 {
         if !self.limited_60hz || qpc_freq <= 0 {
-            return false;
+            return 0;
         }
         let Some(last) = self.last_ticks else {
-            return false;
+            return 0;
         };
         let elapsed = (now_ticks.saturating_sub(last) as f64) / (qpc_freq as f64);
-        elapsed < (1.0 / 66.0)
+        let target = 1.0 / 66.0;
+        if elapsed >= target {
+            0
+        } else {
+            ((target - elapsed) * 1000.0).ceil().clamp(1.0, 100.0) as u32
+        }
+    }
+
+    /// Returns milliseconds remaining until the next frame deadline (respecting `interval_ms` and 60 Hz cap).
+    pub fn remaining_frame_wait_ms(&self, now_ticks: i64, qpc_freq: i64, interval_ms: u32) -> u32 {
+        let base_ms = interval_ms.max(1);
+        let target_secs = if self.limited_60hz {
+            (1.0_f64 / 66.0).max(f64::from(base_ms) / 1000.0)
+        } else {
+            f64::from(base_ms) / 1000.0
+        };
+        let Some(last) = self.last_ticks else {
+            return base_ms;
+        };
+        if qpc_freq <= 0 {
+            return base_ms;
+        }
+        let elapsed = (now_ticks.saturating_sub(last) as f64) / (qpc_freq as f64);
+        if elapsed >= target_secs {
+            0
+        } else {
+            ((target_secs - elapsed) * 1000.0).ceil().clamp(1.0, 100.0) as u32
+        }
     }
 
     /// Advances all active tasks using QPC tick delta (`FrameClock.cpp:72-98`).
@@ -251,34 +331,47 @@ impl FrameClock {
 
         self.ticking = true;
         let count = self.active_ids.len();
+        let mut ctx = StepContext {
+            self_id: AnimId::default(),
+            self_stopped: false,
+            pending_remove: std::mem::take(&mut self.pending_remove),
+            later: std::mem::take(&mut self.later),
+        };
         for i in 0..count {
             let id = self.active_ids[i];
             let Some(slot) = self.slots.get_mut(id) else {
-                self.pending_remove.push(id);
+                ctx.pending_remove.push(id);
                 continue;
             };
             if slot.cancelled.load(Ordering::Acquire) {
-                self.pending_remove.push(id);
+                ctx.pending_remove.push(id);
                 continue;
             }
             let Some(mut task) = slot.task.take() else {
                 continue;
             };
-            let control = task.step(dt);
+            ctx.self_id = id;
+            ctx.self_stopped = false;
+            let control = task.step(dt, &mut ctx);
             if let Some(slot) = self.slots.get_mut(id) {
-                let cancelled = slot.cancelled.load(Ordering::Acquire);
+                let cancelled = slot.cancelled.load(Ordering::Acquire) || ctx.self_stopped;
                 if control == StepControl::Continue && !cancelled {
                     slot.task = Some(task);
                 } else {
                     slot.cancelled.store(true, Ordering::Release);
-                    self.pending_remove.push(id);
+                    ctx.pending_remove.push(id);
                 }
             }
         }
+        self.pending_remove = ctx.pending_remove;
+        self.later = ctx.later;
         self.ticking = false;
 
-        // Reclaim finished/cancelled entries in place without shrinking backing capacity.
+        // Reclaim finished/cancelled/requested entries after the tick loop without shrinking capacity.
         while let Some(id) = self.pending_remove.pop() {
+            if let Some(slot) = self.slots.get(id) {
+                slot.cancelled.store(true, Ordering::Release);
+            }
             self.reclaim_one(id);
         }
 
@@ -313,6 +406,9 @@ impl FrameClock {
         self.slots.remove(id);
         if let Some(pos) = self.active_ids.iter().position(|&x| x == id) {
             self.active_ids.swap_remove(pos);
+        }
+        if self.active_ids.is_empty() {
+            self.last_ticks = None;
         }
     }
 }
@@ -363,7 +459,7 @@ mod tests {
     }
 
     impl AnimTask for CounterTask {
-        fn step(&mut self, dt_seconds: f64) -> StepControl {
+        fn step(&mut self, dt_seconds: f64, _ctx: &mut StepContext) -> StepControl {
             self.ticks.set(self.ticks.get() + 1);
             self.last_dt.set(dt_seconds);
             StepControl::Continue
@@ -411,7 +507,7 @@ mod tests {
         clock.set_pace(2.0);
         let seen = Rc::new(Cell::new(0.0));
         let seen_clone = Rc::clone(&seen);
-        let _h = clock.spawn(move |dt| {
+        let _h = clock.spawn_fn(move |dt, _| {
             seen_clone.set(dt);
             StepControl::Continue
         });
@@ -419,5 +515,71 @@ mod tests {
         // 0.08 * 2.0 = 0.16 -> clamped to 0.10 (unlike C++ min(0.08, 0.1) * 2.0 = 0.16).
         clock.tick_dt(0.08);
         assert!((seen.get() - 0.10).abs() < 1e-9);
+    }
+
+    #[test]
+    fn repro_first_dt_after_zero_tasks_resets_near_zero() {
+        let mut clock = FrameClock::new();
+        let freq = 10_000_000i64;
+        // Task runs once and finishes cleanly, leaving 0 tasks.
+        let _h1 = clock.spawn_fn(|_, _| StepControl::Finish);
+        clock.tick_qpc(1_000_000, freq);
+        assert!(!clock.is_active());
+
+        // Long idle passes while 0 tasks exist, then new task spawns: first QPC tick must reset prev timestamp and deliver dt near 0!
+        let first_dt = Rc::new(Cell::new(-1.0));
+        let first_dt_cb = Rc::clone(&first_dt);
+        let _h2 = clock.spawn_fn(move |dt, _| {
+            first_dt_cb.set(dt);
+            StepControl::Continue
+        });
+        clock.tick_qpc(100_000_000, freq);
+        assert!(
+            first_dt.get() >= 0.0 && first_dt.get() < 0.002,
+            "expected near-zero first dt after restart, got {}",
+            first_dt.get()
+        );
+    }
+
+    #[test]
+    fn step_context_stops_self_or_other_post_tick_and_runs_later_deduped() {
+        let mut clock = FrameClock::new();
+        let log = Rc::new(Cell::new(0u32));
+        let target_id_cell = Rc::new(Cell::new(None::<AnimId>));
+
+        let log_b = Rc::clone(&log);
+        let h_b = clock.spawn_fn(move |_, _| {
+            log_b.set(log_b.get() + 10);
+            StepControl::Continue
+        });
+        target_id_cell.set(Some(h_b.id()));
+
+        let log_a = Rc::clone(&log);
+        let target_for_a = Rc::clone(&target_id_cell);
+        let _h_a = clock.spawn_fn(move |_, ctx| {
+            log_a.set(log_a.get() + 1);
+            if let Some(id) = target_for_a.get() {
+                ctx.stop(id);
+            }
+            ctx.later(99, {
+                let log_l = Rc::clone(&log_a);
+                move || log_l.set(log_l.get() + 100)
+            });
+            ctx.later(99, {
+                let log_l = Rc::clone(&log_a);
+                move || log_l.set(log_l.get() + 200)
+            });
+            ctx.stop_self();
+            StepControl::Continue
+        });
+
+        clock.tick_dt(1.0 / 60.0);
+        // Both tasks ran in this tick (post-tick stop) and deduped `later(99)` ran the second closure (+200).
+        assert_eq!(log.get(), 211);
+        assert!(!clock.is_active());
+
+        // Subsequent tick runs neither task.
+        clock.tick_dt(1.0 / 60.0);
+        assert_eq!(log.get(), 211);
     }
 }

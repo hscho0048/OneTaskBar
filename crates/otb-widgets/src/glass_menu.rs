@@ -134,8 +134,8 @@ impl GlassMenuLayout {
 
     /// Hit-tests `point` (menu-local DIPs), returning the index of the interactive item (`GlassMenu.cpp:87-93`).
     pub fn row_at(&self, items: &[GlassMenuItem], point: Point) -> Option<usize> {
-        for (i, row) in self.rows.iter().enumerate() {
-            if !items[i].is_separator() && row.contains(point) {
+        for (i, (item, row)) in items.iter().zip(self.rows.iter()).enumerate() {
+            if !item.is_separator() && row.contains(point) {
                 return Some(i);
             }
         }
@@ -251,5 +251,16 @@ mod tests {
         // Separator falls in middle; should not hit.
         assert_eq!(layout.row_at(&items, Point::new(20.0, 52.0)), None);
         assert_eq!(layout.row_at(&items, Point::new(20.0, 80.0)), Some(2));
+    }
+
+    #[test]
+    fn repro_row_at_handles_shorter_items_slice_without_panic() {
+        let items = vec![
+            GlassMenuItem::action(1, "Pin"),
+            GlassMenuItem::action(2, "Open"),
+        ];
+        let layout = GlassMenuLayout::measure(&items, ThemeStyle::default(), |_| 40.0);
+        // Pass mismatched shorter slice: must return None cleanly instead of OOB panic.
+        assert_eq!(layout.row_at(&items[..1], Point::new(20.0, 60.0)), None);
     }
 }

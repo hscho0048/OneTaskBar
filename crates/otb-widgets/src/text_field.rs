@@ -1,8 +1,8 @@
 //! Single-line editable text box with Korean IME composition tracking and selection (`native/src/ui/TextField.h`, `TextField.cpp`).
 
 use otb_core::{Color, Point, Rect};
+use otb_gfx::{ClipGuard, DeviceGeneration};
 use otb_theme::{PaintCache, to_d2d_color};
-use otb_gfx::DeviceGeneration;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_DRAW_TEXT_OPTIONS_NONE, ID2D1DeviceContext,
@@ -306,8 +306,7 @@ impl TextField {
             right: box_rect.right,
             bottom: box_rect.bottom,
         };
-        // SAFETY: `PushAxisAlignedClip` is paired with `PopAxisAlignedClip` below.
-        unsafe { ctx.PushAxisAlignedClip(&d2d_box, D2D1_ANTIALIAS_MODE_ALIASED) };
+        let _clip = ClipGuard::push(ctx, &d2d_box, D2D1_ANTIALIAS_MODE_ALIASED);
 
         if shown.is_empty() && !placeholder.is_empty() {
             draw_text(
@@ -322,15 +321,11 @@ impl TextField {
         }
 
         let wide: Vec<u16> = shown.encode_utf16().collect();
-        let caret_u16 = self
-            .text
-            .chars()
-            .take(self.caret)
-            .map(char::len_utf16)
-            .sum::<usize>()
-            + self.composition.encode_utf16().count();
+        let (caret_prefix_u16, comp_u16) =
+            display_caret_and_comp_u16(&self.text, &self.composition, self.caret, self.masked);
+        let caret_u16 = caret_prefix_u16 + comp_u16;
 
-        // SAFETY: DirectWrite layout and D2D draw operations remain scoped within `PushAxisAlignedClip`/`PopAxisAlignedClip`.
+        // SAFETY: DirectWrite layout and D2D draw operations remain scoped within `_clip` (`ClipGuard`).
         unsafe {
             let layout = write_factory.CreateTextLayout(
                 &wide,
@@ -344,7 +339,7 @@ impl TextField {
             let mut caret_y = 0.0f32;
             let mut hit = DWRITE_HIT_TEST_METRICS::default();
             let _ = layout.HitTestTextPosition(
-                caret_u16 as u32,
+                caret_u16,
                 false,
                 &mut caret_x,
                 &mut caret_y,
@@ -356,17 +351,10 @@ impl TextField {
             let left = box_rect.left - shift;
 
             if !self.composition.is_empty() {
-                let start_u16: u32 = self
-                    .text
-                    .chars()
-                    .take(self.caret)
-                    .map(|c| c.len_utf16() as u32)
-                    .sum();
-                let comp_u16 = self.composition.encode_utf16().count() as u32;
                 let _ = layout.SetUnderline(
                     true,
                     DWRITE_TEXT_RANGE {
-                        startPosition: start_u16,
+                        startPosition: caret_prefix_u16,
                         length: comp_u16,
                     },
                 );
@@ -374,14 +362,8 @@ impl TextField {
 
             if self.has_selection() && self.composition.is_empty() {
                 let (from, to) = self.selection_range();
-                let from_u16: u32 = self.text.chars().take(from).map(|c| c.len_utf16() as u32).sum();
-                let len_u16: u32 = self
-                    .text
-                    .chars()
-                    .skip(from)
-                    .take(to - from)
-                    .map(|c| c.len_utf16() as u32)
-                    .sum();
+                let (from_u16, len_u16) =
+                    display_selection_u16(&self.text, from, to, self.masked);
                 let mut count = 0u32;
                 let _ = layout.HitTestTextRange(from_u16, len_u16, 0.0, 0.0, None, &mut count);
                 if count > 0 {
@@ -441,10 +423,46 @@ impl TextField {
                     &ink_brush,
                 );
             }
-
-            ctx.PopAxisAlignedClip();
         }
         Ok(())
+    }
+}
+
+/// Maps scalar indices in `text`/`composition` to display UTF-16 code-unit offsets (1 per `●` when `masked`).
+#[inline]
+fn display_caret_and_comp_u16(
+    text: &str,
+    composition: &str,
+    caret: usize,
+    masked: bool,
+) -> (u32, u32) {
+    if masked {
+        let prefix = caret.min(text.chars().count()) as u32;
+        let comp_u16 = composition.chars().count() as u32;
+        (prefix, comp_u16)
+    } else {
+        let prefix: u32 = text.chars().take(caret).map(|c| c.len_utf16() as u32).sum();
+        let comp_u16 = composition.encode_utf16().count() as u32;
+        (prefix, comp_u16)
+    }
+}
+
+#[inline]
+fn display_selection_u16(text: &str, from: usize, to: usize, masked: bool) -> (u32, u32) {
+    if masked {
+        let total = text.chars().count();
+        let f = from.min(total);
+        let t = to.clamp(f, total);
+        (f as u32, (t - f) as u32)
+    } else {
+        let from_u16: u32 = text.chars().take(from).map(|c| c.len_utf16() as u32).sum();
+        let len_u16: u32 = text
+            .chars()
+            .skip(from)
+            .take(to.saturating_sub(from))
+            .map(|c| c.len_utf16() as u32)
+            .sum();
+        (from_u16, len_u16)
     }
 }
 
@@ -475,5 +493,77 @@ mod tests {
         assert_eq!(field.selected_text().as_deref(), Some("Hello 한"));
         field.set_masked(true);
         assert_eq!(field.selected_text(), None);
+    }
+
+    #[test]
+    fn repro_masked_emoji_caret_position_matches_bullets() {
+        let _com = otb_gfx::ComApartment::sta().expect("COM STA");
+        let dev = otb_gfx::GraphicsDevice::new().expect("graphics device");
+        // SAFETY: creating device context for DirectWrite hit-testing in draw().
+        let ctx = unsafe {
+            dev.d2d_device()
+                .CreateDeviceContext(
+                    windows::Win32::Graphics::Direct2D::D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+                )
+                .expect("d2d ctx")
+        };
+        let mut formats = TextFormatCache::new(dev.write_factory());
+        let mut paint_cache = PaintCache::default();
+        let box_rect = Rect::from_xywh(0.0, 0.0, 200.0, 30.0);
+
+        // Masked "abc" with caret after index 2 ("ab|c") -> "●●|●"
+        let mut ascii = TextField::new(32);
+        ascii.set_focus(true, 0);
+        ascii.set_masked(true);
+        ascii.set_text("abc", 0);
+        ascii.move_left(false, 0); // caret = 2
+        ascii
+            .draw(
+                &ctx,
+                dev.write_factory(),
+                &mut formats,
+                &mut paint_cache,
+                dev.generation(),
+                box_rect,
+                14.0,
+                Color::WHITE,
+                "",
+                Color::WHITE,
+                0,
+            )
+            .expect("draw ascii");
+
+        // Masked "a😀b" with caret after index 2 ("a😀|b") -> must ALSO be "●●|●" at exact same caret_point.x!
+        let mut emoji = TextField::new(32);
+        emoji.set_focus(true, 0);
+        emoji.set_masked(true);
+        emoji.set_text("a😀b", 0);
+        emoji.move_left(false, 0); // caret = 2 (after '😀')
+        emoji
+            .draw(
+                &ctx,
+                dev.write_factory(),
+                &mut formats,
+                &mut paint_cache,
+                dev.generation(),
+                box_rect,
+                14.0,
+                Color::WHITE,
+                "",
+                Color::WHITE,
+                0,
+            )
+            .expect("draw emoji");
+
+        assert!(
+            (ascii.caret_point.x - emoji.caret_point.x).abs() < 1e-3,
+            "masked emoji caret ({}) drifted from 3-bullet reference ({})",
+            emoji.caret_point.x,
+            ascii.caret_point.x
+        );
+
+        // Selection UTF-16 range and IME composition offset also use bullet (1 UTF-16 unit/char) when masked.
+        assert_eq!(display_selection_u16("a😀b", 1, 3, true), (1, 2));
+        assert_eq!(display_caret_and_comp_u16("a😀b", "ㅎ", 2, true), (2, 1));
     }
 }

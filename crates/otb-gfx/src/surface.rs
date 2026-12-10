@@ -6,6 +6,8 @@
 //!   lazily recreates them when shown/drawn again.
 //! - Preserves `~Surface` teardown invariant (§6.2 #5): clear callback -> zero `GWLP_USERDATA` -> drop visuals -> `DestroyWindow`.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Once;
 use std::time::{Duration, Instant};
 
@@ -43,7 +45,7 @@ use windows::UI::Composition::{
 use windows::core::{Interface, PCWSTR, Result as WinResult};
 use windows_core::BOOL;
 
-use crate::device::GraphicsDevice;
+use crate::device::{DeviceGeneration, GraphicsDevice};
 use crate::wincomp::WinComp;
 
 const SURFACE_CLASS: &str = "OneTaskBar.Native.Surface";
@@ -101,7 +103,7 @@ struct Backing {
 
 type DpiChangedCallback = Box<dyn FnMut(f32, Option<RECT>)>;
 
-struct WindowOwnerState {
+struct WindowOwnerInner {
     scale: f32,
     zoom: f32,
     shown: bool,
@@ -111,9 +113,34 @@ struct WindowOwnerState {
     on_dpi_changed: Option<DpiChangedCallback>,
 }
 
+struct HwndGuard(Option<HWND>);
+
+impl HwndGuard {
+    fn new(hwnd: HWND) -> Self {
+        Self(Some(hwnd))
+    }
+
+    fn into_hwnd(mut self) -> HWND {
+        self.0.take().unwrap_or_default()
+    }
+}
+
+impl Drop for HwndGuard {
+    fn drop(&mut self) {
+        if let Some(hwnd) = self.0.take() {
+            // SAFETY: zeroes `GWLP_USERDATA` before `DestroyWindow` so `surface_wnd_proc` never observes stale state.
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+    }
+}
+
 /// Top-level `WS_EX_NOREDIRECTIONBITMAP` window with shrinkable `Windows.UI.Composition` backing.
 pub struct Surface {
     hwnd: HWND,
+    generation: DeviceGeneration,
     glass: bool,
     dock_glass: bool,
     custom_blur: f32,
@@ -124,11 +151,12 @@ pub struct Surface {
     pixel_height: i32,
     input_rect: RECT,
     glass_clip_key: Option<GlassClipCacheKey>,
+    glass_shape: Option<(Rect, SurfaceShapeKind, ID2D1Geometry)>,
     hidden_at: Option<Instant>,
     target: Option<DesktopWindowTarget>,
     root: Option<ContainerVisual>,
     backing: Option<Backing>,
-    owner: Box<WindowOwnerState>,
+    owner: Rc<RefCell<WindowOwnerInner>>,
 }
 
 fn ensure_window_class() {
@@ -160,55 +188,93 @@ unsafe extern "system" fn surface_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // SAFETY: `GWLP_USERDATA` is either 0 or points to `Surface::owner` which stays valid until `Drop` zeroes it
-    // before calling `DestroyWindow`.
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowOwnerState;
+    // SAFETY: `GWLP_USERDATA` is either 0 or `Rc::as_ptr` of `Surface::owner`, kept valid until
+    // `Drop` / `HwndGuard` zeroes `GWLP_USERDATA` before calling `DestroyWindow`.
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<WindowOwnerInner>;
     if !ptr.is_null() {
-        // SAFETY: `ptr` points to `Surface::owner` box kept alive until `Drop` clears `GWLP_USERDATA` before `DestroyWindow`.
-        let owner = unsafe { &mut *ptr };
-        if msg == WM_DISPLAYCHANGE && !owner.shown {
-            // SAFETY: queries primary monitor DPI when hidden (`Surface.cpp:119`).
-            let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY) };
-            let mut x = 96u32;
-            let mut y = 96u32;
-            // SAFETY: `mon` is a valid `HMONITOR` returned by `MonitorFromWindow`; `x` and `y` are initialized locals.
-            if unsafe { GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut x, &mut y).is_ok() } {
-                owner.scale = (x as f32 / 96.0) * owner.zoom;
+        // SAFETY: `ptr` points to a live `RefCell<WindowOwnerInner>` owned by `Surface`.
+        // We never hold any `Ref`/`RefMut` across Win32 calls or user callbacks (§1.5-A #1).
+        let owner = unsafe { &*ptr };
+
+        if msg == WM_DISPLAYCHANGE {
+            let shown = owner.try_borrow().map(|s| s.shown).unwrap_or(false);
+            if !shown {
+                // SAFETY: queries primary monitor DPI when hidden (`Surface.cpp:119`).
+                let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY) };
+                let mut x = 96u32;
+                let mut y = 96u32;
+                // SAFETY: `mon` is a valid `HMONITOR` returned by `MonitorFromWindow`; `x` and `y` are initialized locals.
+                if unsafe { GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut x, &mut y).is_ok() }
+                    && let Ok(mut s) = owner.try_borrow_mut()
+                {
+                    s.scale = (x as f32 / 96.0) * s.zoom;
+                }
             }
         }
+
         if msg == WM_DPICHANGED {
-            let dpi = ((wparam.0 >> 16) & 0xFFFF) as f32;
-            if dpi > 0.0 {
-                owner.scale = (dpi / 96.0) * owner.zoom;
+            let (next_scale, suggested, mut dpi_cb, mut msg_cb) =
+                if let Ok(mut s) = owner.try_borrow_mut() {
+                    let dpi = ((wparam.0 >> 16) & 0xFFFF) as f32;
+                    if dpi > 0.0 {
+                        s.scale = (dpi / 96.0) * s.zoom;
+                    }
+                    let suggested = if !s.placing && lparam.0 != 0 {
+                        // SAFETY: `WM_DPICHANGED` passes a valid `*const RECT` in `lparam`.
+                        Some(unsafe { *(lparam.0 as *const RECT) })
+                    } else {
+                        None
+                    };
+                    (s.scale, suggested, s.on_dpi_changed.take(), s.on_message.take())
+                } else {
+                    (1.0, None, None, None)
+                };
+
+            if let Some(cb) = dpi_cb.as_mut() {
+                cb(next_scale, suggested);
             }
-            let suggested = if !owner.placing && lparam.0 != 0 {
-                // SAFETY: `WM_DPICHANGED` passes a valid `*const RECT` in `lparam`.
-                Some(unsafe { *(lparam.0 as *const RECT) })
-            } else {
-                None
-            };
-            if let Some(cb) = owner.on_dpi_changed.as_mut() {
-                cb(owner.scale, suggested);
-            }
-            if let Some(handler) = owner.on_message.as_mut() {
+            if let Some(handler) = msg_cb.as_mut() {
                 let _ = handler(msg, wparam, lparam);
+            }
+            if let Ok(mut s) = owner.try_borrow_mut() {
+                if s.on_dpi_changed.is_none() {
+                    s.on_dpi_changed = dpi_cb;
+                }
+                if s.on_message.is_none() {
+                    s.on_message = msg_cb;
+                }
             }
             return LRESULT(0);
         }
-        if let Some(handler) = owner.on_message.as_mut()
-            && let Some(res) = handler(msg, wparam, lparam)
-        {
-            return res;
+
+        let taken_handler = owner
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut s| s.on_message.take());
+        if let Some(mut handler) = taken_handler {
+            let res = handler(msg, wparam, lparam);
+            if let Ok(mut s) = owner.try_borrow_mut()
+                && s.on_message.is_none()
+            {
+                s.on_message = Some(handler);
+            }
+            if let Some(r) = res {
+                return r;
+            }
         }
+
         if msg == WM_MOUSEACTIVATE {
             return LRESULT(MA_NOACTIVATE as isize);
         }
+
         if msg == WM_TIMER && wparam.0 == RESAMPLE_TIMER_ID {
             let mut rect = RECT::default();
             // SAFETY: `hwnd` is live here; shifts window by ±1 px to force DWM backdrop resample.
-            unsafe {
-                if GetWindowRect(hwnd, &mut rect).is_ok() {
-                    let dx = if owner.nudged { -1 } else { 1 };
+            if unsafe { GetWindowRect(hwnd, &mut rect).is_ok() } {
+                let nudged_now = owner.try_borrow().map(|s| s.nudged).unwrap_or(false);
+                let dx = if nudged_now { -1 } else { 1 };
+                // SAFETY: `SetWindowPos` runs with zero `RefCell` borrows held so synchronous WM_* reentry cannot panic.
+                unsafe {
                     let _ = SetWindowPos(
                         hwnd,
                         None,
@@ -218,8 +284,16 @@ unsafe extern "system" fn surface_wnd_proc(
                         0,
                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                     );
-                    owner.nudged = !owner.nudged;
-                    if owner.nudged {
+                }
+                let next_nudged = if let Ok(mut s) = owner.try_borrow_mut() {
+                    s.nudged = !s.nudged;
+                    s.nudged
+                } else {
+                    false
+                };
+                // SAFETY: `hwnd` is live; timer APIs run outside any borrow.
+                unsafe {
+                    if next_nudged {
                         SetTimer(Some(hwnd), RESAMPLE_TIMER_ID, 16, None);
                     } else {
                         let _ = KillTimer(Some(hwnd), RESAMPLE_TIMER_ID);
@@ -252,7 +326,7 @@ impl Surface {
         }
 
         // SAFETY: `CreateWindowExW` creates a popup tool window owned by the calling thread.
-        let hwnd = unsafe {
+        let raw_hwnd = unsafe {
             let module = GetModuleHandleW(None).unwrap_or_default();
             CreateWindowExW(
                 ex_style,
@@ -269,9 +343,10 @@ impl Surface {
                 None,
             )?
         };
+        let hwnd_guard = HwndGuard::new(raw_hwnd);
 
-        // SAFETY: `hwnd` was just created and is valid.
-        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        // SAFETY: `raw_hwnd` was just created and is guarded by `HwndGuard`.
+        let dpi = unsafe { GetDpiForWindow(raw_hwnd) };
         let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
 
         if glass {
@@ -279,7 +354,7 @@ impl Surface {
             // SAFETY: `DWMWA_USE_HOSTBACKDROPBRUSH` (17) accepts a `BOOL` on Windows 10/11.
             unsafe {
                 let _ = DwmSetWindowAttribute(
-                    hwnd,
+                    raw_hwnd,
                     windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(17),
                     (&use_backdrop as *const BOOL).cast(),
                     std::mem::size_of::<BOOL>() as u32,
@@ -287,7 +362,7 @@ impl Surface {
             }
         }
 
-        let mut owner = Box::new(WindowOwnerState {
+        let owner = Rc::new(RefCell::new(WindowOwnerInner {
             scale,
             zoom: 1.0,
             shown: false,
@@ -295,20 +370,21 @@ impl Surface {
             nudged: false,
             on_message: None,
             on_dpi_changed: None,
-        });
-        let owner_ptr: *mut WindowOwnerState = &mut *owner;
-        // SAFETY: `owner` is heap-allocated (`Box`) with stable address until `Drop` zeroes `GWLP_USERDATA`.
+        }));
+        let owner_ptr: *const RefCell<WindowOwnerInner> = Rc::as_ptr(&owner);
+        // SAFETY: `owner` is heap-allocated (`Rc`) with stable address until `Drop` / `HwndGuard` zeroes `GWLP_USERDATA`.
         unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, owner_ptr as isize);
+            SetWindowLongPtrW(raw_hwnd, GWLP_USERDATA, owner_ptr as isize);
         }
 
-        let target = comp.create_desktop_window_target(hwnd, true)?;
+        let target = comp.create_desktop_window_target(raw_hwnd, true)?;
         let root = comp.compositor().CreateContainerVisual()?;
         let root_visual: Visual = root.cast()?;
         target.SetRoot(&root_visual)?;
 
         let mut surface = Self {
-            hwnd,
+            hwnd: hwnd_guard.into_hwnd(),
+            generation: comp.generation(),
             glass,
             dock_glass: false,
             custom_blur: -1.0,
@@ -319,7 +395,8 @@ impl Surface {
             pixel_height: 0,
             input_rect: RECT::default(),
             glass_clip_key: None,
-            hidden_at: None,
+            glass_shape: None,
+            hidden_at: Some(Instant::now()),
             target: Some(target),
             root: Some(root),
             backing: None,
@@ -336,12 +413,12 @@ impl Surface {
 
     #[inline]
     pub fn scale(&self) -> f32 {
-        self.owner.scale
+        self.owner.borrow().scale
     }
 
     #[inline]
     pub fn visible(&self) -> bool {
-        self.owner.shown
+        self.owner.borrow().shown
     }
 
     #[inline]
@@ -368,14 +445,22 @@ impl Surface {
     }
 
     pub fn set_message_handler(&mut self, handler: Option<MessageHandler>) {
-        self.owner.on_message = handler;
+        self.owner.borrow_mut().on_message = handler;
     }
 
     pub fn set_zoom(&mut self, factor: f32) {
-        if factor <= 0.0 || (factor - self.owner.zoom).abs() < f32::EPSILON {
+        let zoom_changed = {
+            let mut owner = self.owner.borrow_mut();
+            if factor <= 0.0 || (factor - owner.zoom).abs() < f32::EPSILON {
+                false
+            } else {
+                owner.zoom = factor;
+                true
+            }
+        };
+        if !zoom_changed {
             return;
         }
-        self.owner.zoom = factor;
         // SAFETY: `self.hwnd` is valid.
         let dpi = unsafe { GetDpiForWindow(self.hwnd) };
         let base = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
@@ -383,16 +468,33 @@ impl Surface {
     }
 
     pub fn rescale(&mut self, next_scale: f32) {
-        if (next_scale - self.owner.scale).abs() < 0.001 {
-            return;
+        {
+            let mut owner = self.owner.borrow_mut();
+            if (next_scale - owner.scale).abs() < 0.001 {
+                return;
+            }
+            owner.scale = next_scale;
         }
-        self.owner.scale = next_scale;
         self.glass_clip_key = None;
+        self.glass_shape = None;
         self.input_rect = RECT::default();
     }
 
-    /// Lazily allocates GPU drawing surfaces and composition visuals when absent.
+    /// Lazily allocates GPU drawing surfaces and composition visuals when absent, rebinding on device loss (§1.5-B #5).
     pub fn ensure_backing(&mut self, comp: &WinComp) -> WinResult<()> {
+        if self.generation != comp.generation() {
+            self.release_backing();
+            self.glass_shape = None;
+            self.root = None;
+            self.target = None;
+            let target = comp.create_desktop_window_target(self.hwnd, true)?;
+            let root = comp.compositor().CreateContainerVisual()?;
+            let root_visual: Visual = root.cast()?;
+            target.SetRoot(&root_visual)?;
+            self.target = Some(target);
+            self.root = Some(root);
+            self.generation = comp.generation();
+        }
         if self.backing.is_some() {
             return Ok(());
         }
@@ -404,10 +506,26 @@ impl Surface {
             if let Ok(brush) = comp.host_backdrop_brush() {
                 visual.SetBrush(&brush)?;
             }
+            let effective = if self.backdrop_hidden {
+                0.0
+            } else {
+                self.backdrop_opacity
+            };
+            let _ = visual.SetOpacity(effective);
+            if let Some((rect, kind, ref outline)) = self.glass_shape
+                && let Ok(clip) = comp.geometry_clip(outline)
+            {
+                let _ = visual.SetClip(&clip);
+                let scale = self.owner.borrow().scale;
+                self.glass_clip_key = Some(GlassClipCacheKey::from_rect(rect, scale, kind));
+            } else {
+                self.glass_clip_key = None;
+            }
             let v: Visual = visual.cast()?;
             children.InsertAtTop(&v)?;
             Some(visual)
         } else {
+            self.glass_clip_key = None;
             None
         };
 
@@ -434,7 +552,6 @@ impl Surface {
         }
         self.backing = Some(backing);
         self.backdrop_key = None;
-        self.glass_clip_key = None;
         Ok(())
     }
 
@@ -452,7 +569,7 @@ impl Surface {
 
     /// Releases backing if the surface has been hidden for at least `grace`.
     pub fn maybe_release_backing(&mut self, now: Instant, grace: Duration) -> bool {
-        if self.owner.shown {
+        if self.owner.borrow().shown {
             return false;
         }
         if let Some(hidden_at) = self.hidden_at
@@ -466,14 +583,17 @@ impl Surface {
     }
 
     pub fn place(&mut self, comp: &WinComp, x: i32, y: i32, width: i32, height: i32) -> WinResult<()> {
-        // SAFETY: `self.hwnd` is live; kill pending resample timer and position window.
+        {
+            let mut owner = self.owner.borrow_mut();
+            owner.nudged = false;
+            owner.placing = true;
+        }
+        // SAFETY: `self.hwnd` is live and NO `RefCell` borrow is held across Win32 calls (§1.5-A #1).
         unsafe {
             let _ = KillTimer(Some(self.hwnd), RESAMPLE_TIMER_ID);
-            self.owner.nudged = false;
-            self.owner.placing = true;
             let _ = SetWindowPos(self.hwnd, None, x, y, width, height, SWP_NOACTIVATE | SWP_NOZORDER);
-            self.owner.placing = false;
         }
+        self.owner.borrow_mut().placing = false;
         if width == self.pixel_width && height == self.pixel_height {
             return Ok(());
         }
@@ -489,26 +609,29 @@ impl Surface {
     pub fn show(&mut self, comp: &WinComp) -> WinResult<()> {
         self.hidden_at = None;
         self.ensure_backing(comp)?;
-        if self.owner.shown {
+        if self.owner.borrow().shown {
             return Ok(());
         }
-        // SAFETY: `self.hwnd` is valid.
+        // SAFETY: `self.hwnd` is valid and zero borrows are held across `ShowWindow`.
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
         }
-        self.owner.shown = true;
+        self.owner.borrow_mut().shown = true;
         Ok(())
     }
 
     pub fn hide(&mut self) {
-        if !self.owner.shown {
+        if !self.owner.borrow().shown {
+            if self.hidden_at.is_none() {
+                self.hidden_at = Some(Instant::now());
+            }
             return;
         }
-        // SAFETY: `self.hwnd` is valid.
+        // SAFETY: `self.hwnd` is valid and zero borrows are held across `ShowWindow`.
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
-        self.owner.shown = false;
+        self.owner.borrow_mut().shown = false;
         self.hidden_at = Some(Instant::now());
     }
 
@@ -519,7 +642,7 @@ impl Surface {
         draw: impl FnOnce(&ID2D1DeviceContext),
     ) -> WinResult<()> {
         self.ensure_backing(comp)?;
-        let scale = self.owner.scale;
+        let scale = self.owner.borrow().scale;
         let pixel_width = self.pixel_width;
         let Some(backing) = self.backing.as_ref() else {
             return Ok(());
@@ -536,7 +659,7 @@ impl Surface {
     ) -> WinResult<()> {
         self.ensure_backing(comp)?;
         self.update_backdrop(comp, liquid_blur_saturation);
-        let scale = self.owner.scale;
+        let scale = self.owner.borrow().scale;
         let pixel_width = self.pixel_width;
         let Some(backing) = self.backing.as_ref() else {
             return Ok(());
@@ -594,7 +717,9 @@ impl Surface {
         if !self.glass {
             return Ok(());
         }
-        let next_key = GlassClipCacheKey::from_rect(shape, self.owner.scale, kind);
+        let scale = self.owner.borrow().scale;
+        let next_key = GlassClipCacheKey::from_rect(shape, scale, kind);
+        self.glass_shape = Some((shape, kind, outline_pixels.clone()));
         if self.glass_clip_key == Some(next_key) {
             return Ok(());
         }
@@ -621,6 +746,7 @@ impl Surface {
         let Some(backing) = self.backing.as_ref() else {
             return;
         };
+        let scale = self.owner.borrow().scale;
         let v = &backing.content.visual;
         let _ = v.SetOpacity(opacity);
         let _ = v.SetCenterPoint(Vector3 {
@@ -635,7 +761,7 @@ impl Surface {
         });
         let _ = v.SetOffset(Vector3 {
             X: 0.0,
-            Y: shift_y_dip * self.owner.scale,
+            Y: shift_y_dip * scale,
             Z: 0.0,
         });
     }
@@ -680,7 +806,7 @@ impl Surface {
     }
 
     pub fn set_input_area(&mut self, area: Rect) {
-        let s = self.owner.scale;
+        let s = self.owner.borrow().scale;
         let next = RECT {
             left: (area.left * s) as i32,
             top: (area.top * s) as i32,
@@ -705,8 +831,11 @@ impl Drop for Surface {
     fn drop(&mut self) {
         // Strict teardown invariant matching `Surface.cpp:81-95` (§6.2 #5):
         // 1. Clear owner callbacks.
-        self.owner.on_message = None;
-        self.owner.on_dpi_changed = None;
+        {
+            let mut owner = self.owner.borrow_mut();
+            owner.on_message = None;
+            owner.on_dpi_changed = None;
+        }
         // 2. Zero GWLP_USERDATA before any window messages fired by `DestroyWindow`.
         // SAFETY: `self.hwnd` is valid until `DestroyWindow` below.
         unsafe {
@@ -949,6 +1078,32 @@ pub fn render_offscreen_to_png(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device::ComApartment;
+
+    #[test]
+    fn surface_is_not_send_or_sync() {
+        struct Probe<U>(std::marker::PhantomData<U>);
+        trait NotSend {
+            const SEND_OK: bool = true;
+        }
+        impl<U> NotSend for Probe<U> {}
+        #[allow(dead_code)]
+        impl<U: Send> Probe<U> {
+            const SEND_OK: bool = false;
+        }
+        trait NotSync {
+            const SYNC_OK: bool = true;
+        }
+        impl<U> NotSync for Probe<U> {}
+        #[allow(dead_code)]
+        impl<U: Sync> Probe<U> {
+            const SYNC_OK: bool = false;
+        }
+        const {
+            assert!(<Probe<Surface> as NotSend>::SEND_OK);
+            assert!(<Probe<Surface> as NotSync>::SYNC_OK);
+        }
+    }
 
     #[test]
     fn glass_clip_cache_key_distinguishes_corner_shape_variants() {
@@ -973,21 +1128,164 @@ mod tests {
 
     #[test]
     fn surface_creates_releases_backing_after_hide_and_drops_safely() {
-        let dev = GraphicsDevice::new().expect("graphics device");
-        let comp = WinComp::new(&dev).expect("WinComp");
+        let _com = ComApartment::sta().expect("COM STA");
+        let mut dev = GraphicsDevice::new().expect("graphics device");
+        let mut comp = WinComp::new(&dev).expect("WinComp");
         let mut surf = Surface::new(&comp, "test-surface", false, true).expect("surface");
         assert!(surf.backing_allocated());
 
-        surf.hide();
-        // Force past grace period
+        // Never-shown hidden surface starts hidden and releases after grace.
         let future = Instant::now() + Duration::from_secs(30);
-        assert!(!surf.maybe_release_backing(future, Duration::from_secs(10)));
-        // When `show` then `hide`, `hidden_at` is set and backing releases after grace.
+        assert!(surf.maybe_release_backing(future, Duration::from_secs(10)));
+        assert!(!surf.backing_allocated());
+        // `show` -> `hide` also releases after grace.
         surf.show(&comp).expect("show");
         surf.hide();
         let later = Instant::now() + Duration::from_secs(20);
         assert!(surf.maybe_release_backing(later, Duration::from_secs(10)));
         assert!(!surf.backing_allocated());
         assert!(!surf.maybe_release_backing(later, Duration::from_secs(10)));
+
+        // Recreating device + WinComp must seamlessly rebind Surface backing on next ensure_backing.
+        let new_gen = dev.recreate().expect("device recreate");
+        comp.recreate(&dev).expect("WinComp recreate");
+        surf.ensure_backing(&comp).expect("Surface rebind");
+        assert_eq!(surf.generation, new_gen);
+        assert!(surf.backing_allocated());
+    }
+
+    #[test]
+    fn repro_ensure_backing_preserves_backdrop_and_never_shown_surface_releases() {
+        let _com = ComApartment::sta().expect("COM STA");
+        let dev = GraphicsDevice::new().expect("graphics device");
+        let comp = WinComp::new(&dev).expect("WinComp");
+        let mut surf = Surface::new(&comp, "test-repro", false, true).expect("surface");
+        surf.set_backdrop_opacity(0.45);
+        // Set a glass clip geometry too and confirm ensure_backing restores both opacity and clip.
+        // SAFETY: creates a simple D2D rectangle geometry on the active factory.
+        let geom: ID2D1Geometry = unsafe {
+            dev.d2d_factory()
+                .CreateRectangleGeometry(&windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: 40.0,
+                    bottom: 40.0,
+                })
+                .expect("rect geom")
+                .cast()
+                .expect("cast to ID2D1Geometry")
+        };
+        surf.set_glass_shape_with_geometry(
+            &comp,
+            Rect::from_xywh(0.0, 0.0, 40.0, 40.0),
+            SurfaceShapeKind::Circle,
+            &geom,
+        )
+        .expect("set glass shape");
+
+        surf.release_backing();
+        surf.ensure_backing(&comp).expect("recreate backing");
+        let backdrop = surf
+            .backing
+            .as_ref()
+            .and_then(|b| b.backdrop.as_ref())
+            .expect("backdrop visual");
+        let opacity = backdrop.Opacity().expect("backdrop opacity");
+        assert!(
+            (opacity - 0.45).abs() < 1e-4,
+            "backdrop opacity lost on ensure_backing: {opacity}"
+        );
+        assert!(backdrop.Clip().is_ok(), "glass clip should be restored on ensure_backing");
+
+        let mut never_shown = Surface::new(&comp, "never-shown", false, true).expect("surface");
+        drop(surf);
+        never_shown.hide();
+        let future = Instant::now() + Duration::from_secs(30);
+        assert!(
+            never_shown.maybe_release_backing(future, Duration::from_secs(10)),
+            "never-shown hidden surface should release backing after grace"
+        );
+    }
+
+    #[test]
+    fn hwnd_guard_destroys_window_and_zeroes_userdata_on_drop() {
+        ensure_window_class();
+        let class_w = to_wide_null(SURFACE_CLASS);
+        let title_w = to_wide_null("guard-test");
+        // SAFETY: creates a dummy popup window wrapped in `HwndGuard` to simulate failure cleanup.
+        let raw_hwnd = unsafe {
+            let module = GetModuleHandleW(None).unwrap_or_default();
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                PCWSTR(class_w.as_ptr()),
+                PCWSTR(title_w.as_ptr()),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                Some(module.into()),
+                None,
+            )
+            .expect("dummy hwnd")
+        };
+        // SAFETY: sets non-zero GWLP_USERDATA, drops `HwndGuard`, and verifies window destruction.
+        unsafe {
+            SetWindowLongPtrW(raw_hwnd, GWLP_USERDATA, 0x1234);
+            let guard = HwndGuard::new(raw_hwnd);
+            drop(guard);
+            assert!(!windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(raw_hwnd)).as_bool());
+        }
+    }
+
+    #[test]
+    fn wnd_proc_timer_and_message_handler_do_not_hold_borrow_across_win32_calls() {
+        let _com = ComApartment::sta().expect("COM STA");
+        let dev = GraphicsDevice::new().expect("graphics device");
+        let comp = WinComp::new(&dev).expect("WinComp");
+        let mut surf = Surface::new(&comp, "reentry-test", false, false).expect("surface");
+        surf.place(&comp, 10, 10, 40, 40).expect("place");
+
+        let hwnd = surf.hwnd();
+        let reentry_ok = Rc::new(std::cell::Cell::new(false));
+        let reentry_flag = Rc::clone(&reentry_ok);
+        surf.set_message_handler(Some(Box::new(move |msg, _, _| {
+            if msg == windows::Win32::UI::WindowsAndMessaging::WM_APP + 1 {
+                // Trigger synchronous WM_GETMINMAXINFO / WM_SIZE / WM_WINDOWPOSCHANGED via SetWindowPos during handler!
+                // SAFETY: `hwnd` is live and `surface_wnd_proc` must not hold a `RefCell` borrow across callbacks.
+                unsafe {
+                    let _ = SetWindowPos(hwnd, None, 12, 12, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                reentry_flag.set(true);
+                return Some(LRESULT(1));
+            }
+            None
+        })));
+
+        // SAFETY: `SendMessageW` dispatches synchronously into `surface_wnd_proc` twice cleanly.
+        let res = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::WM_APP + 1,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            )
+        };
+        assert_eq!(res, LRESULT(1));
+        assert!(reentry_ok.get());
+
+        // Trigger resample WM_TIMER directly: invokes GetWindowRect + SetWindowPos + SetTimer cleanly.
+        // SAFETY: dispatches `WM_TIMER` directly to `surface_wnd_proc`.
+        let timer_res = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                hwnd,
+                WM_TIMER,
+                Some(WPARAM(RESAMPLE_TIMER_ID)),
+                Some(LPARAM(0)),
+            )
+        };
+        assert_eq!(timer_res, LRESULT(0));
     }
 }

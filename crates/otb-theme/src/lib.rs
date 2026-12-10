@@ -15,15 +15,16 @@ pub use fluid_look::{
 pub use geometry::{
     CIRCLE_KAPPA, Contour, CornerShape, DEFAULT_GEOMETRY_CACHE_CAP, DEFAULT_SMOOTHING,
     GeometryCache, GeometryCacheKey, PathSegment, RadiusToken, ResolvedCornerShape, build_contour,
-    concentric, resolve_shape, stroke_g2,
+    centered_circle_ellipse, concentric, resolve_shape, stroke_g2,
 };
 pub use glyphs::{GlyphPathCache, SvgCommand, SvgFigure, WifiMark, figures_to_d2d_geometry, lookup_svg_glyph, parse_svg_path};
 pub use icon_shape::{ICON_SUPERELLIPSE_EXPONENT, IconSquircleCache, build_icon_squircle_contour};
 pub use lru::LruCache;
 pub use material::{
-    DrawCtx, ThemeStyle, card_edge_stops, card_film_stops, draw_card, draw_film, draw_glass_plate,
-    draw_rim, fill_shape, glass_plate_fill, lens_rim_stops, light_dock_stops, muted_color,
-    on_face_color, on_ink_color, stroke_shape, text_color, wash_color,
+    DrawCtx, ThemeStyle, TransformGuard, card_edge_stops, card_film_stops, draw_card, draw_film,
+    draw_glass_plate, draw_rim, fill_shape, glass_plate_fill, lens_rim_stops, light_dock_stops,
+    muted_color, on_face_color, on_ink_color, stroke_g2_with_brush, stroke_shape, text_color,
+    wash_color,
 };
 pub use paint_cache::{
     DEFAULT_BRUSH_CACHE_CAP, DEFAULT_LAYOUT_CACHE_CAP, PaintCache, TextLayoutKey, TextStyleDesc,

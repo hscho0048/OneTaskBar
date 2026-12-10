@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use otb_core::{Color, Point, Rect};
-use otb_gfx::{GraphicsDevice, render_offscreen_to_png};
+use otb_gfx::{ComApartment, GraphicsDevice, render_offscreen_to_png};
 use otb_theme::{
     CornerShape, DrawCtx, GeometryCache, GrooveEdge, IconSquircleCache, MembraneSheet, PaintCache,
     RadiusToken, ThemeStyle, build_membrane_contour, concentric, draw_card, draw_glass_plate,
@@ -48,6 +48,7 @@ fn main() {
 
 fn run_phase1_samples(out_dir: &Path) -> WinResult<()> {
     std::fs::create_dir_all(out_dir).ok();
+    let _com = ComApartment::sta()?;
     let device = GraphicsDevice::new()?;
     let samples = [
         (1.0f32, out_dir.join("g2-vs-circle-1x.png")),
@@ -102,7 +103,9 @@ fn draw_phase1_comparison_sheet(
         dc.ctx,
         dc.paint_cache,
         dc.generation,
-        &format!("OneTaskBar Phase 1: G2 Continuous Curvature vs Circle & Pill ({scale:.0}x)"),
+        &format!(
+            "OneTaskBar Phase 1.5: G2 vs Circle, Pill Clip (0/5/100%), Desktop Pill ({scale:.0}x)"
+        ),
         &title_fmt,
         Rect::from_xywh(28.0, 20.0, 840.0, 28.0),
         ink,
@@ -251,12 +254,23 @@ fn draw_phase1_comparison_sheet(
         muted,
     )?;
 
-    // Pill Sliders (Glass 68%, Classic 8% circular dot, Classic 74% pill)
-    draw_glass_slider(&mut dc, style, Rect::from_xywh(316.0, 272.0, 250.0, 34.0), 68, true, false)?;
-    draw_classic_slider(&mut dc, Rect::from_xywh(316.0, 316.0, 118.0, 26.0), 8)?;
-    draw_classic_slider(&mut dc, Rect::from_xywh(448.0, 316.0, 118.0, 26.0), 74)?;
+    // Glass Pill Sliders at 0%, 5%, 100% (outer Pill clip + matching 0.65 rim) + Classic 8% / 74%
+    draw_glass_slider(&mut dc, style, Rect::from_xywh(316.0, 266.0, 120.0, 24.0), 0, true, false)?;
+    draw_glass_slider(&mut dc, style, Rect::from_xywh(446.0, 266.0, 120.0, 24.0), 5, true, false)?;
+    draw_glass_slider(&mut dc, style, Rect::from_xywh(316.0, 296.0, 250.0, 24.0), 100, true, false)?;
+    draw_classic_slider(&mut dc, Rect::from_xywh(316.0, 326.0, 118.0, 22.0), 8)?;
+    draw_classic_slider(&mut dc, Rect::from_xywh(448.0, 326.0, 118.0, 22.0), 74)?;
+    draw_text(
+        dc.ctx,
+        dc.paint_cache,
+        dc.generation,
+        "Glass PillSlider: 0% / 5% / 100% & Classic 8% / 74%",
+        &sub_fmt,
+        Rect::from_xywh(316.0, 352.0, 268.0, 18.0),
+        muted,
+    )?;
 
-    // BatteryPills (68% plugged gradient + 18% low red + 88% rest)
+    // BatteryPills (84% charge + 16% low red + 72% rest + Desktop 65W on_dark dark-ink-on-white)
     let charge = BatteryCharge {
         morph: 0.0,
         phase: 0.28,
@@ -268,7 +282,7 @@ fn draw_phase1_comparison_sheet(
         &mut dc,
         write,
         &mut formats,
-        Rect::from_xywh(604.0, 276.0, 74.0, 28.0),
+        Rect::from_xywh(604.0, 268.0, 74.0, 28.0),
         Some(84),
         true,
         true,
@@ -279,7 +293,7 @@ fn draw_phase1_comparison_sheet(
         &mut dc,
         write,
         &mut formats,
-        Rect::from_xywh(694.0, 276.0, 74.0, 28.0),
+        Rect::from_xywh(694.0, 268.0, 74.0, 28.0),
         Some(16),
         false,
         true,
@@ -290,20 +304,36 @@ fn draw_phase1_comparison_sheet(
         &mut dc,
         write,
         &mut formats,
-        Rect::from_xywh(784.0, 276.0, 74.0, 28.0),
+        Rect::from_xywh(784.0, 268.0, 74.0, 28.0),
         Some(72),
         false,
         false,
         None,
         Some(PillOptions::default()),
     )?;
+    let desktop_opts = PillOptions {
+        desktop_watts: 65,
+        desktop_charge_icon: false,
+        ..Default::default()
+    };
+    draw_battery_pill(
+        &mut dc,
+        write,
+        &mut formats,
+        Rect::from_xywh(604.0, 304.0, 88.0, 28.0),
+        None,
+        false,
+        true,
+        None,
+        Some(desktop_opts),
+    )?;
     draw_text(
         dc.ctx,
         dc.paint_cache,
         dc.generation,
-        "BatteryPill (Pill ends: Charge / Low / Rest)",
+        "BatteryPill: Charge / Low / Rest / 65W (on_dark)",
         &sub_fmt,
-        Rect::from_xywh(604.0, 318.0, 268.0, 22.0),
+        Rect::from_xywh(604.0, 340.0, 276.0, 22.0),
         muted,
     )?;
 

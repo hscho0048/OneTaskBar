@@ -220,6 +220,7 @@ mod tests {
 
     #[test]
     fn paint_cache_reuses_brushes_and_flushes_on_generation_change() {
+        let _com = otb_gfx::ComApartment::sta().expect("COM STA");
         let mut device = GraphicsDevice::new().expect("graphics device");
         let gen1 = device.generation();
         // SAFETY: creating a device context on valid `ID2D1Device`.

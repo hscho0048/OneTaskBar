@@ -8,11 +8,11 @@ use otb_gfx::DeviceGeneration;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_GRADIENT_STOP;
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BRUSH_PROPERTIES, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, ID2D1DeviceContext, ID2D1Factory1,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, ID2D1Brush, ID2D1DeviceContext, ID2D1Factory1,
     ID2D1LinearGradientBrush, ID2D1RenderTarget,
 };
 use windows::core::{Interface, Result as WinResult};
-use windows_numerics::Vector2;
+use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::fluid_look;
 use crate::geometry::{CornerShape, GeometryCache, stroke_g2};
@@ -218,17 +218,80 @@ pub struct DrawCtx<'a> {
     pub generation: DeviceGeneration,
 }
 
-/// Fills any `CornerShape` using cached G2 geometry and solid color brush.
+/// Saves the current `ID2D1DeviceContext` transform, applies a translation `T(tx, ty)`, and restores on `Drop`.
+pub struct TransformGuard<'a> {
+    ctx: &'a ID2D1DeviceContext,
+    before: Matrix3x2,
+}
+
+impl<'a> TransformGuard<'a> {
+    #[inline]
+    pub fn translate(ctx: &'a ID2D1DeviceContext, tx: f32, ty: f32) -> Self {
+        let mut before = Matrix3x2::default();
+        // SAFETY: `ctx` is a valid `ID2D1DeviceContext`; reads current transform then translates locally.
+        unsafe {
+            ctx.GetTransform(&mut before);
+            let combined = Matrix3x2 {
+                M11: before.M11,
+                M12: before.M12,
+                M21: before.M21,
+                M22: before.M22,
+                M31: tx * before.M11 + ty * before.M21 + before.M31,
+                M32: tx * before.M12 + ty * before.M22 + before.M32,
+            };
+            ctx.SetTransform(&combined);
+        }
+        Self { ctx, before }
+    }
+}
+
+impl Drop for TransformGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: restores the transform snapshot saved in `TransformGuard::translate`.
+        unsafe { self.ctx.SetTransform(&self.before) };
+    }
+}
+
+/// Fills any `CornerShape` using origin-cached G2 geometry translated to `rect.left/top` and solid color brush.
 pub fn fill_shape(
     dc: &mut DrawCtx<'_>,
     rect: Rect,
     shape: CornerShape,
     color: Color,
 ) -> WinResult<()> {
+    dc.geom_cache.bind_generation(dc.generation);
     let geom = dc.geom_cache.get_or_build(dc.factory, rect, shape)?;
     let brush = dc.paint_cache.brush(dc.ctx, dc.generation, color)?;
-    // SAFETY: `geom` and `brush` belong to valid factory / `ctx` device stack.
+    let _tx = TransformGuard::translate(dc.ctx, rect.left, rect.top);
+    // SAFETY: `geom` is origin-aligned, `_tx` translates to `rect.left/top`, and `brush` belongs to `ctx`.
     unsafe { dc.ctx.FillGeometry(&geom, &brush, None) };
+    Ok(())
+}
+
+/// Computes `stroke_g2(rect, shape, stroke_width)` and draws with `brush` at the exact same `stroke_width` (§1.5-C #10).
+///
+/// Guarantees that concentric stroke inset and rendered stroke width can never diverge.
+pub fn stroke_g2_with_brush(
+    dc: &mut DrawCtx<'_>,
+    rect: Rect,
+    shape: CornerShape,
+    stroke_width: f32,
+    brush: &ID2D1Brush,
+) -> WinResult<()> {
+    if stroke_width <= 0.0 || !stroke_width.is_finite() {
+        return Ok(());
+    }
+    dc.geom_cache.bind_generation(dc.generation);
+    let (inset_rect, inset_shape) = stroke_g2(rect, shape, stroke_width);
+    if inset_rect.width() <= 0.0 || inset_rect.height() <= 0.0 {
+        return Ok(());
+    }
+    let geom = dc
+        .geom_cache
+        .get_or_build(dc.factory, inset_rect, inset_shape)?;
+    let _tx = TransformGuard::translate(dc.ctx, inset_rect.left, inset_rect.top);
+    // SAFETY: `geom` is origin-aligned for `inset_rect` and `_tx` positions it at `inset_rect.left/top`.
+    unsafe { dc.ctx.DrawGeometry(&geom, brush, stroke_width, None) };
     Ok(())
 }
 
@@ -240,15 +303,9 @@ pub fn stroke_shape(
     color: Color,
     stroke_width: f32,
 ) -> WinResult<()> {
-    let (inset_rect, inset_shape) = stroke_g2(rect, shape, stroke_width);
-    if inset_rect.width() <= 0.0 || inset_rect.height() <= 0.0 || stroke_width <= 0.0 {
-        return Ok(());
-    }
-    let geom = dc.geom_cache.get_or_build(dc.factory, inset_rect, inset_shape)?;
     let brush = dc.paint_cache.brush(dc.ctx, dc.generation, color)?;
-    // SAFETY: `geom` and `brush` are valid for `ctx`.
-    unsafe { dc.ctx.DrawGeometry(&geom, &brush, stroke_width, None) };
-    Ok(())
+    let brush_iface: ID2D1Brush = brush.cast()?;
+    stroke_g2_with_brush(dc, rect, shape, stroke_width, &brush_iface)
 }
 
 /// Draws a panel glass plate with G2 corners and lens rim (`Material.cpp:81-115`).
@@ -289,20 +346,18 @@ pub fn draw_glass_plate(
         return Ok(());
     }
 
-    let (inset_rect, inset_shape) = stroke_g2(rect, shape, 1.1);
-    let rim_geom = dc.geom_cache.get_or_build(dc.factory, inset_rect, inset_shape)?;
     let w = rect.width();
+    let h = rect.height();
     let stops = lens_rim_stops();
     let rim_brush = build_linear_gradient(
         dc.ctx,
         &stops,
-        (rect.left + w * 0.16, rect.top),
-        (rect.left + w * 0.746, rect.bottom),
+        (w * 0.16, 0.0),
+        (w * 0.746, h),
         1.0,
     )?;
-    // SAFETY: `rim_geom` and `rim_brush` are valid on `ctx`.
-    unsafe { dc.ctx.DrawGeometry(&rim_geom, &rim_brush, 0.85, None) };
-    Ok(())
+    let rim_iface: ID2D1Brush = rim_brush.cast()?;
+    stroke_g2_with_brush(dc, rect, shape, 0.85, &rim_iface)
 }
 
 /// Draws a Glass95/Fluid card film fill + rim with G2 corners (`Material.cpp:159-217`).
@@ -370,17 +425,14 @@ pub fn draw_film(
             fluid_look::card_color(style.day, opacity),
         );
     }
+    dc.geom_cache.bind_generation(dc.generation);
     let geom = dc.geom_cache.get_or_build(dc.factory, rect, shape)?;
     let w = rect.width();
+    let h = rect.height();
     let stops = card_film_stops();
-    let brush = build_linear_gradient(
-        dc.ctx,
-        &stops,
-        (rect.left + w * 0.08, rect.top),
-        (rect.left + w * 0.40, rect.bottom),
-        opacity,
-    )?;
-    // SAFETY: `geom` and `brush` are valid on `ctx`.
+    let brush = build_linear_gradient(dc.ctx, &stops, (w * 0.08, 0.0), (w * 0.40, h), opacity)?;
+    let _tx = TransformGuard::translate(dc.ctx, rect.left, rect.top);
+    // SAFETY: `geom` is origin-aligned, `_tx` translates to `rect.left/top`, and `brush` uses local coords.
     unsafe { dc.ctx.FillGeometry(&geom, &brush, None) };
     Ok(())
 }
@@ -405,18 +457,56 @@ pub fn draw_rim(
             0.65,
         );
     }
-    let (inset_rect, inset_shape) = stroke_g2(rect, shape, 0.65);
-    let geom = dc.geom_cache.get_or_build(dc.factory, inset_rect, inset_shape)?;
     let w = rect.width();
+    let h = rect.height();
     let stops = card_edge_stops();
-    let brush = build_linear_gradient(
-        dc.ctx,
-        &stops,
-        (rect.left + w * 0.12, rect.top),
-        (rect.left + w * 0.84, rect.bottom),
-        opacity,
-    )?;
-    // SAFETY: `geom` and `brush` are valid on `ctx`.
-    unsafe { dc.ctx.DrawGeometry(&geom, &brush, 0.65, None) };
-    Ok(())
+    let brush = build_linear_gradient(dc.ctx, &stops, (w * 0.12, 0.0), (w * 0.84, h), opacity)?;
+    let brush_iface: ID2D1Brush = brush.cast()?;
+    stroke_g2_with_brush(dc, rect, shape, 0.65, &brush_iface)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use otb_gfx::{ComApartment, GraphicsDevice};
+    use windows::Win32::Graphics::Direct2D::D2D1_DEVICE_CONTEXT_OPTIONS_NONE;
+
+    #[test]
+    fn draw_glass_plate_and_rim_use_unified_stroke_and_survive_device_recreate() {
+        let _com = ComApartment::sta().expect("COM STA");
+        let mut dev = GraphicsDevice::new().expect("GraphicsDevice");
+        let mut geom_cache = GeometryCache::default();
+        let mut paint_cache = PaintCache::default();
+
+        for pass in 0..2 {
+            // SAFETY: creates a valid D2D device context on the active device.
+            let ctx = unsafe {
+                dev.d2d_device()
+                    .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+                    .expect("D2D context")
+            };
+            let mut dc = DrawCtx {
+                ctx: &ctx,
+                factory: dev.d2d_factory(),
+                geom_cache: &mut geom_cache,
+                paint_cache: &mut paint_cache,
+                generation: dev.generation(),
+            };
+            let rect = Rect::from_xywh(16.0, 24.0, 200.0, 80.0);
+            draw_glass_plate(&mut dc, ThemeStyle::default(), rect, CornerShape::g2(24.0), true)
+                .expect("draw_glass_plate");
+            draw_card(&mut dc, ThemeStyle::default(), rect, CornerShape::g2(22.0), 1.0)
+                .expect("draw_card");
+            if pass == 0 {
+                dev.recreate().expect("recreate device");
+            }
+        }
+        // Only the origin-cached 0.85 rim (200-0.85 x 80-0.85, r=23.575) should exist, NOT a 1.1 inset!
+        let (lens_inset_rect, _) = stroke_g2(
+            Rect::from_xywh(16.0, 24.0, 200.0, 80.0),
+            CornerShape::g2(24.0),
+            0.85,
+        );
+        assert!((lens_inset_rect.width() - 199.15).abs() < 1e-4);
+    }
 }

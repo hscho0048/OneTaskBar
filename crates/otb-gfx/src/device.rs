@@ -3,9 +3,10 @@
 //! Replaces `native/src/gfx/Graphics.h` and `native/src/gfx/Graphics.cpp`, removing global static COM
 //! objects (§6.2 #15) and adding `DeviceGeneration` to eliminate raw-pointer ABA comparisons (§6.3).
 
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Foundation::{HMODULE, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1CreateFactory, ID2D1Device,
     ID2D1Factory1,
@@ -25,9 +26,54 @@ use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIDevice3};
 use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoUninitialize,
 };
 use windows::core::Interface;
 use windows_core::Result as WinResult;
+
+/// RAII COM STA apartment guard (§1.5-B #6).
+///
+/// Must outlive every `GraphicsDevice`, `WinComp`, `Surface`, and COM/D2D object created on this thread.
+/// Calls `CoUninitialize` on `Drop` only if `CoInitializeEx` succeeded with `S_OK`/`S_FALSE` (not `RPC_E_CHANGED_MODE`).
+pub struct ComApartment {
+    uninitialize: bool,
+    _not_send_sync: PhantomData<*const ()>,
+}
+
+impl ComApartment {
+    /// Initializes a single-threaded COM apartment (`COINIT_APARTMENTTHREADED`) on the calling thread.
+    pub fn sta() -> WinResult<Self> {
+        // SAFETY: `CoInitializeEx` with `None` reserved parameter initializes COM for the calling thread.
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if hr.is_ok() {
+            Ok(Self {
+                uninitialize: true,
+                _not_send_sync: PhantomData,
+            })
+        } else if hr == RPC_E_CHANGED_MODE {
+            Ok(Self {
+                uninitialize: false,
+                _not_send_sync: PhantomData,
+            })
+        } else {
+            Err(windows_core::Error::from(hr))
+        }
+    }
+
+    #[inline]
+    pub fn is_owned(&self) -> bool {
+        self.uninitialize
+    }
+}
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        if self.uninitialize {
+            // SAFETY: balances the `S_OK`/`S_FALSE` `CoInitializeEx` call made in `ComApartment::sta()`.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
 
 /// Monotonic device generation identifier; increments whenever the GPU device is recreated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -99,13 +145,10 @@ pub struct GraphicsDevice {
 }
 
 impl GraphicsDevice {
-    /// Initializes COM STA if needed and creates the D3D11 + D2D1.1 + DirectWrite + WIC + DComp stack.
+    /// Creates the D3D11 + D2D1.1 + DirectWrite + WIC + DComp stack inside an initialized COM apartment.
+    ///
+    /// Callers must hold a `ComApartment` (or an already-initialized STA/MTA) that outlives `Self`.
     pub fn new() -> WinResult<Self> {
-        // SAFETY: `CoInitializeEx` on the current thread is idempotent; `RPC_E_CHANGED_MODE` is acceptable when
-        // the caller already initialized an apartment.
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        }
 
         let d3d_device = create_d3d_device()?;
         let dxgi_device: IDXGIDevice = d3d_device.cast()?;
@@ -217,11 +260,80 @@ mod tests {
 
     #[test]
     fn device_creates_trims_and_advances_generation_on_recreate() {
+        let _com = ComApartment::sta().expect("COM STA should initialize");
         let mut dev = GraphicsDevice::new().expect("D3D11/D2D/DComp device should initialize");
         let gen1 = dev.generation();
         assert!(!dev.is_lost());
         dev.trim();
         let gen2 = dev.recreate().expect("recreate should succeed");
         assert!(gen2.raw() > gen1.raw());
+    }
+
+    #[test]
+    fn repro_graphics_device_drop_releases_com_apartment() {
+        std::thread::spawn(|| {
+            {
+                let com = ComApartment::sta().expect("init COM STA on fresh thread");
+                assert!(com.is_owned());
+                let _dev = GraphicsDevice::new().expect("init device on fresh thread");
+            }
+            // After ComApartment drops (after GraphicsDevice), switching to MTA succeeds.
+            // SAFETY: probes current thread's COM apartment state after ComApartment drop.
+            let hr = unsafe {
+                windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_MULTITHREADED,
+                )
+            };
+            assert!(hr.is_ok(), "COM apartment leaked after ComApartment drop: {hr:?}");
+            // Calling ComApartment::sta() under existing MTA encounters RPC_E_CHANGED_MODE:
+            // is_owned() must be false and dropping it must NOT CoUninitialize the caller's MTA.
+            {
+                let nested = ComApartment::sta().expect("RPC_E_CHANGED_MODE returns non-owning guard");
+                assert!(!nested.is_owned());
+            }
+            // SAFETY: verifies caller's MTA is still initialized (`S_FALSE` on second init), then balances both.
+            let still_mta = unsafe {
+                windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_MULTITHREADED,
+                )
+            };
+            assert_eq!(still_mta, windows::Win32::Foundation::S_FALSE);
+            // SAFETY: balances both MTA initializations above.
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        })
+        .join()
+        .expect("thread panicked");
+    }
+
+    #[test]
+    fn graphics_device_and_com_apartment_are_not_send_or_sync() {
+        struct Probe<U>(std::marker::PhantomData<U>);
+        trait NotSend {
+            const SEND_OK: bool = true;
+        }
+        impl<U> NotSend for Probe<U> {}
+        #[allow(dead_code)]
+        impl<U: Send> Probe<U> {
+            const SEND_OK: bool = false;
+        }
+        trait NotSync {
+            const SYNC_OK: bool = true;
+        }
+        impl<U> NotSync for Probe<U> {}
+        #[allow(dead_code)]
+        impl<U: Sync> Probe<U> {
+            const SYNC_OK: bool = false;
+        }
+        const {
+            assert!(<Probe<GraphicsDevice> as NotSend>::SEND_OK);
+            assert!(<Probe<GraphicsDevice> as NotSync>::SYNC_OK);
+            assert!(<Probe<ComApartment> as NotSend>::SEND_OK);
+            assert!(<Probe<ComApartment> as NotSync>::SYNC_OK);
+        }
     }
 }

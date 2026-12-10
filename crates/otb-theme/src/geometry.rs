@@ -8,10 +8,15 @@
 //! - Concentric nesting (`concentric(outer, inset)`) and stroke inset (`stroke_g2` = `width * 0.5`).
 
 use otb_core::{Point, Rect};
+use otb_gfx::DeviceGeneration;
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_BEZIER_SEGMENT, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_FILL_MODE_WINDING,
 };
-use windows::Win32::Graphics::Direct2D::{ID2D1Factory1, ID2D1PathGeometry};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_ELLIPSE, ID2D1Factory1, ID2D1Geometry, ID2D1PathGeometry,
+};
+#[cfg(test)]
+use windows::core::Interface;
 use windows::core::Result as WinResult;
 use windows_numerics::Vector2;
 
@@ -53,39 +58,94 @@ impl CornerShape {
     }
 }
 
-/// Design-token radius ladder (`continuous-corner-curvature-plan.md` §4.1 + UI 9.5 surfaces).
+/// Design-token radius ladder aligned with OneTaskBar C++ surfaces and `docs/RUST_MIGRATION_REFACTOR_PLAN.md` §1.2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RadiusToken {
-    /// 8 DIP: small chips, badges, segmented inner cells.
+    /// 2 DIP: slider tracks, fine dividers (`SettingsBlocks.cpp:255`).
+    Micro,
+    /// 4 DIP: compact media artwork thumbnails.
+    MediaXs,
+    /// 8 DIP: small chips, badges, inner pill accents.
     Chip,
-    /// 11 DIP: standard controls, buttons, text fields.
+    /// 10 DIP: compact inner controls and segmented cells.
+    ControlSm,
+    /// 12 DIP: standard controls, buttons, text fields (`DetailPanel.cpp`, §1.2).
     Control,
-    /// 16 DIP: toolbar tiles, nested cards.
+    /// 16 DIP: toolbar tiles, small cards.
     Tile,
-    /// 20 DIP: popovers, secondary panels.
-    Panel,
-    /// 24 DIP: Glass95 cards/menus.
+    /// 22 DIP: secondary cards (`DetailPanel.cpp:553`).
     Card,
-    /// 28 DIP: modal sheets, top-level panels.
+    /// 24 DIP: Glass95 menu / primary panels (`GlassMenu.cpp:24`, `SettingsWindow`).
+    Panel,
+    /// 28 DIP: modal sheets, top-level popovers (`SettingsWindow.cpp:346`, `SearchPanel.cpp:32`).
     Dialog,
+    /// 32 DIP: launcher / Start panel (`StartMenu.cpp:33`).
+    Launcher,
+    /// 38 DIP: Dynamic Island cards (`IslandParts.h:19`).
+    IslandCard,
 }
 
 impl RadiusToken {
     #[inline]
     pub const fn dip(self) -> f32 {
         match self {
+            Self::Micro => 2.0,
+            Self::MediaXs => 4.0,
             Self::Chip => 8.0,
-            Self::Control => 11.0,
+            Self::ControlSm => 10.0,
+            Self::Control => 12.0,
             Self::Tile => 16.0,
-            Self::Panel => 20.0,
-            Self::Card => 24.0,
+            Self::Card => 22.0,
+            Self::Panel => 24.0,
             Self::Dialog => 28.0,
+            Self::Launcher => 32.0,
+            Self::IslandCard => 38.0,
         }
     }
 
     #[inline]
     pub const fn shape(self) -> CornerShape {
         CornerShape::g2(self.dip())
+    }
+}
+
+/// Normalizes non-finite or out-of-range G2 parameters identically across resolution and cache keys (§1.5-E #15).
+#[inline]
+pub(crate) fn sanitize_g2_params(radius: f32, smoothing: f32) -> (f32, f32) {
+    let r = if radius.is_finite() {
+        radius.max(0.0)
+    } else {
+        0.0
+    };
+    let s = if smoothing.is_finite() {
+        smoothing.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (r, s)
+}
+
+/// Computes the centered inscribed circle ellipse (`D2D1_ELLIPSE`) for `rect` (§1.5-E #14).
+#[inline]
+pub fn centered_circle_ellipse(rect: Rect) -> D2D1_ELLIPSE {
+    let w = if rect.width().is_finite() {
+        rect.width().max(0.0)
+    } else {
+        0.0
+    };
+    let h = if rect.height().is_finite() {
+        rect.height().max(0.0)
+    } else {
+        0.0
+    };
+    let radius = 0.5 * w.min(h);
+    D2D1_ELLIPSE {
+        point: Vector2 {
+            X: rect.left + 0.5 * w,
+            Y: rect.top + 0.5 * h,
+        },
+        radiusX: radius,
+        radiusY: radius,
     }
 }
 
@@ -101,8 +161,16 @@ pub enum ResolvedCornerShape {
 
 /// Resolves `shape` for `rect`, guaranteeing circle/pill preservation and smooth convergence.
 pub fn resolve_shape(rect: Rect, shape: CornerShape) -> ResolvedCornerShape {
-    let w = rect.width().max(0.0);
-    let h = rect.height().max(0.0);
+    let w = if rect.width().is_finite() {
+        rect.width().max(0.0)
+    } else {
+        0.0
+    };
+    let h = if rect.height().is_finite() {
+        rect.height().max(0.0)
+    } else {
+        0.0
+    };
     let half_min = 0.5 * w.min(h);
     if half_min <= 1e-5 {
         return ResolvedCornerShape::Rect;
@@ -118,7 +186,7 @@ pub fn resolve_shape(rect: Rect, shape: CornerShape) -> ResolvedCornerShape {
         }
         CornerShape::IconSquircle => ResolvedCornerShape::IconSquircle,
         CornerShape::ContinuousG2 { radius, smoothing } => {
-            let r = radius.max(0.0);
+            let (r, clean_smoothing) = sanitize_g2_params(radius, smoothing);
             if r <= 1e-5 {
                 return ResolvedCornerShape::Rect;
             }
@@ -131,7 +199,7 @@ pub fn resolve_shape(rect: Rect, shape: CornerShape) -> ResolvedCornerShape {
                 return ResolvedCornerShape::Pill;
             }
             let max_s = ((half_min / clamped_r) - 1.0).clamp(0.0, 1.0);
-            let s_eff = smoothing.clamp(0.0, 1.0).min(max_s);
+            let s_eff = clean_smoothing.min(max_s);
             if s_eff <= 1e-4 && clamped_r >= half_min - 1e-3 {
                 ResolvedCornerShape::Pill
             } else {
@@ -147,12 +215,19 @@ pub fn resolve_shape(rect: Rect, shape: CornerShape) -> ResolvedCornerShape {
 /// Computes the concentric inner `CornerShape` for an inset gap (`outer_radius - inset`, clamped >= 0).
 #[inline]
 pub fn concentric(outer: CornerShape, inset: f32) -> CornerShape {
-    let gap = inset.max(0.0);
+    let gap = if inset.is_finite() {
+        inset.max(0.0)
+    } else {
+        0.0
+    };
     match outer {
-        CornerShape::ContinuousG2 { radius, smoothing } => CornerShape::ContinuousG2 {
-            radius: (radius - gap).max(0.0),
-            smoothing,
-        },
+        CornerShape::ContinuousG2 { radius, smoothing } => {
+            let (r, s) = sanitize_g2_params(radius, smoothing);
+            CornerShape::ContinuousG2 {
+                radius: (r - gap).max(0.0),
+                smoothing: s,
+            }
+        }
         CornerShape::Circle => CornerShape::Circle,
         CornerShape::Pill => CornerShape::Pill,
         CornerShape::IconSquircle => CornerShape::IconSquircle,
@@ -456,11 +531,9 @@ fn build_rounded_contour_impl(
     }
 }
 
-/// Canonical cache key for `GeometryCache`, distinguishing every shape variant & parameter.
+/// Canonical origin-independent cache key for `GeometryCache` (§1.5-E #13, #15).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GeometryCacheKey {
-    left_q: i32,
-    top_q: i32,
     width_q: i32,
     height_q: i32,
     shape: CacheShapeKey,
@@ -477,33 +550,39 @@ enum CacheShapeKey {
 impl GeometryCacheKey {
     #[inline]
     fn quantize_dip(v: f32) -> i32 {
-        (v * 16.0).round() as i32
+        if v.is_finite() {
+            (v * 16.0).round() as i32
+        } else {
+            0
+        }
     }
 
     #[inline]
     pub fn new(rect: Rect, shape: CornerShape) -> Self {
         let shape_key = match shape {
-            CornerShape::ContinuousG2 { radius, smoothing } => CacheShapeKey::ContinuousG2 {
-                radius_q: Self::quantize_dip(radius.max(0.0)),
-                smoothing_q: (smoothing.clamp(0.0, 1.0) * 1000.0).round() as i32,
-            },
+            CornerShape::ContinuousG2 { radius, smoothing } => {
+                let (r, s) = sanitize_g2_params(radius, smoothing);
+                CacheShapeKey::ContinuousG2 {
+                    radius_q: Self::quantize_dip(r),
+                    smoothing_q: (s * 1000.0).round() as i32,
+                }
+            }
             CornerShape::Circle => CacheShapeKey::Circle,
             CornerShape::Pill => CacheShapeKey::Pill,
             CornerShape::IconSquircle => CacheShapeKey::IconSquircle,
         };
         Self {
-            left_q: Self::quantize_dip(rect.left),
-            top_q: Self::quantize_dip(rect.top),
-            width_q: Self::quantize_dip(rect.width()),
-            height_q: Self::quantize_dip(rect.height()),
+            width_q: Self::quantize_dip(rect.width().max(0.0)),
+            height_q: Self::quantize_dip(rect.height().max(0.0)),
             shape: shape_key,
         }
     }
 }
 
-/// Owned LRU cache for compiled Direct2D `ID2D1PathGeometry` instances (no global static COM).
+/// Owned LRU cache for origin-based Direct2D `ID2D1Geometry` instances invalidated on `DeviceGeneration` change.
 pub struct GeometryCache {
-    lru: LruCache<GeometryCacheKey, ID2D1PathGeometry>,
+    generation: DeviceGeneration,
+    lru: LruCache<GeometryCacheKey, ID2D1Geometry>,
 }
 
 impl Default for GeometryCache {
@@ -515,7 +594,21 @@ impl Default for GeometryCache {
 impl GeometryCache {
     pub fn new(capacity: usize) -> Self {
         Self {
+            generation: DeviceGeneration::default(),
             lru: LruCache::new(capacity),
+        }
+    }
+
+    #[inline]
+    pub fn generation(&self) -> DeviceGeneration {
+        self.generation
+    }
+
+    /// Clears cached geometries whenever the active [`GraphicsDevice`] generation changes (§1.5-B #5).
+    pub fn bind_generation(&mut self, generation: DeviceGeneration) {
+        if self.generation != generation {
+            self.lru.clear();
+            self.generation = generation;
         }
     }
 
@@ -533,20 +626,63 @@ impl GeometryCache {
         self.lru.clear();
     }
 
-    /// Returns a cached `ID2D1PathGeometry` or compiles and caches it on miss.
+    /// Returns a cached origin-aligned `ID2D1Geometry` (`0, 0, width, height`) or builds and caches it on miss.
+    ///
+    /// Callers must translate to `(rect.left, rect.top)` when drawing or clipping (§1.5-E #13).
     pub fn get_or_build(
         &mut self,
         factory: &ID2D1Factory1,
         rect: Rect,
         shape: CornerShape,
-    ) -> WinResult<ID2D1PathGeometry> {
+    ) -> WinResult<ID2D1Geometry> {
         let key = GeometryCacheKey::new(rect, shape);
         if let Some(hit) = self.lru.get(&key) {
             return Ok(hit.clone());
         }
-        let geom = build_contour(rect, shape).to_d2d_geometry(factory)?;
+        let local_rect = Rect::from_xywh(
+            0.0,
+            0.0,
+            if rect.width().is_finite() {
+                rect.width().max(0.0)
+            } else {
+                0.0
+            },
+            if rect.height().is_finite() {
+                rect.height().max(0.0)
+            } else {
+                0.0
+            },
+        );
+        let resolved = resolve_shape(local_rect, shape);
+        let geom: ID2D1Geometry = if resolved == ResolvedCornerShape::Circle {
+            if matches!(shape, CornerShape::Circle) {
+                debug_assert!(
+                    (local_rect.width() - local_rect.height()).abs() <= 1e-4,
+                    "CornerShape::Circle received non-square rect {}x{}",
+                    local_rect.width(),
+                    local_rect.height()
+                );
+            }
+            let ellipse = centered_circle_ellipse(local_rect);
+            // SAFETY: `CreateEllipseGeometry` returns a valid `ID2D1EllipseGeometry` convertible to `ID2D1Geometry`.
+            unsafe { factory.CreateEllipseGeometry(&ellipse)?.into() }
+        } else {
+            build_contour(local_rect, shape).to_d2d_geometry(factory)?.into()
+        };
         self.lru.insert(key, geom.clone());
         Ok(geom)
+    }
+
+    /// Generation-checked variant of [`Self::get_or_build`].
+    pub fn get_or_build_for(
+        &mut self,
+        factory: &ID2D1Factory1,
+        generation: DeviceGeneration,
+        rect: Rect,
+        shape: CornerShape,
+    ) -> WinResult<ID2D1Geometry> {
+        self.bind_generation(generation);
+        self.get_or_build(factory, rect, shape)
     }
 }
 
@@ -690,11 +826,18 @@ pub(crate) mod tests {
 
     #[test]
     fn concentric_and_stroke_g2_inset_and_clamp_non_negative() {
-        let outer = RadiusToken::Card.shape();
+        let outer = RadiusToken::Panel.shape();
         let inner = concentric(outer, 8.0);
         assert_eq!(inner, CornerShape::g2_with_smoothing(16.0, DEFAULT_SMOOTHING));
         let clamped = concentric(outer, 100.0);
         assert_eq!(clamped, CornerShape::g2_with_smoothing(0.0, DEFAULT_SMOOTHING));
+
+        assert_eq!(RadiusToken::Control.dip(), 12.0);
+        assert_eq!(RadiusToken::Card.dip(), 22.0);
+        assert_eq!(RadiusToken::Panel.dip(), 24.0);
+        assert_eq!(RadiusToken::Dialog.dip(), 28.0);
+        assert_eq!(RadiusToken::Launcher.dip(), 32.0);
+        assert_eq!(RadiusToken::IslandCard.dip(), 38.0);
 
         let box_rect = Rect::from_xywh(10.0, 20.0, 100.0, 40.0);
         let (stroke_rect, stroke_shape) = stroke_g2(box_rect, CornerShape::g2(12.0), 3.0);
@@ -707,29 +850,102 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn geometry_cache_distinguishes_shapes_and_builds_d2d_paths() {
-        let dev = otb_gfx::GraphicsDevice::new().expect("graphics device");
+    fn geometry_cache_distinguishes_shapes_and_flushes_on_recreate() {
+        let _com = otb_gfx::ComApartment::sta().expect("COM STA");
+        let mut dev = otb_gfx::GraphicsDevice::new().expect("graphics device");
         let mut cache = GeometryCache::new(2);
         let rect = Rect::from_xywh(0.0, 0.0, 120.0, 120.0);
 
         let _a = cache
-            .get_or_build(dev.d2d_factory(), rect, CornerShape::g2(24.0))
+            .get_or_build_for(dev.d2d_factory(), dev.generation(), rect, CornerShape::g2(24.0))
             .expect("G2 geometry");
         let _b = cache
-            .get_or_build(dev.d2d_factory(), rect, CornerShape::Circle)
+            .get_or_build_for(dev.d2d_factory(), dev.generation(), rect, CornerShape::Circle)
             .expect("Circle geometry");
         assert_eq!(cache.len(), 2);
 
         // Cache hit on exact same key does not evict.
         let _a2 = cache
-            .get_or_build(dev.d2d_factory(), rect, CornerShape::g2(24.0))
+            .get_or_build_for(dev.d2d_factory(), dev.generation(), rect, CornerShape::g2(24.0))
             .expect("G2 hit");
         assert_eq!(cache.len(), 2);
 
         // Third distinct geometry evicts least-recently-used (`Circle`).
         let _c = cache
-            .get_or_build(dev.d2d_factory(), rect, CornerShape::IconSquircle)
+            .get_or_build_for(dev.d2d_factory(), dev.generation(), rect, CornerShape::IconSquircle)
             .expect("IconSquircle geometry");
         assert_eq!(cache.len(), 2);
+
+        let gen2 = dev.recreate().expect("device recreate");
+        let _d = cache
+            .get_or_build_for(dev.d2d_factory(), gen2, rect, CornerShape::Circle)
+            .expect("Circle geometry after recreate");
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn repro_origin_cache_circle_ellipse_and_nonfinite_normalization() {
+        let _com = otb_gfx::ComApartment::sta().expect("COM STA");
+        let dev = otb_gfx::GraphicsDevice::new().expect("graphics device");
+        let mut cache = GeometryCache::new(128);
+        for i in 0..100 {
+            let r = Rect::from_xywh(i as f32 * 5.0, i as f32 * 3.0, 120.0, 40.0);
+            cache
+                .get_or_build(dev.d2d_factory(), r, CornerShape::g2(12.0))
+                .expect("cached geom");
+        }
+        assert_eq!(
+            cache.len(),
+            1,
+            "same-size translated rects must share 1 origin-cached entry"
+        );
+
+        let circle = cache
+            .get_or_build(
+                dev.d2d_factory(),
+                Rect::from_xywh(10.0, 10.0, 40.0, 40.0),
+                CornerShape::Circle,
+            )
+            .expect("circle geom");
+        assert!(
+            circle
+                .cast::<windows::Win32::Graphics::Direct2D::ID2D1EllipseGeometry>()
+                .is_ok(),
+            "CornerShape::Circle must be ID2D1EllipseGeometry"
+        );
+
+        // Non-square centered circle fallback uses min(w, h) diameter centered inside rect.
+        let non_sq = centered_circle_ellipse(Rect::from_xywh(10.0, 20.0, 100.0, 40.0));
+        assert_eq!(non_sq.point.X, 60.0);
+        assert_eq!(non_sq.point.Y, 40.0);
+        assert_eq!(non_sq.radiusX, 20.0);
+        assert_eq!(non_sq.radiusY, 20.0);
+
+        let nan_shape = CornerShape::ContinuousG2 {
+            radius: f32::INFINITY,
+            smoothing: f32::NAN,
+        };
+        let rect = Rect::from_xywh(0.0, 0.0, 100.0, 60.0);
+        let res = resolve_shape(rect, nan_shape);
+        let res_zero = resolve_shape(rect, CornerShape::ContinuousG2 { radius: 0.0, smoothing: 0.0 });
+        assert_eq!(res, res_zero);
+        assert_eq!(
+            GeometryCacheKey::new(rect, nan_shape),
+            GeometryCacheKey::new(rect, CornerShape::ContinuousG2 { radius: 0.0, smoothing: 0.0 })
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "non-square")]
+    fn nonsquare_circle_triggers_debug_assert() {
+        let _com = otb_gfx::ComApartment::sta().expect("COM STA");
+        let dev = otb_gfx::GraphicsDevice::new().expect("graphics device");
+        let mut cache = GeometryCache::new(4);
+        let _ = cache.get_or_build(
+            dev.d2d_factory(),
+            Rect::from_xywh(0.0, 0.0, 100.0, 40.0),
+            CornerShape::Circle,
+        );
     }
 }

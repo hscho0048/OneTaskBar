@@ -3,10 +3,8 @@
 //! Uses `CornerShape::Pill` strictly (never squircled) matching §5.2 & `continuous-corner-curvature-plan.md` §3.
 
 use otb_core::{Color, Rect};
-use otb_theme::{
-    CornerShape, DrawCtx, PaintCache, fill_shape, to_d2d_color,
-};
-use otb_gfx::DeviceGeneration;
+use otb_gfx::{ClipGuard, DeviceGeneration, LayerGuard};
+use otb_theme::{CornerShape, DrawCtx, PaintCache, fill_shape, to_d2d_color};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_GRADIENT_STOP, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BRUSH_PROPERTIES, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
@@ -203,7 +201,7 @@ pub fn compute_battery_pill_layout(
             } else {
                 Some(Color::from_argb(if on_dark { 0xFFFFFFFF } else { 0xFF0F1512 }))
             },
-            fill_ink: white,
+            fill_ink: if opts.desktop_charge_icon { white } else { rest_ink },
             track_ink: if opts.desktop_charge_icon { white } else { rest_ink },
             use_charge_gradient: opts.desktop_charge_icon && share > 0.0,
             charge_phase: opts.end_phase,
@@ -314,6 +312,7 @@ pub fn draw_battery_pill(
         return Ok(());
     };
 
+    dc.geom_cache.bind_generation(dc.generation);
     let capsule = dc
         .geom_cache
         .get_or_build(dc.factory, layout.pill_rect, layout.shape)?;
@@ -324,27 +323,23 @@ pub fn draw_battery_pill(
             right: f32::INFINITY,
             bottom: f32::INFINITY,
         },
-        geometricMask: std::mem::ManuallyDrop::new(Some(capsule.into())),
+        geometricMask: std::mem::ManuallyDrop::new(Some(capsule)),
         maskAntialiasMode: windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
         maskTransform: Matrix3x2 {
             M11: 1.0,
             M12: 0.0,
             M21: 0.0,
             M22: 1.0,
-            M31: 0.0,
-            M32: 0.0,
+            M31: layout.pill_rect.left,
+            M32: layout.pill_rect.top,
         },
         opacity: 1.0,
         opacityBrush: std::mem::ManuallyDrop::new(None),
         layerOptions: windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS1_NONE,
     };
 
-    // SAFETY: `geometricMask` stays alive inside `D2D1_LAYER_PARAMETERS1` / `capsule` during `PushLayer`,
-    // and `ManuallyDrop::into_inner` releases the temporary COM clone after `PushLayer` returns.
-    unsafe {
-        dc.ctx.PushLayer(&layer_params, None);
-        let _ = std::mem::ManuallyDrop::into_inner(layer_params.geometricMask);
-    }
+    let _layer = LayerGuard::push(dc.ctx, &layer_params, None);
+    let _ = std::mem::ManuallyDrop::into_inner(layer_params.geometricMask);
 
     fill_shape(
         dc,
@@ -390,9 +385,6 @@ pub fn draw_battery_pill(
         dc.generation,
         &layout,
     )?;
-
-    // SAFETY: closes the `PushLayer` opened above.
-    unsafe { dc.ctx.PopLayer() };
     Ok(())
 }
 
@@ -455,8 +447,7 @@ fn draw_digits(
             right: clip.right,
             bottom: clip.bottom,
         };
-        // SAFETY: `PushAxisAlignedClip` paired immediately with `PopAxisAlignedClip`.
-        unsafe { ctx.PushAxisAlignedClip(&d2_clip, D2D1_ANTIALIAS_MODE_ALIASED) };
+        let _clip = ClipGuard::push(ctx, &d2_clip, D2D1_ANTIALIAS_MODE_ALIASED);
         draw_text(
             ctx,
             paint_cache,
@@ -466,8 +457,6 @@ fn draw_digits(
             text_rect,
             ink,
         )?;
-        // SAFETY: closes the axis clip pushed above.
-        unsafe { ctx.PopAxisAlignedClip() };
     }
     Ok(())
 }
@@ -488,5 +477,20 @@ mod tests {
         assert!(charge_at(0.15, &mut ch));
         assert!(ch.morph > 0.0 && ch.morph <= 1.0);
         assert!(!charge_at(3.9, &mut ch));
+    }
+
+    #[test]
+    fn repro_desktop_on_dark_non_charge_text_contrasts_white_fill() {
+        let rect = Rect::from_xywh(0.0, 0.0, 74.0, 28.0);
+        let opts = PillOptions {
+            desktop_watts: 65,
+            desktop_charge_icon: false,
+            ..Default::default()
+        };
+        let layout = compute_battery_pill_layout(rect, None, false, true, None, Some(opts))
+            .expect("desktop battery pill layout");
+        // On dark dock without charge icon: fill is white (0xFFFFFFFF), so text MUST be dark (0xFF14201C), NOT white-on-white!
+        assert_eq!(layout.fill_color, Some(Color::from_argb(0xFFFFFFFF)));
+        assert_eq!(layout.fill_ink, Color::from_argb(0xFF14201C));
     }
 }

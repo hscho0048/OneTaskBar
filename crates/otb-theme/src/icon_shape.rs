@@ -3,7 +3,8 @@
 //! Replaces geometry/cache layers of `native/src/ui/IconShape.h` and `native/src/ui/IconShape.cpp:18-267`.
 
 use otb_core::{Point, Rect};
-use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1Factory1, ID2D1Brush, ID2D1PathGeometry};
+use otb_gfx::DeviceGeneration;
+use windows::Win32::Graphics::Direct2D::{ID2D1Brush, ID2D1DeviceContext, ID2D1Factory1, ID2D1PathGeometry};
 use windows::core::Result as WinResult;
 use windows_numerics::Matrix3x2;
 
@@ -66,9 +67,10 @@ pub fn build_icon_squircle_contour(box_rect: Rect) -> Contour {
     }
 }
 
-/// Owned cache for the shared `[0, 100]^2` superellipse unit path (`IconShape.cpp:255-267`).
+/// Owned cache for the shared `[0, 100]^2` superellipse unit path invalidated on `DeviceGeneration` change.
 #[derive(Default)]
 pub struct IconSquircleCache {
+    generation: DeviceGeneration,
     unit_outline: Option<ID2D1PathGeometry>,
 }
 
@@ -77,8 +79,19 @@ impl IconSquircleCache {
         Self::default()
     }
 
+    pub fn bind_generation(&mut self, generation: DeviceGeneration) {
+        if self.generation != generation {
+            self.unit_outline = None;
+            self.generation = generation;
+        }
+    }
+
     pub fn release(&mut self) {
         self.unit_outline = None;
+    }
+
+    pub fn has_cached_geometry(&self) -> bool {
+        self.unit_outline.is_some()
     }
 
     pub fn unit_geometry(&mut self, factory: &ID2D1Factory1) -> WinResult<ID2D1PathGeometry> {
@@ -89,6 +102,19 @@ impl IconSquircleCache {
             .to_d2d_geometry(factory)?;
         self.unit_outline = Some(geom.clone());
         Ok(geom)
+    }
+
+    /// Generation-aware squircle fill (`IconShape.cpp:255-267`, §1.5-B #5).
+    pub fn fill_squircle_for(
+        &mut self,
+        context: &ID2D1DeviceContext,
+        factory: &ID2D1Factory1,
+        generation: DeviceGeneration,
+        box_rect: Rect,
+        brush: &ID2D1Brush,
+    ) -> WinResult<()> {
+        self.bind_generation(generation);
+        self.fill_squircle(context, factory, box_rect, brush)
     }
 
     /// Fills an icon squircle in `box_rect` reusing the scaled unit geometry (`IconShape.cpp:255-267`).
@@ -147,5 +173,21 @@ mod tests {
         assert_eq!(contour.segments.len(), 96);
         assert!((contour.start.x - 42.0).abs() < 1e-4);
         assert!((contour.start.y - 20.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn icon_squircle_cache_flushes_on_device_recreate() {
+        let _com = otb_gfx::ComApartment::sta().expect("COM STA");
+        let mut dev = otb_gfx::GraphicsDevice::new().expect("device");
+        let mut cache = IconSquircleCache::new();
+        cache.bind_generation(dev.generation());
+        let _g1 = cache.unit_geometry(dev.d2d_factory()).expect("unit geom 1");
+        assert!(cache.has_cached_geometry());
+
+        let gen2 = dev.recreate().expect("recreate");
+        cache.bind_generation(gen2);
+        assert!(!cache.has_cached_geometry());
+        let _g2 = cache.unit_geometry(dev.d2d_factory()).expect("unit geom 2");
+        assert!(cache.has_cached_geometry());
     }
 }

@@ -4,8 +4,8 @@
 //! ticks (`SYSTEM_STATUS_TTL_MS = 2_000`) instead of issuing two kernel/user32 calls every 33ms frame.
 
 use otb_core::{Color, Rect};
+use otb_gfx::{ClipGuard, DeviceGeneration};
 use otb_theme::PaintCache;
-use otb_gfx::DeviceGeneration;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, ID2D1DeviceContext};
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
@@ -56,6 +56,7 @@ pub struct Marquee {
     moving: bool,
     last_env_ms: u64,
     cached_env: Option<MarqueeEnvironment>,
+    environment_override: Option<MarqueeEnvironment>,
 }
 
 impl Default for Marquee {
@@ -73,6 +74,7 @@ impl Marquee {
             moving: false,
             last_env_ms: 0,
             cached_env: None,
+            environment_override: None,
         }
     }
 
@@ -87,12 +89,18 @@ impl Marquee {
         self.shown.clear();
     }
 
-    pub fn set_environment_override(&mut self, env: MarqueeEnvironment, now_ms: u64) {
-        self.cached_env = Some(env);
-        self.last_env_ms = now_ms;
+    pub fn set_environment_override(&mut self, env: MarqueeEnvironment, _now_ms: u64) {
+        self.environment_override = Some(env);
+    }
+
+    pub fn clear_environment_override(&mut self) {
+        self.environment_override = None;
     }
 
     fn environment(&mut self, now_ms: u64) -> MarqueeEnvironment {
+        if let Some(env) = self.environment_override {
+            return env;
+        }
         if let Some(env) = self.cached_env
             && now_ms.saturating_sub(self.last_env_ms) < SYSTEM_STATUS_TTL_MS
         {
@@ -181,15 +189,14 @@ impl Marquee {
             right: box_rect.right,
             bottom: box_rect.bottom,
         };
-        // SAFETY: `PushAxisAlignedClip` is immediately closed by `PopAxisAlignedClip`.
-        unsafe { ctx.PushAxisAlignedClip(&d2_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
+        let _clip = ClipGuard::push(ctx, &d2_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         let scrolled_rect = Rect::from_ltrb(
             box_rect.left - offset,
             box_rect.top,
             box_rect.left - offset + natural + 2.0,
             box_rect.bottom,
         );
-        let res = draw_text(
+        draw_text(
             ctx,
             paint_cache,
             generation,
@@ -197,10 +204,7 @@ impl Marquee {
             &lead_fmt,
             scrolled_rect,
             color,
-        );
-        // SAFETY: closes `PushAxisAlignedClip` pushed before `draw_text`.
-        unsafe { ctx.PopAxisAlignedClip() };
-        res
+        )
     }
 }
 
@@ -232,5 +236,18 @@ mod tests {
         let ended = mq.offset_with_env("Long track title", 100.0, 150.0, 6500, battery);
         assert_eq!(ended, 0.0);
         assert!(!mq.moving());
+    }
+
+    #[test]
+    fn repro_marquee_environment_override_not_clobbered_after_2s() {
+        let mut mq = Marquee::new();
+        let forced_off = MarqueeEnvironment {
+            animations_enabled: false,
+            on_battery: true,
+        };
+        mq.set_environment_override(forced_off, 0);
+        // After 2000ms TTL, environment(3000) must still keep the explicit override rather than overwriting it with query_system()!
+        let got = mq.environment(3000);
+        assert_eq!(got, forced_off, "explicit override was overwritten after 2s TTL");
     }
 }
