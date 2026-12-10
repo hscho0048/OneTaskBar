@@ -1,6 +1,7 @@
 //! Elevated Named Pipe helper (`OneTaskBarHelper.exe`) with SID DACL and PID/StartTime/image-path
 //! verification (`native/src/shell/AdminSupport.cpp`, §6.1). Never executed elevated during unit tests.
 
+use std::time::Duration;
 use std::path::{Path, PathBuf};
 
 use otb_shell::{
@@ -167,16 +168,51 @@ fn main() {
         }
     };
 
+    if let (Some(pid), Some(start)) = (opts.client_pid, start_100ns) {
+        spawn_client_watch(pid, start);
+    }
+
+    let mut failures = 0u32;
     loop {
-        if let Err(err) = serve_one_on_persistent_pipe(&server, &policy, dispatch_admin_request) {
-            tracing::warn!(error = %err, "rejected unauthorized or invalid pipe request");
+        match serve_one_on_persistent_pipe(&server, &policy, dispatch_admin_request) {
+            Ok(_) => failures = 0,
+            Err(err) => {
+                tracing::warn!(error = %err, "rejected unauthorized or invalid pipe request");
+                failures = failures.saturating_add(1);
+                // A failing accept (or a client probing the pipe) must not spin the CPU.
+                std::thread::sleep(retry_delay(failures));
+            }
         }
     }
+}
+
+/// Delay after the `failures`-th consecutive failed turn: 25 ms doubling to a 500 ms cap.
+fn retry_delay(failures: u32) -> Duration {
+    Duration::from_millis(25u64 << failures.saturating_sub(1).min(5)).min(Duration::from_millis(500))
+}
+
+/// The helper serves one client; once that process is gone (or its PID was reused) there is nobody to serve,
+/// so exit instead of idling forever with an open pipe.
+fn spawn_client_watch(pid: u32, start_100ns: u64) {
+    let _ = std::thread::Builder::new().name("otb-helper-watch".into()).spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(5));
+            if process_identity_info(pid).is_none_or(|(_, start)| start != start_100ns) {
+                std::process::exit(0);
+            }
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_delay_doubles_to_a_cap() {
+        let ms: Vec<u128> = (1..=8).map(|n| retry_delay(n).as_millis()).collect();
+        assert_eq!(ms, [25, 50, 100, 200, 400, 500, 500, 500]);
+    }
 
     #[test]
     fn parses_helper_cli_includes_localappdata_native_and_handles_ping() {

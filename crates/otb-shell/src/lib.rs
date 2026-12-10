@@ -7,6 +7,7 @@ pub mod icons;
 pub mod package_logo;
 pub mod search_impl;
 pub mod start_key;
+pub mod start_key_hook;
 
 pub use admin_pipe::{
     AdminRequest, AdminResponse, DEFAULT_ADMIN_PIPE_NAME, MAX_PIPE_FRAME_BYTES,
@@ -23,4 +24,5 @@ pub use package_logo::{
     MAX_MANIFEST_BYTES, extract_target_size, parse_app_square44_logo, resolve_unplated_logo_in_dir,
 };
 pub use search_impl::{Win32FileWalker, Win32WindowsIndex};
+pub use start_key_hook::StartKeyHook;
 pub use start_key::{KeyReaction, ModifierState, StartKeyCommand, StartKeyState};

@@ -102,7 +102,8 @@ struct BusShared<S, C, D> {
     subscribers: Mutex<Vec<(u64, Sender<S>)>>,
     next_id: AtomicUsize,
     active_count: AtomicUsize,
-    worker_running: AtomicBool,
+    /// Live workers (a count, so an old worker winding down cannot clear a newer one's flag).
+    worker_running: AtomicUsize,
     /// Brief lock protecting ONLY handle swap/clone (never held across channel `.send()` or `join()`).
     lifecycle: Mutex<Option<WorkerHandle<C>>>,
     /// Serializes worker spawn vs teardown join so double workers cannot overlap.
@@ -143,7 +144,7 @@ where
                 subscribers: Mutex::new(Vec::new()),
                 next_id: AtomicUsize::new(1),
                 active_count: AtomicUsize::new(0),
-                worker_running: AtomicBool::new(false),
+                worker_running: AtomicUsize::new(0),
                 lifecycle: Mutex::new(None),
                 spawn_join_gate: Mutex::new(()),
             }),
@@ -165,7 +166,7 @@ where
     }
 
     pub fn is_worker_running(&self) -> bool {
-        self.shared.worker_running.load(Ordering::Acquire)
+        self.shared.worker_running.load(Ordering::Acquire) > 0
     }
 
     /// Subscribes to state updates; starts the background worker lazily on `0 -> 1`.
@@ -238,7 +239,7 @@ where
         let worker_shared = Arc::clone(&shared);
         let wake_tx = cmd_tx.clone();
 
-        shared.worker_running.store(true, Ordering::Release);
+        shared.worker_running.fetch_add(1, Ordering::AcqRel);
         let spawn = thread::Builder::new()
             .name(format!("otb-{}", shared.name))
             .spawn(move || {
@@ -260,7 +261,7 @@ where
                 }
 
                 driver.stop();
-                worker_shared.worker_running.store(false, Ordering::Release);
+                worker_shared.worker_running.fetch_sub(1, Ordering::AcqRel);
                 let _ = done_tx.try_send(());
             });
 
@@ -274,7 +275,7 @@ where
                 });
             }
             Err(err) => {
-                shared.worker_running.store(false, Ordering::Release);
+                shared.worker_running.fetch_sub(1, Ordering::AcqRel);
                 tracing::error!(service = shared.name, error = %err, "failed to spawn service worker");
             }
         }
