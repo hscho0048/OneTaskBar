@@ -4,28 +4,39 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use otb_guard::{
     LeaseStore, MiniDumpKind, Win32GuardSystem, format_dump_filename, parse_guard_cli,
-    recover_leases, wait_for_watched_process, write_process_minidump,
+    recover_leases, watch_process_until_exit_or_crash, write_process_minidump,
 };
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let Some(opts) = parse_guard_cli(&args) else {
-        eprintln!("Usage: OneTaskBarGuard --guard <pid> [--lease <path>] [--dump-dir <dir>]");
+        eprintln!(
+            "Usage: OneTaskBarGuard --guard <pid> [--lease <path>] [--dump-dir <dir>] [--crash-event <name>]"
+        );
         std::process::exit(2);
     };
 
-    let exit_code = wait_for_watched_process(opts.watched_pid);
-    if let (Some(code), Some(dump_dir)) = (exit_code, opts.dump_dir.as_ref())
-        && code != 0
-    {
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let dmp_path = dump_dir.join(format_dump_filename("OneTaskBarNative", opts.watched_pid, ts));
-        if let Err(err) = write_process_minidump(opts.watched_pid, &dmp_path, MiniDumpKind::Normal) {
-            tracing::warn!(pid = opts.watched_pid, error = %err, "minidump capture skipped");
-        }
-    }
+    let crash_event = opts
+        .crash_event
+        .unwrap_or_else(|| format!("Local\\OneTaskBar.CrashDump.{}", opts.watched_pid));
+    let dump_dir = opts.dump_dir.clone();
+
+    // Wait on BOTH watched process termination AND pre-exit crash signal so MiniDumpWriteDump
+    // captures memory WHILE the watched process is still alive (never post-mortem on dead/reused PID!).
+    let _exit_code =
+        watch_process_until_exit_or_crash(opts.watched_pid, Some(&crash_event), |live_pid| {
+            if let Some(ref dir) = dump_dir {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let dmp_path = dir.join(format_dump_filename("OneTaskBarNative", live_pid, ts));
+                if let Err(err) =
+                    write_process_minidump(live_pid, &dmp_path, MiniDumpKind::Normal)
+                {
+                    tracing::warn!(pid = live_pid, error = %err, "minidump capture skipped");
+                }
+            }
+        });
 
     let lease_path = opts
         .lease_path

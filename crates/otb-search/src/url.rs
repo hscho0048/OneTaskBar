@@ -10,20 +10,19 @@ pub fn looks_like_site(raw: &str) -> bool {
     let bytes = text.as_bytes();
     let mut i = 0;
 
-    // Optional case-insensitive `http://` or `https://`
-    if text.len() >= 7 && text[..7].eq_ignore_ascii_case("http://") {
+    // Optional case-insensitive `http://` or `https://` using byte slice (UTF-8 safe).
+    if bytes.get(..7).is_some_and(|p| p.eq_ignore_ascii_case(b"http://")) {
         i = 7;
-    } else if text.len() >= 8 && text[..8].eq_ignore_ascii_case("https://") {
+    } else if bytes.get(..8).is_some_and(|p| p.eq_ignore_ascii_case(b"https://")) {
         i = 8;
     }
 
-    // Parse host portion ending at ':', '/', or end
+    // Parse host portion ending at ':', '/', or end.
     let host_end = bytes[i..]
         .iter()
         .position(|&b| b == b':' || b == b'/')
         .map_or(bytes.len(), |offset| i + offset);
-    let host = &text[i..host_end];
-    if !is_valid_host(host) {
+    if !is_valid_host(&bytes[i..host_end]) {
         return false;
     }
 
@@ -46,30 +45,31 @@ pub fn looks_like_site(raw: &str) -> bool {
 }
 
 #[inline]
-fn is_valid_host(host: &str) -> bool {
-    let mut labels = host.split('.');
+fn is_valid_host(host: &[u8]) -> bool {
+    let mut labels = host.split(|&b| b == b'.');
     let mut count = 0usize;
-    let mut last_label = "";
+    let mut last_label: &[u8] = b"";
     for label in &mut labels {
         if label.is_empty()
             || !label
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
         {
             return false;
         }
         last_label = label;
         count += 1;
     }
-    count >= 2 && last_label.len() >= 2 && last_label.bytes().all(|b| b.is_ascii_alphabetic())
+    count >= 2 && last_label.len() >= 2 && last_label.iter().all(u8::is_ascii_alphabetic)
 }
 
 /// Normalizes a site address with `https://` when missing or builds a percent-encoded Google search URL.
 pub fn web_address(raw: &str) -> String {
     let text = raw.trim_matches(|c| c == ' ' || c == '\t');
+    let bytes = text.as_bytes();
     if looks_like_site(text) {
-        if (text.len() >= 7 && text[..7].eq_ignore_ascii_case("http://"))
-            || (text.len() >= 8 && text[..8].eq_ignore_ascii_case("https://"))
+        if bytes.get(..7).is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+            || bytes.get(..8).is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
         {
             return text.to_owned();
         }
@@ -109,5 +109,15 @@ mod tests {
             web_address("안녕 world!"),
             "https://www.google.com/search?q=%EC%95%88%EB%85%95%20world%21"
         );
+    }
+
+    #[test]
+    fn repro_korean_non_ascii_queries_over_7_bytes_do_not_panic() {
+        for q in ["네이버", "카카오톡", "유튜브", "안녕하세요"] {
+            assert!(!looks_like_site(q));
+            let addr = web_address(q);
+            assert!(addr.starts_with("https://www.google.com/search?q="));
+        }
+        assert!(looks_like_site("naver.com/네이버"));
     }
 }

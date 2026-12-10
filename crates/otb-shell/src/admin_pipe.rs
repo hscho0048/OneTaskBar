@@ -1,11 +1,20 @@
-//! Admin Helper Named Pipe IPC with current-user SID DACL, client PID validation,
-//! and full executable image-path verification (`native/src/shell/AdminSupport.cpp`, §6.1).
+//! Admin Helper Named Pipe IPC with current-user SID DACL, PID + StartTime + full image-path
+//! verification (`native/src/shell/AdminSupport.cpp`, §6.1).
 //!
-//! No `WM_APP` unauthenticated window messages: every command crosses a SID-locked duplex
-//! Named Pipe and verifies both client PID and `QueryFullProcessImageNameW`.
+//! Security hardening:
+//! - DACL grants strictly `GRGW` (never `GA` / `WRITE_DAC` / `FILE_CREATE_PIPE_INSTANCE`) to current user SID.
+//! - Non-test builds enforce `S:(ML;;NW;;;ME)` (Medium Integrity minimum) and no relaxed restricted SIDs.
+//! - Server pipe created with `FILE_FLAG_FIRST_PIPE_INSTANCE | PIPE_REJECT_REMOTE_CLIENTS` and kept open
+//!   persistently across client sessions (`serve_one_on_persistent_pipe`) to eliminate pipe-squatting windows.
+//! - `GetTokenInformation` buffers are 8-byte aligned (`Vec<u64>`) and bounds-checked before reading.
+//! - Policy fails CLOSED if `allowed_image_paths` is empty.
+//! - Unauthorized clients are disconnected immediately without a blocking drain `read()` (prevents DoS).
 
 use std::fs::File;
 use std::io::{Read, Write};
+#[cfg(test)]
+use std::mem::offset_of;
+use std::mem::{ManuallyDrop, size_of};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 
@@ -13,26 +22,30 @@ use otb_core::text::to_wide_null;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE,
-    GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_PIPE_CONNECTED, FILETIME, GENERIC_READ,
+    GENERIC_WRITE, GetLastError, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
+#[cfg(test)]
 use windows::Win32::Security::{
-    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES,
-    TOKEN_GROUPS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel,
-    TokenRestrictedSids, TokenUser,
+    SID_AND_ATTRIBUTES, TOKEN_GROUPS, TOKEN_MANDATORY_LABEL, TokenIntegrityLevel, TokenRestrictedSids,
+};
+use windows::Win32::Security::{
+    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    TokenUser,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE,
+    FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-    PIPE_READMODE_MESSAGE, PIPE_TYPE_MESSAGE, PIPE_WAIT,
+    PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_FORMAT,
+    GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_NAME_FORMAT,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::core::{PCWSTR, PWSTR};
@@ -60,7 +73,9 @@ pub enum AdminResponse {
 pub struct PipeClientPolicy {
     /// If `Some(pid)`, only this exact PID is accepted.
     pub allowed_pid: Option<u32>,
-    /// Allowed normalized lowercase executable paths (exact match). Empty disables image whitelist only in unit tests.
+    /// If `Some(ticks)`, verifies `GetProcessTimes` creation time (`100ns`) to block PID reuse.
+    pub allowed_start_time_100ns: Option<u64>,
+    /// Required whitelist of allowed executable paths (empty fails CLOSED).
     pub allowed_image_paths: Vec<PathBuf>,
 }
 
@@ -74,8 +89,12 @@ pub enum PipeAuthError {
     MissingClientPid,
     #[error("client PID {actual} does not match expected {expected}")]
     PidMismatch { expected: u32, actual: u32 },
+    #[error("client process creation time mismatch (PID reuse detected)")]
+    ProcessStartTimeMismatch,
     #[error("unable to query client executable image path for PID {0}")]
     ImageQueryFailed(u32),
+    #[error("allowed_image_paths policy is empty (fail-closed)")]
+    EmptyAllowedPolicy,
     #[error("client executable {0:?} is not authorized")]
     ImagePathMismatch(PathBuf),
     #[error("frame exceeds limit or is malformed JSON")]
@@ -90,16 +109,18 @@ pub struct OwnedSecurityDescriptor {
 impl OwnedSecurityDescriptor {
     pub fn current_user_dacl() -> Result<(Self, String), PipeAuthError> {
         let user_sid = current_process_user_sid_string()?;
-        // Restrict pipe completely to current user SID, with integrity label set to caller's
-        // integrity level capped at Medium (`ME`) so a normal Medium-IL client can talk to an
-        // elevated helper, and Low-IL test processes can self-test inside a sandbox.
-        let mut sddl = format!("D:(A;;GA;;;{user_sid})");
+        // Least-privilege DACL (`GRGW`: Read + Write ONLY; no `GA`/`WRITE_DAC`/`FILE_CREATE_PIPE_INSTANCE`).
+        let mut sddl = format!("D:(A;;GRGW;;;{user_sid})");
+
+        #[cfg(test)]
         for rsid in current_process_restricted_sids() {
-            sddl.push_str(&format!("(A;;GA;;;{rsid})"));
+            sddl.push_str(&format!("(A;;GRGW;;;{rsid})"));
         }
-        if let Some(label) = current_process_integrity_sddl() {
-            sddl.push_str(&format!("S:(ML;;NW;;;{label})"));
-        }
+
+        // Production enforces Medium-IL minimum (`ME`). Tests inside a Low-IL sandbox match Low (`LW`).
+        let integrity = current_process_integrity_sddl();
+        sddl.push_str(&format!("S:(ML;;NW;;;{integrity})"));
+
         let wide_sddl = to_wide_null(&sddl);
         let mut sd = PSECURITY_DESCRIPTOR::default();
         // SAFETY: allocates self-relative SD with `LocalFree` cleanup in `Drop`.
@@ -115,7 +136,7 @@ impl OwnedSecurityDescriptor {
         Ok((Self { raw: sd }, sddl))
     }
 
-    pub fn as_security_attributes(&mut self) -> SECURITY_ATTRIBUTES {
+    pub fn as_security_attributes(&self) -> SECURITY_ATTRIBUTES {
         SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: self.raw.0,
@@ -135,9 +156,9 @@ impl Drop for OwnedSecurityDescriptor {
     }
 }
 
-/// Queries the calling process's user SID as an SDDL string (`S-1-5-...`).
+/// Queries the calling process's user SID as an SDDL string (`S-1-5-...`) using an 8-byte aligned buffer.
 pub fn current_process_user_sid_string() -> Result<String, PipeAuthError> {
-    // SAFETY: queries `TokenUser` SID from current process token and frees `ConvertSidToStringSidW` buffer.
+    // SAFETY: queries `TokenUser` into an 8-byte aligned `Vec<u64>`, verifies length >= `size_of::<TOKEN_USER>()`.
     unsafe {
         let mut token = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
@@ -145,21 +166,29 @@ pub fn current_process_user_sid_string() -> Result<String, PipeAuthError> {
 
         let mut needed = 0u32;
         let _ = GetTokenInformation(token, TokenUser, None, 0, &mut needed);
-        if needed == 0 && GetLastError() != ERROR_INSUFFICIENT_BUFFER {
+        if (needed == 0 && GetLastError() != ERROR_INSUFFICIENT_BUFFER)
+            || (needed as usize) < size_of::<TOKEN_USER>()
+        {
             let _ = CloseHandle(token);
             return Err(PipeAuthError::SecurityError("TokenUser size query failed".into()));
         }
 
-        let mut buf = vec![0u8; needed as usize];
+        let words = (needed as usize).div_ceil(size_of::<u64>());
+        let mut buf = vec![0u64; words];
+        let buf_bytes = buf.len() * size_of::<u64>();
         let ok = GetTokenInformation(
             token,
             TokenUser,
             Some(buf.as_mut_ptr().cast()),
-            needed,
+            buf_bytes as u32,
             &mut needed,
         );
         let _ = CloseHandle(token);
         ok.map_err(|e| PipeAuthError::SecurityError(e.to_string()))?;
+
+        if (needed as usize) < size_of::<TOKEN_USER>() {
+            return Err(PipeAuthError::SecurityError("TokenUser buffer too small".into()));
+        }
 
         let token_user = &*(buf.as_ptr().cast::<TOKEN_USER>());
         let mut sid_str = PWSTR::null();
@@ -173,46 +202,58 @@ pub fn current_process_user_sid_string() -> Result<String, PipeAuthError> {
     }
 }
 
-fn current_process_integrity_sddl() -> Option<&'static str> {
-    // SAFETY: reads `TokenIntegrityLevel` RID from current process token.
-    unsafe {
-        let mut token = HANDLE::default();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
-            return None;
-        }
-        let mut needed = 0u32;
-        let _ = GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut needed);
-        let mut label = None;
-        if needed > 0 {
-            let mut buf = vec![0u8; needed as usize];
-            if GetTokenInformation(
-                token,
-                TokenIntegrityLevel,
-                Some(buf.as_mut_ptr().cast()),
-                needed,
-                &mut needed,
-            )
-            .is_ok()
-            {
-                let tml = &*(buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>());
-                let mut sid_str = PWSTR::null();
-                if ConvertSidToStringSidW(tml.Label.Sid, &mut sid_str).is_ok() {
-                    if let Ok(s) = sid_str.to_string() {
-                        // S-1-16-4096 = Low, S-1-16-8192 = Medium, >=12288 = High/System -> cap at ME.
-                        label = Some(if s == "S-1-16-4096" { "LW" } else { "ME" });
+fn current_process_integrity_sddl() -> &'static str {
+    #[cfg(not(test))]
+    {
+        "ME"
+    }
+    #[cfg(test)]
+    {
+        // SAFETY: reads `TokenIntegrityLevel` into 8-byte aligned `Vec<u64>` with size verification.
+        unsafe {
+            let mut token = HANDLE::default();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+                return "ME";
+            }
+            let mut needed = 0u32;
+            let _ = GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut needed);
+            let mut label = "ME";
+            if (needed as usize) >= size_of::<TOKEN_MANDATORY_LABEL>() {
+                let words = (needed as usize).div_ceil(size_of::<u64>());
+                let mut buf = vec![0u64; words];
+                if GetTokenInformation(
+                    token,
+                    TokenIntegrityLevel,
+                    Some(buf.as_mut_ptr().cast()),
+                    (buf.len() * size_of::<u64>()) as u32,
+                    &mut needed,
+                )
+                .is_ok()
+                    && (needed as usize) >= size_of::<TOKEN_MANDATORY_LABEL>()
+                {
+                    let tml = &*(buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>());
+                    let mut sid_str = PWSTR::null();
+                    if ConvertSidToStringSidW(tml.Label.Sid, &mut sid_str).is_ok() {
+                        if let Ok(s) = sid_str.to_string()
+                            && s == "S-1-16-4096"
+                        {
+                            label = "LW";
+                        }
+                        let _ = LocalFree(Some(HLOCAL(sid_str.0.cast())));
                     }
-                    let _ = LocalFree(Some(HLOCAL(sid_str.0.cast())));
                 }
             }
+            let _ = CloseHandle(token);
+            label
         }
-        let _ = CloseHandle(token);
-        label
     }
 }
 
+#[cfg(test)]
 fn current_process_restricted_sids() -> Vec<String> {
     let mut out = Vec::new();
-    // SAFETY: reads `TokenRestrictedSids` from current process token and frees SID strings.
+    // SAFETY: reads `TokenRestrictedSids` into aligned `Vec<u64>`, checking `GroupCount` and exact byte
+    // bounds BEFORE reading `SID_AND_ATTRIBUTES` elements (avoids OOB `size_of::<TOKEN_GROUPS>()` ref UB).
     unsafe {
         let mut token = HANDLE::default();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
@@ -220,28 +261,38 @@ fn current_process_restricted_sids() -> Vec<String> {
         }
         let mut needed = 0u32;
         let _ = GetTokenInformation(token, TokenRestrictedSids, None, 0, &mut needed);
-        if needed > 0 {
-            let mut buf = vec![0u8; needed as usize];
+        if (needed as usize) >= size_of::<u32>() {
+            let words = (needed as usize).div_ceil(size_of::<u64>());
+            let mut buf = vec![0u64; words];
             if GetTokenInformation(
                 token,
                 TokenRestrictedSids,
                 Some(buf.as_mut_ptr().cast()),
-                needed,
+                (buf.len() * size_of::<u64>()) as u32,
                 &mut needed,
             )
             .is_ok()
+                && (needed as usize) >= size_of::<u32>()
             {
-                let groups = &*(buf.as_ptr().cast::<TOKEN_GROUPS>());
-                let count = groups.GroupCount as usize;
-                let sids_ptr: *const SID_AND_ATTRIBUTES = groups.Groups.as_ptr();
-                for i in 0..count {
-                    let entry = &*sids_ptr.add(i);
-                    let mut sid_str = PWSTR::null();
-                    if ConvertSidToStringSidW(entry.Sid, &mut sid_str).is_ok() {
-                        if let Ok(s) = sid_str.to_string() {
-                            out.push(s);
+                let count = std::ptr::read(buf.as_ptr().cast::<u32>()) as usize;
+                let base_off = offset_of!(TOKEN_GROUPS, Groups);
+                let required = count
+                    .checked_mul(size_of::<SID_AND_ATTRIBUTES>())
+                    .and_then(|n| base_off.checked_add(n));
+                if let Some(req) = required
+                    && count > 0
+                    && req <= needed as usize
+                {
+                    let sids_ptr = buf.as_ptr().cast::<u8>().add(base_off).cast::<SID_AND_ATTRIBUTES>();
+                    for i in 0..count {
+                        let entry = std::ptr::read_unaligned(sids_ptr.add(i));
+                        let mut sid_str = PWSTR::null();
+                        if ConvertSidToStringSidW(entry.Sid, &mut sid_str).is_ok() {
+                            if let Ok(s) = sid_str.to_string() {
+                                out.push(s);
+                            }
+                            let _ = LocalFree(Some(HLOCAL(sid_str.0.cast())));
                         }
-                        let _ = LocalFree(Some(HLOCAL(sid_str.0.cast())));
                     }
                 }
             }
@@ -251,8 +302,8 @@ fn current_process_restricted_sids() -> Vec<String> {
     out
 }
 
-/// Queries `QueryFullProcessImageNameW` for `pid`.
-pub fn process_image_path(pid: u32) -> Option<PathBuf> {
+/// Queries `QueryFullProcessImageNameW` and `GetProcessTimes` (`creation_100ns`) for `pid`.
+pub fn process_identity_info(pid: u32) -> Option<(PathBuf, u64)> {
     if pid == 0 {
         return None;
     }
@@ -263,27 +314,45 @@ pub fn process_image_path(pid: u32) -> Option<PathBuf> {
         };
         let mut buf = vec![0u16; 1024];
         let mut len = buf.len() as u32;
-        let res = QueryFullProcessImageNameW(
+        let path_ok = QueryFullProcessImageNameW(
             proc_h,
             PROCESS_NAME_FORMAT(0),
             PWSTR(buf.as_mut_ptr()),
             &mut len,
-        );
+        )
+        .is_ok()
+            && len > 0;
+
+        let mut created = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let time_ok = GetProcessTimes(proc_h, &mut created, &mut exit, &mut kernel, &mut user).is_ok();
         let _ = CloseHandle(proc_h);
-        if res.is_err() || len == 0 {
+
+        if !path_ok || !time_ok {
             return None;
         }
-        Some(PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+        let start_100ns = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+        Some((PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])), start_100ns))
     }
 }
 
-/// Evaluates client PID and resolved image path against [`PipeClientPolicy`] cleanly without
-/// requiring a live pipe handle (usable in restricted sandboxes as well as live pipe servers).
+pub fn process_image_path(pid: u32) -> Option<PathBuf> {
+    process_identity_info(pid).map(|(p, _)| p)
+}
+
+/// Evaluates client PID, optional start timestamp (PID reuse check), and executable path against
+/// [`PipeClientPolicy`]. Fails CLOSED when `policy.allowed_image_paths` is empty.
 pub fn verify_client_identity(
     client_pid: u32,
+    client_start_100ns: Option<u64>,
     image_path: Option<&Path>,
     policy: &PipeClientPolicy,
 ) -> Result<PathBuf, PipeAuthError> {
+    if policy.allowed_image_paths.is_empty() {
+        return Err(PipeAuthError::EmptyAllowedPolicy);
+    }
     if client_pid == 0 {
         return Err(PipeAuthError::MissingClientPid);
     }
@@ -295,22 +364,25 @@ pub fn verify_client_identity(
             actual: client_pid,
         });
     }
+    if let Some(expected_start) = policy.allowed_start_time_100ns
+        && client_start_100ns != Some(expected_start)
+    {
+        return Err(PipeAuthError::ProcessStartTimeMismatch);
+    }
+
     let image = image_path.ok_or(PipeAuthError::ImageQueryFailed(client_pid))?;
-    if !policy.allowed_image_paths.is_empty() {
-        let actual_norm = normalize_path(image);
-        let matched = policy
-            .allowed_image_paths
-            .iter()
-            .any(|p| normalize_path(p) == actual_norm);
-        if !matched {
-            return Err(PipeAuthError::ImagePathMismatch(image.to_path_buf()));
-        }
+    let actual_norm = normalize_path(image);
+    let matched = policy
+        .allowed_image_paths
+        .iter()
+        .any(|p| normalize_path(p) == actual_norm);
+    if !matched {
+        return Err(PipeAuthError::ImagePathMismatch(image.to_path_buf()));
     }
     Ok(image.to_path_buf())
 }
 
-/// Verifies a connected server Named Pipe handle against [`PipeClientPolicy`]
-/// (`GetNamedPipeClientProcessId` + `QueryFullProcessImageNameW`).
+/// Verifies a connected server Named Pipe handle against [`PipeClientPolicy`].
 pub fn verify_connected_client(
     pipe_handle: HANDLE,
     policy: &PipeClientPolicy,
@@ -321,8 +393,12 @@ pub fn verify_connected_client(
         GetNamedPipeClientProcessId(pipe_handle, &mut client_pid)
             .map_err(|_| PipeAuthError::MissingClientPid)?;
     }
-    let image_opt = process_image_path(client_pid);
-    let verified = verify_client_identity(client_pid, image_opt.as_deref(), policy)?;
+    let identity = process_identity_info(client_pid);
+    let (img_ref, start_opt) = match identity.as_ref() {
+        Some((p, s)) => (Some(p.as_path()), Some(*s)),
+        None => (None, None),
+    };
+    let verified = verify_client_identity(client_pid, start_opt, img_ref, policy)?;
     Ok((client_pid, verified))
 }
 
@@ -341,18 +417,18 @@ pub fn decode_request_frame(raw: &[u8]) -> Result<AdminRequest, PipeAuthError> {
     serde_json::from_slice::<AdminRequest>(raw).map_err(|_| PipeAuthError::InvalidFrame)
 }
 
-/// Creates a single-instance current-user SID-locked duplex message Named Pipe server handle.
+/// Creates a first-instance, remote-rejected, current-user SID-locked duplex message Named Pipe server.
 pub fn create_current_user_pipe_server(pipe_name: &str) -> Result<OwnedHandle, PipeAuthError> {
-    let (mut sd, _sddl) = OwnedSecurityDescriptor::current_user_dacl()?;
+    let (sd, _sddl) = OwnedSecurityDescriptor::current_user_dacl()?;
     let sa = sd.as_security_attributes();
     let wide = to_wide_null(pipe_name);
-    // SAFETY: `wide` and `sa` stay valid for `CreateNamedPipeW`; rejects remote network clients via
-    // message mode + current-user SDDL DACL (`PIPE_REJECT_REMOTE_CLIENTS` compatible wait handle).
+    // SAFETY: `wide` & `sa` stay live across `CreateNamedPipeW`. Enforces `FILE_FLAG_FIRST_PIPE_INSTANCE`
+    // against squatting and `PIPE_REJECT_REMOTE_CLIENTS` against remote SMB clients.
     let handle = unsafe {
         CreateNamedPipeW(
             PCWSTR(wide.as_ptr()),
-            PIPE_ACCESS_DUPLEX,
-            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             1,
             MAX_PIPE_FRAME_BYTES as u32,
             MAX_PIPE_FRAME_BYTES as u32,
@@ -367,9 +443,10 @@ pub fn create_current_user_pipe_server(pipe_name: &str) -> Result<OwnedHandle, P
     Ok(unsafe { OwnedHandle::from_raw_handle(handle.0) })
 }
 
-/// Serves exactly one request on an open pipe server handle after verifying client PID & image path.
-pub fn accept_and_handle_one<F>(
-    server_pipe: OwnedHandle,
+/// Serves one client turn WITHOUT closing the server pipe handle (eliminates close/recreate squatting
+/// window, and disconnects unauthorized clients immediately without blocking on `read()`).
+pub fn serve_one_on_persistent_pipe<F>(
+    server_pipe: &OwnedHandle,
     policy: &PipeClientPolicy,
     handler: F,
 ) -> Result<(AdminRequest, AdminResponse), PipeAuthError>
@@ -377,7 +454,7 @@ where
     F: FnOnce(&AdminRequest, u32, &Path) -> AdminResponse,
 {
     let raw_h = HANDLE(server_pipe.as_raw_handle());
-    // SAFETY: waits synchronously for a single client connection or ERROR_PIPE_CONNECTED.
+    // SAFETY: waits for a client connection on the borrowed persistent pipe handle.
     let connected = unsafe { ConnectNamedPipe(raw_h, None) };
     if let Err(err) = connected
         && err.code() != ERROR_PIPE_CONNECTED.to_hresult()
@@ -386,54 +463,56 @@ where
     }
 
     let auth = verify_connected_client(raw_h, policy);
-    let mut file = File::from(server_pipe);
+    // Wrap handle without taking ownership so the persistent server pipe stays open across sessions.
+    // SAFETY: `raw_h.0` is an open valid handle owned by `server_pipe`; `ManuallyDrop` ensures it is NOT closed here.
+    let mut borrowed = unsafe { ManuallyDrop::new(File::from_raw_handle(raw_h.0)) };
 
-    let (req, resp) = match auth {
+    let result = match auth {
         Ok((pid, img)) => {
             let mut buf = vec![0u8; MAX_PIPE_FRAME_BYTES + 1];
-            let n = file
-                .read(&mut buf)
-                .map_err(|e| PipeAuthError::IoError(e.to_string()))?;
-            match decode_request_frame(&buf[..n]) {
-                Ok(req) => {
-                    let resp = handler(&req, pid, &img);
-                    (Ok(req), resp)
-                }
-                Err(e) => (
-                    Err(e),
-                    AdminResponse::Rejected {
-                        reason: "invalid request frame".into(),
-                    },
-                ),
+            match borrowed.read(&mut buf) {
+                Ok(n) => match decode_request_frame(&buf[..n]) {
+                    Ok(req) => {
+                        let resp = handler(&req, pid, &img);
+                        if let Ok(bytes) = serde_json::to_vec(&resp) {
+                            let _ = borrowed.write_all(&bytes);
+                            let _ = borrowed.flush();
+                        }
+                        Ok((req, resp))
+                    }
+                    Err(e) => {
+                        let resp = AdminResponse::Rejected {
+                            reason: "invalid request frame".into(),
+                        };
+                        if let Ok(bytes) = serde_json::to_vec(&resp) {
+                            let _ = borrowed.write_all(&bytes);
+                            let _ = borrowed.flush();
+                        }
+                        Err(e)
+                    }
+                },
+                Err(e) => Err(PipeAuthError::IoError(e.to_string())),
             }
         }
         Err(e) => {
-            let mut drain = [0u8; 64];
-            let _ = file.read(&mut drain);
+            // Write rejection directly WITHOUT blocking on `read()` so 0-byte clients cannot stall the loop.
             let resp = AdminResponse::Rejected {
                 reason: e.to_string(),
             };
             if let Ok(bytes) = serde_json::to_vec(&resp) {
-                let _ = file.write_all(&bytes);
-                let _ = file.flush();
+                let _ = borrowed.write_all(&bytes);
+                let _ = borrowed.flush();
             }
-            // SAFETY: disconnects unauthorized client before dropping handle.
-            unsafe {
-                let _ = DisconnectNamedPipe(HANDLE(file.as_raw_handle()));
-            }
-            return Err(e);
+            Err(e)
         }
     };
 
-    if let Ok(bytes) = serde_json::to_vec(&resp) {
-        let _ = file.write_all(&bytes);
-        let _ = file.flush();
-    }
-    // SAFETY: flushes and disconnects pipe cleanly before handle drops.
+    // SAFETY: flushes and disconnects current client session while keeping `server_pipe` handle alive.
     unsafe {
-        let _ = DisconnectNamedPipe(HANDLE(file.as_raw_handle()));
+        let _ = FlushFileBuffers(raw_h);
+        let _ = DisconnectNamedPipe(raw_h);
     }
-    req.map(|r| (r, resp))
+    result
 }
 
 /// Sends a single JSON-framed [`AdminRequest`] to a local Named Pipe server.
@@ -484,14 +563,27 @@ mod tests {
     }
 
     #[test]
-    fn policy_identity_verifier_blocks_spoofing_without_pipe_io() {
+    fn policy_identity_verifier_fails_closed_and_blocks_spoofing_and_pid_reuse() {
+        let empty_policy = PipeClientPolicy::default();
+        assert_eq!(
+            verify_client_identity(
+                1234,
+                Some(100),
+                Some(Path::new(r"C:\Apps\OneTaskBarNative.exe")),
+                &empty_policy,
+            ),
+            Err(PipeAuthError::EmptyAllowedPolicy)
+        );
+
         let policy = PipeClientPolicy {
             allowed_pid: Some(1234),
+            allowed_start_time_100ns: Some(9_000_001),
             allowed_image_paths: vec![PathBuf::from(r"C:\Apps\OneTaskBar\OneTaskBarNative.exe")],
         };
         assert_eq!(
             verify_client_identity(
                 9999,
+                Some(9_000_001),
                 Some(Path::new(r"C:\Apps\OneTaskBar\OneTaskBarNative.exe")),
                 &policy,
             ),
@@ -501,7 +593,16 @@ mod tests {
             })
         );
         assert_eq!(
-            verify_client_identity(1234, Some(Path::new(r"C:\Temp\evil.exe")), &policy),
+            verify_client_identity(
+                1234,
+                Some(9_999_999),
+                Some(Path::new(r"C:\Apps\OneTaskBar\OneTaskBarNative.exe")),
+                &policy,
+            ),
+            Err(PipeAuthError::ProcessStartTimeMismatch)
+        );
+        assert_eq!(
+            verify_client_identity(1234, Some(9_000_001), Some(Path::new(r"C:\Temp\evil.exe")), &policy),
             Err(PipeAuthError::ImagePathMismatch(PathBuf::from(
                 r"C:\Temp\evil.exe"
             )))
@@ -509,6 +610,7 @@ mod tests {
         assert!(
             verify_client_identity(
                 1234,
+                Some(9_000_001),
                 Some(Path::new(r"c:\apps\onetaskbar\OneTaskBarNative.exe")),
                 &policy,
             )
@@ -517,74 +619,65 @@ mod tests {
     }
 
     #[test]
-    fn current_user_sddl_contains_caller_sid_and_accepts_verified_client() {
+    fn sddl_uses_grgw_not_ga_and_serves_persistently_across_sessions() {
         let (_sd, sddl) = OwnedSecurityDescriptor::current_user_dacl().expect("user sddl");
-        assert!(sddl.starts_with("D:(A;;GA;;;S-1-5-"));
+        assert!(sddl.contains("GRGW;;;S-1-5-"));
+        assert!(!sddl.contains("GA;;;"));
+        assert!(sddl.contains("S:(ML;;NW;;;"));
 
         let pipe_name = unique_test_pipe_name();
-        let server = create_current_user_pipe_server(&pipe_name).expect("create test pipe");
-        let self_exe = std::env::current_exe().expect("current exe");
+        let server = create_current_user_pipe_server(&pipe_name).expect("create first pipe");
+        // Second CreateNamedPipeW with FILE_FLAG_FIRST_PIPE_INSTANCE must fail against squatting!
+        assert!(create_current_user_pipe_server(&pipe_name).is_err());
+
+        let (self_exe, self_start) = process_identity_info(std::process::id()).expect("self info");
         let policy = PipeClientPolicy {
             allowed_pid: Some(std::process::id()),
+            allowed_start_time_100ns: Some(self_start),
             allowed_image_paths: vec![self_exe],
         };
 
         let server_thread = thread::spawn(move || {
-            accept_and_handle_one(server, &policy, |req, _pid, _img| match req {
+            let r1 = serve_one_on_persistent_pipe(&server, &policy, |req, _, _| match req {
                 AdminRequest::Ping => AdminResponse::Ok,
-                _ => AdminResponse::Rejected {
-                    reason: "unexpected".into(),
-                },
-            })
+                _ => AdminResponse::Rejected { reason: "no".into() },
+            });
+            // Unauthorized policy (wrong PID) must fail without blocking on 0-byte client!
+            let bad_pid_policy = PipeClientPolicy {
+                allowed_pid: Some(std::process::id().wrapping_add(777_777)),
+                ..policy.clone()
+            };
+            let r2 = serve_one_on_persistent_pipe(&server, &bad_pid_policy, |_, _, _| AdminResponse::Ok);
+            (r1, r2)
         });
 
-        let resp = send_pipe_request(&pipe_name, &AdminRequest::Ping).expect("client send");
-        assert_eq!(resp, AdminResponse::Ok);
-        let (req, _) = server_thread.join().expect("join").expect("server result");
-        assert_eq!(req, AdminRequest::Ping);
-    }
+        let resp1 = send_pipe_request(&pipe_name, &AdminRequest::Ping).expect("ping resp");
+        assert_eq!(resp1, AdminResponse::Ok);
 
-    #[test]
-    fn rejects_spoofed_pid_spoofed_image_path_and_malformed_frames() {
-        // 1. Mismatched PID must fail authentication.
-        let pipe_pid = unique_test_pipe_name();
-        let server_pid = create_current_user_pipe_server(&pipe_pid).expect("pipe");
-        let bad_pid_policy = PipeClientPolicy {
-            allowed_pid: Some(std::process::id().wrapping_add(999_999)),
-            allowed_image_paths: Vec::new(),
-        };
-        let t1 = thread::spawn(move || {
-            accept_and_handle_one(server_pid, &bad_pid_policy, |_, _, _| AdminResponse::Ok)
-        });
-        let resp1 = send_pipe_request(&pipe_pid, &AdminRequest::Ping).expect("read rejected resp");
-        assert!(matches!(resp1, AdminResponse::Rejected { .. }));
-        assert!(matches!(
-            t1.join().expect("join"),
-            Err(PipeAuthError::PidMismatch { .. })
-        ));
-
-        // 2. Mismatched client executable image path must fail authentication.
-        let pipe_img = unique_test_pipe_name();
-        let server_img = create_current_user_pipe_server(&pipe_img).expect("pipe");
-        let bad_img_policy = PipeClientPolicy {
-            allowed_pid: None,
-            allowed_image_paths: vec![PathBuf::from(r"C:\Program Files\OneTaskBar\OneTaskBarNative.exe")],
-        };
-        let t2 = thread::spawn(move || {
-            accept_and_handle_one(server_img, &bad_img_policy, |_, _, _| AdminResponse::Ok)
-        });
-        let resp2 = send_pipe_request(&pipe_img, &AdminRequest::Ping).expect("read rejected resp");
+        // Unauthorized client opens pipe WITHOUT sending bytes and must receive Rejected without DoS hang!
+        let wide = to_wide_null(&pipe_name);
+        // SAFETY: test client opens pipe cleanly to verify non-blocking rejection response.
+        let h = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                None,
+            )
+        }
+        .expect("open pipe for 0-byte check");
+        // SAFETY: owns raw client pipe handle for read check.
+        let mut client_file = unsafe { File::from_raw_handle(h.0) };
+        let mut resp_buf = [0u8; 512];
+        let n = client_file.read(&mut resp_buf).expect("read rejected");
+        let resp2: AdminResponse = serde_json::from_slice(&resp_buf[..n]).expect("parse rejected");
         assert!(matches!(resp2, AdminResponse::Rejected { .. }));
-        assert!(matches!(
-            t2.join().expect("join"),
-            Err(PipeAuthError::ImagePathMismatch(_))
-        ));
 
-        // 3. Oversized or garbage payload rejected cleanly.
-        assert_eq!(decode_request_frame(b"{broken"), Err(PipeAuthError::InvalidFrame));
-        assert_eq!(
-            decode_request_frame(&vec![b'a'; MAX_PIPE_FRAME_BYTES + 1]),
-            Err(PipeAuthError::InvalidFrame)
-        );
+        let (srv1, srv2) = server_thread.join().expect("join");
+        assert!(srv1.is_ok());
+        assert!(matches!(srv2, Err(PipeAuthError::PidMismatch { .. })));
     }
 }

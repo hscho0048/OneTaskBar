@@ -10,9 +10,10 @@ pub mod start_key;
 
 pub use admin_pipe::{
     AdminRequest, AdminResponse, DEFAULT_ADMIN_PIPE_NAME, MAX_PIPE_FRAME_BYTES,
-    OwnedSecurityDescriptor, PipeAuthError, PipeClientPolicy, accept_and_handle_one,
-    create_current_user_pipe_server, current_process_user_sid_string, decode_request_frame,
-    process_image_path, send_pipe_request, verify_connected_client,
+    OwnedSecurityDescriptor, PipeAuthError, PipeClientPolicy, create_current_user_pipe_server,
+    current_process_user_sid_string, decode_request_frame, process_identity_info,
+    process_image_path, send_pipe_request, serve_one_on_persistent_pipe, verify_client_identity,
+    verify_connected_client,
 };
 pub use icons::{
     DEFAULT_ICON_CACHE_CAP, DecodedIcon, FAILED_ICON_RETRY_TTL, IconCache, IconDecoder, IconKey,

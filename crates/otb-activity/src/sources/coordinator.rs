@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use otb_winrt::{BusCmd, ServiceBus, Subscription, WorkerDriver};
-use parking_lot::Mutex;
 
 use crate::recordings::{ActivityItem, ActivityKind};
 use crate::sources::claude::ClaudeMonitor;
@@ -195,11 +194,13 @@ impl<P: LiveDataProvider> LiveSourcesService<P> {
     }
 }
 
+#[cfg(test)]
 #[derive(Default)]
 pub struct FakeLiveDataProvider {
-    pub captures: Arc<Mutex<(Vec<CaptureUse>, Vec<CaptureUse>)>>,
+    pub captures: Arc<parking_lot::Mutex<(Vec<CaptureUse>, Vec<CaptureUse>)>>,
 }
 
+#[cfg(test)]
 impl LiveDataProvider for FakeLiveDataProvider {
     fn collect_captures(&mut self) -> (Vec<CaptureUse>, Vec<CaptureUse>) {
         self.captures.lock().clone()
@@ -220,6 +221,8 @@ impl LiveDataProvider for FakeLiveDataProvider {
 
 #[cfg(test)]
 mod tests {
+    use parking_lot::Mutex;
+
     use super::*;
 
     #[test]

@@ -2,8 +2,12 @@
 //! Steam `.acf` manifests, and Explorer `OperationStatusWindow` (`LiveSources.cpp:300-532`).
 
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 
 use otb_system::{DEFAULT_MAX_SNAPSHOT_BYTES, SqliteSnapshot};
+
+/// Maximum age for an interrupted/paused (`state == 2`) Chromium download file (`LiveSources.cpp:350`).
+pub const INTERRUPTED_DOWNLOAD_FRESHNESS: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserDownloadEntry {
@@ -29,6 +33,17 @@ pub enum ExplorerOperationKind {
     Delete = 2,
 }
 
+/// Checks if a file's modified time is within `max_age` of `now` (`LiveSources.cpp:343-351`).
+pub fn is_recently_modified(path: &Path, now: SystemTime, max_age: Duration) -> Option<i64> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    let age = now.duration_since(modified).unwrap_or(Duration::ZERO);
+    if age > max_age {
+        return None;
+    }
+    Some(meta.len() as i64)
+}
+
 /// Reads active browser downloads (`state = 0` or recently updated `state = 2`) from a Chromium/Whale/Edge
 /// `History` DB via [`SqliteSnapshot::open_readonly`] (§6.2 #14: snapshot copy to TempDir, read-only open,
 /// gracefully returning `Vec::new()` so failed/locked cycles skip cleanly).
@@ -47,16 +62,24 @@ pub fn read_browser_downloads_snapshot(
         return Vec::new();
     };
 
+    let now = SystemTime::now();
     let mut out = Vec::new();
     for (current_path, target_path, total_bytes, db_received, state) in rows {
         if current_path.is_empty() {
             continue;
         }
-        let disk_len = std::fs::metadata(&current_path).map(|m| m.len() as i64).ok();
-        let received = disk_len.unwrap_or(db_received);
-        if state == 2 && disk_len.is_none() {
-            continue;
-        }
+        let disk_path = Path::new(&current_path);
+        let received = if state == 2 {
+            // Interrupted download counts ONLY while its file was written within the last 20 seconds!
+            match is_recently_modified(disk_path, now, INTERRUPTED_DOWNLOAD_FRESHNESS) {
+                Some(len) => len,
+                None => continue,
+            }
+        } else {
+            std::fs::metadata(disk_path)
+                .map(|m| m.len() as i64)
+                .unwrap_or(db_received)
+        };
         let display = if target_path.is_empty() {
             current_path.as_str()
         } else {
@@ -118,9 +141,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_steam_acf_and_skips_missing_browser_sqlite_gracefully() {
+    fn parses_steam_acf_skips_missing_sqlite_and_enforces_20s_freshness_filter() {
         let dir = tempfile::tempdir().expect("tempdir");
         assert!(read_browser_downloads_snapshot(&dir.path().join("History"), "chrome.exe").is_empty());
+
+        let part = dir.path().join("part.crdownload");
+        std::fs::write(&part, b"1234").expect("write part");
+        let now = SystemTime::now();
+        assert_eq!(is_recently_modified(&part, now, INTERRUPTED_DOWNLOAD_FRESHNESS), Some(4));
+        // Future clock 25s later treats stale interrupted file as expired.
+        assert!(is_recently_modified(&part, now + Duration::from_secs(25), INTERRUPTED_DOWNLOAD_FRESHNESS).is_none());
 
         let acf = r#""AppState" { "appid" "730" "name" "DemoGame" "BytesToDownload" "1000" "BytesDownloaded" "250" }"#;
         let parsed = parse_steam_acf(acf).expect("steam download");

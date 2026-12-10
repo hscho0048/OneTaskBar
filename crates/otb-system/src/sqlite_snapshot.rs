@@ -48,6 +48,8 @@ type BusyTimeoutFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type PrepareV2Fn =
     unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut *mut c_void, *mut *const c_char) -> c_int;
 type StepFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type ColumnCountFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type ColumnBytesFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type ColumnTextFn = unsafe extern "C" fn(*mut c_void, c_int) -> *const u8;
 type ColumnInt64Fn = unsafe extern "C" fn(*mut c_void, c_int) -> i64;
 type FinalizeFn = unsafe extern "C" fn(*mut c_void) -> c_int;
@@ -59,6 +61,8 @@ pub struct WinsqliteLib {
     busy_timeout: BusyTimeoutFn,
     prepare_v2: PrepareV2Fn,
     step: StepFn,
+    column_count: ColumnCountFn,
+    column_bytes: ColumnBytesFn,
     column_text: ColumnTextFn,
     column_int64: ColumnInt64Fn,
     finalize: FinalizeFn,
@@ -66,9 +70,21 @@ pub struct WinsqliteLib {
 
 impl WinsqliteLib {
     pub fn load_system() -> Result<Self, SqliteSnapshotError> {
+        struct ModuleGuard(HMODULE);
+        impl Drop for ModuleGuard {
+            fn drop(&mut self) {
+                if !self.0.is_invalid() {
+                    // SAFETY: frees loaded DLL cleanly if `GetProcAddress` fails mid-initialization.
+                    unsafe {
+                        let _ = FreeLibrary(self.0);
+                    }
+                }
+            }
+        }
+
         let dll = to_wide_null("winsqlite3.dll");
         // SAFETY: loads signed OS `winsqlite3.dll` strictly from System32.
-        let module = unsafe {
+        let raw_mod = unsafe {
             LoadLibraryExW(
                 PCWSTR(dll.as_ptr()),
                 None,
@@ -76,6 +92,8 @@ impl WinsqliteLib {
             )
         }
         .map_err(|_| SqliteSnapshotError::LibraryUnavailable)?;
+        let guard = ModuleGuard(raw_mod);
+        let module = guard.0;
 
         // Helper wraps `GetProcAddress` with null check.
         unsafe fn proc<T: Copy>(m: HMODULE, name: &CStr) -> Result<T, SqliteSnapshotError> {
@@ -95,11 +113,14 @@ impl WinsqliteLib {
                 busy_timeout: proc(module, c"sqlite3_busy_timeout")?,
                 prepare_v2: proc(module, c"sqlite3_prepare_v2")?,
                 step: proc(module, c"sqlite3_step")?,
+                column_count: proc(module, c"sqlite3_column_count")?,
+                column_bytes: proc(module, c"sqlite3_column_bytes")?,
                 column_text: proc(module, c"sqlite3_column_text")?,
                 column_int64: proc(module, c"sqlite3_column_int64")?,
                 finalize: proc(module, c"sqlite3_finalize")?,
             }
         };
+        std::mem::forget(guard);
         Ok(loaded)
     }
 }
@@ -130,9 +151,12 @@ impl SqliteSnapshot {
     ) -> Result<Self, SqliteSnapshotError> {
         let meta = std::fs::metadata(source_db)
             .map_err(|_| SqliteSnapshotError::MissingSource(source_db.to_path_buf()))?;
-        if meta.len() > max_bytes {
+        let wal_src = PathBuf::from(format!("{}-wal", source_db.display()));
+        let wal_len = std::fs::metadata(&wal_src).map_or(0u64, |m| m.len());
+        let total_size = meta.len().saturating_add(wal_len);
+        if total_size > max_bytes {
             return Err(SqliteSnapshotError::TooLarge {
-                size: meta.len(),
+                size: total_size,
                 max_bytes,
             });
         }
@@ -140,17 +164,15 @@ impl SqliteSnapshot {
         let temp_dir =
             TempDir::new().map_err(|e| SqliteSnapshotError::CopyFailed(e.to_string()))?;
         let snap_db = temp_dir.path().join("snapshot.db");
+
+        // Never copy live `-shm`; copy `-wal` BEFORE main `source_db` so a concurrent checkpoint
+        // leaves main `source_db` no older than `-wal`.
+        if wal_src.is_file() {
+            let wal_dst = PathBuf::from(format!("{}-wal", snap_db.display()));
+            let _ = std::fs::copy(&wal_src, wal_dst);
+        }
         std::fs::copy(source_db, &snap_db)
             .map_err(|e| SqliteSnapshotError::CopyFailed(e.to_string()))?;
-
-        // Copy optional WAL/SHM sidecars if readable; failure is non-fatal.
-        for ext in ["wal", "shm"] {
-            let sidecar_src = PathBuf::from(format!("{}-{ext}", source_db.display()));
-            if sidecar_src.is_file() {
-                let sidecar_dst = PathBuf::from(format!("{}-{ext}", snap_db.display()));
-                let _ = std::fs::copy(sidecar_src, sidecar_dst);
-            }
-        }
 
         let lib = WinsqliteLib::load_system()?;
         let c_path = CString::new(snap_db.to_string_lossy().as_bytes())
@@ -256,20 +278,36 @@ pub struct SqliteRow<'a> {
 }
 
 impl SqliteRow<'_> {
+    pub fn column_count(&self) -> i32 {
+        // SAFETY: queries column count on active prepared statement handle.
+        unsafe { (self.lib.column_count)(self.stmt) }
+    }
+
     pub fn text(&self, col: i32) -> String {
-        // SAFETY: reads UTF-8 column text pointer valid while row is active.
+        if col < 0 || col >= self.column_count() {
+            return String::new();
+        }
+        // SAFETY: reads exact UTF-8 column byte slice bounded by `sqlite3_column_bytes`, rejecting NULs.
         unsafe {
             let ptr = (self.lib.column_text)(self.stmt, col);
-            if ptr.is_null() {
-                String::new()
-            } else {
-                CStr::from_ptr(ptr.cast()).to_string_lossy().into_owned()
+            let len = (self.lib.column_bytes)(self.stmt, col);
+            if ptr.is_null() || len <= 0 {
+                return String::new();
             }
+            let slice = std::slice::from_raw_parts(ptr, len as usize);
+            let clean = match slice.iter().position(|&b| b == 0) {
+                Some(nul) => &slice[..nul],
+                None => slice,
+            };
+            String::from_utf8_lossy(clean).into_owned()
         }
     }
 
     pub fn i64(&self, col: i32) -> i64 {
-        // SAFETY: reads integer column value from active row.
+        if col < 0 || col >= self.column_count() {
+            return 0;
+        }
+        // SAFETY: reads integer column value from bounds-checked index on active row.
         unsafe { (self.lib.column_int64)(self.stmt, col) }
     }
 }

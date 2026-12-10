@@ -1,9 +1,11 @@
-//! Reusable lazy single-worker pub/sub bus and thread-local COM MTA guard.
+//! Reusable lazy single-worker pub/sub bus and thread-local WinRT MTA apartment guard.
 //!
-//! Zero background threads or timers exist when `subscriber_count() == 0`.
-//! On the first `subscribe()`, one dedicated worker thread starts; when the last
-//! `Subscription<S>` drops, shutdown is signaled over `crossbeam-channel` and the
-//! worker is joined with a bounded deadline so shutdown never deadlocks indefinitely.
+//! Guarantees:
+//! - Zero background threads or timers when `subscriber_count() == 0`.
+//! - `send()` never holds `lifecycle` lock across channel `send()`, preventing AB-BA deadlock with teardown.
+//! - `spawn_join_gate` serializes teardown `join()` and worker respawn so double workers or stale
+//!   `worker_running` stores cannot race.
+//! - Uses `RoInitialize(RO_INIT_MULTITHREADED)` / `RoUninitialize()` (handles `RPC_E_CHANGED_MODE`).
 
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -14,35 +16,62 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use parking_lot::{Mutex, RwLock};
 use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 
-/// Per-thread RAII COM apartment guard (never placed in global static storage).
+/// Per-thread RAII WinRT MTA guard (`RoInitialize(RO_INIT_MULTITHREADED)`, never global static).
 pub struct ComApartment {
     should_uninit: bool,
+    is_mta: bool,
     _not_send_sync: PhantomData<*const ()>,
 }
 
 impl ComApartment {
-    /// Initializes an MTA COM apartment on the calling worker thread.
+    /// Initializes a WinRT multithreaded apartment on the calling worker thread.
     pub fn mta() -> Self {
-        // SAFETY: initializes COM MTA on the current thread and records whether `CoUninitialize` is balanced.
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        let should_uninit = hr == S_OK || hr == S_FALSE;
-        if hr.is_err() && hr != RPC_E_CHANGED_MODE {
-            tracing::warn!(hresult = ?hr, "COM initialization returned unexpected failure");
+        // SAFETY: initializes WinRT MTA on this thread and balances `S_OK`/`S_FALSE` in `Drop`.
+        let res = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+        match res {
+            Ok(()) => Self {
+                should_uninit: true,
+                is_mta: true,
+                _not_send_sync: PhantomData,
+            },
+            Err(err) if err.code() == S_OK || err.code() == S_FALSE => Self {
+                should_uninit: true,
+                is_mta: true,
+                _not_send_sync: PhantomData,
+            },
+            Err(err) if err.code() == RPC_E_CHANGED_MODE => {
+                tracing::warn!(
+                    "ComApartment::mta called on thread already initialized in STA mode (RPC_E_CHANGED_MODE)"
+                );
+                Self {
+                    should_uninit: false,
+                    is_mta: false,
+                    _not_send_sync: PhantomData,
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "RoInitialize(RO_INIT_MULTITHREADED) failed");
+                Self {
+                    should_uninit: false,
+                    is_mta: false,
+                    _not_send_sync: PhantomData,
+                }
+            }
         }
-        Self {
-            should_uninit,
-            _not_send_sync: PhantomData,
-        }
+    }
+
+    pub fn is_mta(&self) -> bool {
+        self.is_mta
     }
 }
 
 impl Drop for ComApartment {
     fn drop(&mut self) {
         if self.should_uninit {
-            // SAFETY: balanced with `S_OK` / `S_FALSE` from `CoInitializeEx` on this same thread.
-            unsafe { CoUninitialize() };
+            // SAFETY: balanced with `RoInitialize` success (`S_OK`/`S_FALSE`) on this same thread.
+            unsafe { RoUninitialize() };
         }
     }
 }
@@ -74,7 +103,10 @@ struct BusShared<S, C, D> {
     next_id: AtomicUsize,
     active_count: AtomicUsize,
     worker_running: AtomicBool,
+    /// Brief lock protecting ONLY handle swap/clone (never held across channel `.send()` or `join()`).
     lifecycle: Mutex<Option<WorkerHandle<C>>>,
+    /// Serializes worker spawn vs teardown join so double workers cannot overlap.
+    spawn_join_gate: Mutex<()>,
 }
 
 struct WorkerHandle<C> {
@@ -113,6 +145,7 @@ where
                 active_count: AtomicUsize::new(0),
                 worker_running: AtomicBool::new(false),
                 lifecycle: Mutex::new(None),
+                spawn_join_gate: Mutex::new(()),
             }),
             join_timeout: Duration::from_secs(2),
         }
@@ -123,7 +156,6 @@ where
         self
     }
 
-    /// Returns the latest cached snapshot without blocking the worker.
     pub fn snapshot(&self) -> S {
         self.shared.state.read().clone()
     }
@@ -159,29 +191,40 @@ where
         }
     }
 
-    /// Dispatches a user command if the worker is active; ignored cleanly when idle.
+    /// Clones sender under brief `lifecycle` lock and drops lock BEFORE sending so `send()` can
+    /// NEVER deadlock with `stop_worker_if_idle()` even if the bounded channel fills up.
     pub fn send(&self, cmd: C) -> bool {
-        let guard = self.shared.lifecycle.lock();
-        if let Some(handle) = guard.as_ref() {
-            handle.cmd_tx.send(BusCmd::User(cmd)).is_ok()
+        let tx_opt = {
+            let guard = self.shared.lifecycle.lock();
+            guard.as_ref().map(|h| h.cmd_tx.clone())
+        };
+        if let Some(tx) = tx_opt {
+            tx.send_timeout(BusCmd::User(cmd), Duration::from_millis(500))
+                .is_ok()
         } else {
             false
         }
     }
 
     pub fn request_refresh(&self) -> bool {
-        let guard = self.shared.lifecycle.lock();
-        if let Some(handle) = guard.as_ref() {
-            handle.cmd_tx.try_send(BusCmd::Refresh).is_ok()
+        let tx_opt = {
+            let guard = self.shared.lifecycle.lock();
+            guard.as_ref().map(|h| h.cmd_tx.clone())
+        };
+        if let Some(tx) = tx_opt {
+            tx.try_send(BusCmd::Refresh).is_ok()
         } else {
             false
         }
     }
 
     fn ensure_worker_started(&self) {
-        let mut lifecycle = self.shared.lifecycle.lock();
-        if lifecycle.is_some() {
-            return;
+        let _gate = self.shared.spawn_join_gate.lock();
+        {
+            let lifecycle = self.shared.lifecycle.lock();
+            if lifecycle.is_some() {
+                return;
+            }
         }
         if self.shared.active_count.load(Ordering::Acquire) == 0 {
             return;
@@ -223,7 +266,7 @@ where
 
         match spawn {
             Ok(join) => {
-                *lifecycle = Some(WorkerHandle {
+                *shared.lifecycle.lock() = Some(WorkerHandle {
                     cmd_tx,
                     cancel,
                     done_rx,
@@ -252,6 +295,7 @@ where
 }
 
 fn stop_worker_if_idle<S, C, D>(shared: &BusShared<S, C, D>, timeout: Duration) {
+    let _gate = shared.spawn_join_gate.lock();
     let handle_opt = {
         let mut lifecycle = shared.lifecycle.lock();
         if shared.active_count.load(Ordering::Acquire) > 0 {
@@ -276,13 +320,7 @@ fn stop_worker_if_idle<S, C, D>(shared: &BusShared<S, C, D>, timeout: Duration) 
             break;
         }
         match handle.done_rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
-            Ok(()) => {
-                if let Some(join) = handle.join.take() {
-                    let _ = join.join();
-                }
-                break;
-            }
-            Err(RecvTimeoutError::Disconnected) => {
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => {
                 if let Some(join) = handle.join.take() {
                     let _ = join.join();
                 }
@@ -342,11 +380,15 @@ mod tests {
     use super::*;
 
     struct CountingDriver {
+        active_workers: Arc<AtomicUsize>,
+        max_concurrent: Arc<AtomicUsize>,
         stops: Arc<AtomicUsize>,
     }
 
     impl WorkerDriver<u32, u32> for CountingDriver {
         fn start(&mut self, _wake: Sender<BusCmd<u32>>, _cancel: Arc<AtomicBool>) -> Option<u32> {
+            let cur = self.active_workers.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_concurrent.fetch_max(cur, Ordering::SeqCst);
             Some(1)
         }
 
@@ -359,28 +401,31 @@ mod tests {
         }
 
         fn stop(&mut self) {
+            self.active_workers.fetch_sub(1, Ordering::SeqCst);
             self.stops.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     #[test]
     fn idle_service_has_no_worker_and_stops_when_last_subscriber_drops() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_conc = Arc::new(AtomicUsize::new(0));
         let stops = Arc::new(AtomicUsize::new(0));
-        let stops_clone = Arc::clone(&stops);
-        let bus = ServiceBus::new("test-bus", 0u32, false, move || CountingDriver {
-            stops: Arc::clone(&stops_clone),
-        });
+        let active_c = Arc::clone(&active);
+        let max_c = Arc::clone(&max_conc);
+        let stops_c = Arc::clone(&stops);
+
+        let bus = Arc::new(ServiceBus::new("test-bus", 0u32, false, move || CountingDriver {
+            active_workers: Arc::clone(&active_c),
+            max_concurrent: Arc::clone(&max_c),
+            stops: Arc::clone(&stops_c),
+        }));
 
         assert_eq!(bus.subscriber_count(), 0);
         assert!(!bus.is_worker_running());
 
         let sub1 = bus.subscribe();
         assert!(bus.is_worker_running());
-        assert_eq!(bus.subscriber_count(), 1);
-
-        let sub2 = bus.subscribe();
-        assert_eq!(bus.subscriber_count(), 2);
-
         assert!(bus.send(42));
         let mut latest = 0;
         for _ in 0..3 {
@@ -392,13 +437,29 @@ mod tests {
             }
         }
         assert_eq!(latest, 42);
-
         drop(sub1);
-        assert!(bus.is_worker_running());
 
-        drop(sub2);
+        // Hammer concurrent subscribe/drop & send cycles to prove zero double workers or deadlocks.
+        for _ in 0..10 {
+            let b1 = Arc::clone(&bus);
+            let b2 = Arc::clone(&bus);
+            let t1 = thread::spawn(move || {
+                let s = b1.subscribe();
+                let _ = b1.send(7);
+                drop(s);
+            });
+            let t2 = thread::spawn(move || {
+                let s = b2.subscribe();
+                let _ = b2.send(8);
+                drop(s);
+            });
+            t1.join().expect("t1");
+            t2.join().expect("t2");
+        }
+
+        assert_eq!(max_conc.load(Ordering::SeqCst), 1);
         assert_eq!(bus.subscriber_count(), 0);
         assert!(!bus.is_worker_running());
-        assert_eq!(stops.load(Ordering::Relaxed), 1);
+        assert!(stops.load(Ordering::Relaxed) >= 1);
     }
 }

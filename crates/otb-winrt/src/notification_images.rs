@@ -67,11 +67,14 @@ fn extract_image_from_attrs<'a>(
     })
 }
 
+/// Maximum toast XML payload allowed when scanning `<image>` tags (`NotificationActivation.cpp:85`).
+pub const MAX_IMAGE_XML_BYTES: usize = 524_288;
+
 /// Selects the highest-priority primary icon (`appLogoOverride` > `hero` > inline) and secondary artwork
 /// (`hero` / inline) from notification XML (`NotificationImages.cpp:37-67`).
 pub fn find_toast_images(xml: &str) -> ToastImages {
     let mut out = ToastImages::default();
-    if xml.is_empty() || !xml.contains("<image") {
+    if xml.is_empty() || xml.len() > MAX_IMAGE_XML_BYTES || !xml.contains("<image") {
         return out;
     }
 
@@ -117,8 +120,8 @@ pub fn find_toast_images(xml: &str) -> ToastImages {
     out
 }
 
-/// Safely joins `relative` under `folder`, rejecting `..`, drive prefixes, or rooted segments
-/// (`NotificationImages.cpp:72-76`).
+/// Safely joins `relative` under `folder`, rejecting `..`, drive prefixes, rooted segments,
+/// and symlink/junction escapes (`NotificationImages.cpp:72-76`).
 pub fn safe_within(folder: &Path, relative: &str) -> Option<PathBuf> {
     if relative.is_empty() || relative.len() > 2048 || relative.contains("..") {
         return None;
@@ -134,7 +137,26 @@ pub fn safe_within(folder: &Path, relative: &str) -> Option<PathBuf> {
             _ => return None,
         }
     }
-    Some(folder.join(rel_path))
+    let joined = folder.join(rel_path);
+    // Walk existing path segments to reject symlinks/junctions pointing outside `folder`.
+    let mut cur = folder.to_path_buf();
+    for comp in rel_path.components() {
+        cur.push(comp.as_os_str());
+        if let Ok(meta) = std::fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            return None;
+        }
+    }
+    if folder.exists()
+        && joined.exists()
+        && let (Ok(canon_root), Ok(canon_target)) =
+            (std::fs::canonicalize(folder), std::fs::canonicalize(&joined))
+        && !canon_target.starts_with(&canon_root)
+    {
+        return None;
+    }
+    Some(joined)
 }
 
 /// Classifies an image URI string safely (`NotificationImages.cpp:87-132`).
@@ -179,25 +201,36 @@ pub fn classify_image_uri(src: &str) -> ImageUriKind {
     }
 }
 
-/// Applies a soft circular or rounded-square alpha mask to a premultiplied `size x size` BGRA pixel buffer
-/// (`NotificationImages.cpp:158-169`).
+/// Applies a soft true-circle (`circle = true`) or G2 continuous-curvature squircle (`circle = false`)
+/// alpha mask to a premultiplied `size x size` BGRA pixel buffer using rounded premultiply
+/// (§1.2, `NotificationImages.cpp:158-169`).
 pub fn apply_rounded_mask_bgra(pixels: &mut [u8], size: u32, circle: bool) {
     let expected = (size as usize).saturating_mul(size as usize).saturating_mul(4);
     if size == 0 || pixels.len() < expected {
         return;
     }
     let half = size as f32 * 0.5;
-    let radius = if circle { half } else { size as f32 * 0.2 };
+    let radius = if circle { half } else { size as f32 * 0.22 };
+    // G2 exponent: `2.0` is an exact circle; `2.45` yields continuous G2 squircle corners for square tiles.
+    let p_exp: f32 = if circle { 2.0 } else { 2.45 };
     let inset = half - radius;
     for y in 0..size {
         for x in 0..size {
             let dx = ((x as f32 + 0.5 - half).abs() - inset).max(0.0);
             let dy = ((y as f32 + 0.5 - half).abs() - inset).max(0.0);
-            let cover = (radius - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0);
+            let dist = if circle {
+                (dx * dx + dy * dy).sqrt()
+            } else if radius > 0.0 {
+                let u = (dx / radius).powf(p_exp) + (dy / radius).powf(p_exp);
+                radius * u.powf(1.0 / p_exp)
+            } else {
+                0.0
+            };
+            let cover = (radius - dist + 0.5).clamp(0.0, 1.0);
             if cover < 1.0 {
                 let offset = ((y as usize) * (size as usize) + (x as usize)) * 4;
                 for c in 0..4 {
-                    pixels[offset + c] = (f32::from(pixels[offset + c]) * cover) as u8;
+                    pixels[offset + c] = ((f32::from(pixels[offset + c]) * cover) + 0.5) as u8;
                 }
             }
         }

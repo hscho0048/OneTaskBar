@@ -3,12 +3,15 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use otb_search::index::{FileWalker, FoundFile, WindowsIndex, is_picture_name};
 use otb_search::search_text::{FoldedTarget, PreparedQuery};
 
 const MAX_WALK_DEPTH: usize = 5;
 const MAX_WALK_RESULTS: usize = 400;
+const MAX_ENTRIES_VISITED: usize = 10_000;
+const MAX_WALK_DURATION: Duration = Duration::from_millis(500);
 
 const SKIP_DIRS: &[&str] = &[
     "node_modules",
@@ -33,29 +36,46 @@ impl FileWalker for Win32FileWalker {
     ) -> Vec<FoundFile> {
         let mut results = Vec::new();
         let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
+        let mut visited = 0usize;
+        let deadline = Instant::now() + MAX_WALK_DURATION;
         for root in roots {
-            if root.is_dir() {
+            if std::fs::symlink_metadata(root)
+                .ok()
+                .is_some_and(|m| m.is_dir() && !m.file_type().is_symlink())
+            {
                 queue.push_back((root.clone(), 0));
             }
         }
 
         while let Some((dir, depth)) = queue.pop_front() {
-            if cancelled.load(Ordering::Relaxed) || results.len() >= MAX_WALK_RESULTS {
+            if cancelled.load(Ordering::Relaxed)
+                || results.len() >= MAX_WALK_RESULTS
+                || visited >= MAX_ENTRIES_VISITED
+                || Instant::now() >= deadline
+            {
                 break;
             }
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
             };
             for entry in entries.flatten() {
-                if cancelled.load(Ordering::Relaxed) || results.len() >= MAX_WALK_RESULTS {
+                visited += 1;
+                if cancelled.load(Ordering::Relaxed)
+                    || results.len() >= MAX_WALK_RESULTS
+                    || visited >= MAX_ENTRIES_VISITED
+                    || Instant::now() >= deadline
+                {
                     break;
+                }
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
                 }
                 let path = entry.path();
                 let name = entry.file_name().to_string_lossy().into_owned();
-                let Ok(meta) = entry.metadata() else {
-                    continue;
-                };
-                let is_dir = meta.is_dir();
+                let is_dir = ft.is_dir();
                 let target = FoldedTarget::from_text(&name);
                 if query.matches_target(&target) {
                     let full_str = path.to_string_lossy().into_owned();

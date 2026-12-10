@@ -10,10 +10,10 @@ use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     DEVICE_STATE_ACTIVE, eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
 };
-use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
-use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, STGM_READ};
 use windows::Win32::Foundation::PROPERTYKEY;
-use windows::core::GUID;
+use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
+use windows::core::{GUID, PWSTR};
 
 /// `PKEY_Device_FriendlyName` (`functiondiscoverykeys_devpkey.h`).
 const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
@@ -54,6 +54,18 @@ pub trait AudioBackend: Send + 'static {
 pub struct Win32AudioBackend;
 
 impl Win32AudioBackend {
+    /// Converts a COM-allocated `PWSTR` (`IMMDevice::GetId`) and frees it via `CoTaskMemFree`.
+    unsafe fn take_co_task_pwstr(pw: PWSTR) -> String {
+        if pw.is_null() {
+            return String::new();
+        }
+        // SAFETY: `pw` comes from `IMMDevice::GetId` (`CoTaskMemAlloc`); freed below unconditionally.
+        let text = unsafe { pw.to_string().unwrap_or_default() };
+        // SAFETY: balances COM task-allocator allocation.
+        unsafe { CoTaskMemFree(Some(pw.0.cast())) };
+        text
+    }
+
     pub fn list_render_endpoints_readonly() -> Vec<AudioEndpointInfo> {
         // SAFETY: queries default + active Core Audio render endpoints read-only.
         unsafe {
@@ -67,7 +79,7 @@ impl Win32AudioBackend {
                 .GetDefaultAudioEndpoint(eRender, eMultimedia)
                 .ok()
                 .and_then(|d| d.GetId().ok())
-                .and_then(|pw| pw.to_string().ok())
+                .map(|pw| Self::take_co_task_pwstr(pw))
                 .unwrap_or_default();
 
             let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
@@ -82,7 +94,7 @@ impl Win32AudioBackend {
                 let id = dev
                     .GetId()
                     .ok()
-                    .and_then(|pw| pw.to_string().ok())
+                    .map(|pw| Self::take_co_task_pwstr(pw))
                     .unwrap_or_default();
                 let mut name = String::new();
                 if let Ok(store) = dev.OpenPropertyStore(STGM_READ)

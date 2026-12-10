@@ -70,9 +70,21 @@ pub enum WifiProfileError {
     InvalidSsid,
 }
 
-/// Escapes XML special characters cleanly (`WifiScan.cpp:26-37`).
-fn escape_xml(input: &str) -> Zeroizing<String> {
-    let mut out = Zeroizing::new(String::with_capacity(input.len()));
+/// Computes exact UTF-8 byte length after XML character escaping (`WifiScan.cpp:26-37`).
+fn escaped_xml_len(input: &str) -> usize {
+    input
+        .chars()
+        .map(|ch| match ch {
+            '&' | '"' | '\'' => 5, // "&amp;" / "&quot;" / "&apos;" (wait: &quot;/&apos; = 6)
+            '<' | '>' => 4,
+            _ => ch.len_utf8(),
+        })
+        .sum::<usize>()
+        + input.chars().filter(|&c| c == '"' || c == '\'').count()
+}
+
+/// Appends XML-escaped text directly into `out` without triggering any reallocation.
+fn escape_xml_into(input: &str, out: &mut String) {
     for ch in input.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
@@ -83,10 +95,10 @@ fn escape_xml(input: &str) -> Zeroizing<String> {
             _ => out.push(ch),
         }
     }
-    out
 }
 
-/// Builds a `WLANProfile` XML string inside a `Zeroizing<String>` (`WifiScan.cpp:186-210`).
+/// Builds a `WLANProfile` XML string inside a single pre-sized `Zeroizing<String>` so neither
+/// `escape_xml` nor template assembly ever reallocates and frees old plaintext heap buffers (§6.1 #5).
 pub fn build_wlan_profile_xml(req: &WifiConnectRequest) -> Result<Zeroizing<String>, WifiProfileError> {
     if req.ssid.is_empty() || req.ssid.len() > 32 {
         return Err(WifiProfileError::InvalidSsid);
@@ -98,35 +110,58 @@ pub fn build_wlan_profile_xml(req: &WifiConnectRequest) -> Result<Zeroizing<Stri
         WifiAuthKind::EnterpriseUnsupported => return Err(WifiProfileError::RequiresStoredProfile),
     };
 
-    let mut ssid_hex = String::with_capacity(req.ssid.len() * 2);
-    for b in &req.ssid {
-        let _ = write!(ssid_hex, "{b:02X}");
-    }
-    let escaped_name = escape_xml(&req.name);
-    let escaped_key = if needs_key {
-        Some(escape_xml(&req.password))
-    } else {
-        None
-    };
+    const PREFIX: &str = "<?xml version=\"1.0\"?><WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\"><name>";
+    const MID1: &str = "</name><SSIDConfig><SSID><hex>";
+    const MID2: &str = "</hex><name>";
+    const MID3: &str = "</name></SSID></SSIDConfig><connectionType>ESS</connectionType><connectionMode>auto</connectionMode><MSM><security><authEncryption><authentication>";
+    const MID4: &str = "</authentication><encryption>";
+    const MID5: &str = "</encryption><useOneX>false</useOneX></authEncryption>";
+    const KEY_PRE: &str = "<sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>";
+    const KEY_SUF: &str = "</keyMaterial></sharedKey>";
+    const SUFFIX: &str = "</security></MSM></WLANProfile>";
 
-    let mut xml = Zeroizing::new(String::with_capacity(512));
-    xml.push_str("<?xml version=\"1.0\"?><WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\"><name>");
-    xml.push_str(&escaped_name);
-    xml.push_str("</name><SSIDConfig><SSID><hex>");
-    xml.push_str(&ssid_hex);
-    xml.push_str("</hex><name>");
-    xml.push_str(&escaped_name);
-    xml.push_str("</name></SSID></SSIDConfig><connectionType>ESS</connectionType><connectionMode>auto</connectionMode><MSM><security><authEncryption><authentication>");
-    xml.push_str(auth);
-    xml.push_str("</authentication><encryption>");
-    xml.push_str(encryption);
-    xml.push_str("</encryption><useOneX>false</useOneX></authEncryption>");
-    if let Some(key) = escaped_key {
-        xml.push_str("<sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>");
-        xml.push_str(&key);
-        xml.push_str("</keyMaterial></sharedKey>");
+    let escaped_name_len = escaped_xml_len(&req.name);
+    let escaped_key_len = if needs_key {
+        KEY_PRE.len() + escaped_xml_len(&req.password) + KEY_SUF.len()
+    } else {
+        0
+    };
+    let exact_total = PREFIX.len()
+        + escaped_name_len
+        + MID1.len()
+        + req.ssid.len() * 2
+        + MID2.len()
+        + escaped_name_len
+        + MID3.len()
+        + auth.len()
+        + MID4.len()
+        + encryption.len()
+        + MID5.len()
+        + escaped_key_len
+        + SUFFIX.len();
+
+    let mut xml = Zeroizing::new(String::with_capacity(exact_total));
+    let initial_cap = xml.capacity();
+    xml.push_str(PREFIX);
+    escape_xml_into(&req.name, &mut xml);
+    xml.push_str(MID1);
+    for b in &req.ssid {
+        let _ = write!(&mut *xml, "{b:02X}");
     }
-    xml.push_str("</security></MSM></WLANProfile>");
+    xml.push_str(MID2);
+    escape_xml_into(&req.name, &mut xml);
+    xml.push_str(MID3);
+    xml.push_str(auth);
+    xml.push_str(MID4);
+    xml.push_str(encryption);
+    xml.push_str(MID5);
+    if needs_key {
+        xml.push_str(KEY_PRE);
+        escape_xml_into(&req.password, &mut xml);
+        xml.push_str(KEY_SUF);
+    }
+    xml.push_str(SUFFIX);
+    debug_assert_eq!(xml.capacity(), initial_cap, "Zeroizing buffer reallocated!");
     Ok(xml)
 }
 
@@ -293,18 +328,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn generates_zeroizing_profile_xml_with_escaped_secret_and_rejects_enterprise() {
+    fn generates_zeroizing_profile_xml_with_exact_single_allocation() {
         let req = WifiConnectRequest {
             name: "Home&5G".into(),
             ssid: b"Home&5G".to_vec(),
             profile_name: None,
             auth: WifiAuthKind::Wpa3Sae,
-            password: Zeroizing::new("p@ss<&>\"'".to_owned()),
+            // Huge password with every XML-escapable char forces multi-hundred-byte output
+            // that would have reallocated the old fixed 512B/len buffer!
+            password: Zeroizing::new("&<>\"'".repeat(120)),
         };
         let xml = build_wlan_profile_xml(&req).expect("profile xml");
+        assert_eq!(xml.len(), xml.capacity());
         assert!(xml.contains("<authentication>WPA3SAE</authentication>"));
         assert!(xml.contains("<name>Home&amp;5G</name>"));
-        assert!(xml.contains("<keyMaterial>p@ss&lt;&amp;&gt;&quot;&apos;</keyMaterial>"));
+        assert!(xml.contains("&amp;&lt;&gt;&quot;&apos;"));
 
         let ent = WifiConnectRequest {
             auth: WifiAuthKind::EnterpriseUnsupported,

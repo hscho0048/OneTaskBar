@@ -21,11 +21,11 @@ pub fn friendly_app_name(app: &str) -> String {
         app.split('_').next().unwrap_or(app)
     };
     match base.to_ascii_lowercase().as_str() {
-        "discord" => "디스코드".to_owned(),
-        "kakaotalk" => "카카오톡".to_owned(),
-        "whale" => "웨일".to_owned(),
-        "chrome" => "크롬".to_owned(),
-        "msedge" => "엣지".to_owned(),
+        "discord" => otb_i18n::t("디스코드"),
+        "kakaotalk" => otb_i18n::t("카카오톡"),
+        "whale" => otb_i18n::t("웨일"),
+        "chrome" => otb_i18n::t("크롬"),
+        "msedge" => otb_i18n::t("엣지"),
         "zoom" => "Zoom".to_owned(),
         "ms-teams" | "msteams" => "Teams".to_owned(),
         _ => base.to_owned(),
@@ -43,7 +43,7 @@ pub fn build_privacy_and_call_items(mics: &[CaptureUse], cams: &[CaptureUse]) ->
             items.push(ActivityItem {
                 kind: ActivityKind::Call,
                 seconds: use_entry.elapsed_seconds.max(0.0),
-                title: "디스코드 통화 중".to_owned(),
+                title: otb_i18n::t("디스코드 통화 중"),
                 detail: format_activity_clock(use_entry.elapsed_seconds, false, false),
                 icon: use_entry.app.clone(),
                 key: format!("discord|{}", use_entry.app),
@@ -59,7 +59,7 @@ pub fn build_privacy_and_call_items(mics: &[CaptureUse], cams: &[CaptureUse]) ->
             items.push(ActivityItem {
                 kind: ActivityKind::Phone,
                 seconds: use_entry.elapsed_seconds.max(0.0),
-                title: "전화 통화 중".to_owned(),
+                title: otb_i18n::t("전화 통화 중"),
                 detail: format_activity_clock(use_entry.elapsed_seconds, false, false),
                 icon: use_entry.app.clone(),
                 key: format!("phone|{}", use_entry.app),
@@ -102,16 +102,16 @@ pub fn build_privacy_and_call_items(mics: &[CaptureUse], cams: &[CaptureUse]) ->
 
     if mic_on || cam_on {
         let title = match (mic_on, cam_on) {
-            (true, true) => "마이크·카메라 사용 중",
-            (true, false) => "마이크 사용 중",
-            (false, true) => "카메라 사용 중",
-            _ => "",
+            (true, true) => otb_i18n::t("마이크·카메라 사용 중"),
+            (true, false) => otb_i18n::t("마이크 사용 중"),
+            (false, true) => otb_i18n::t("카메라 사용 중"),
+            _ => String::new(),
         };
         let detail = apps.join(", ");
         items.push(ActivityItem {
             kind: ActivityKind::Privacy,
-            title: title.to_owned(),
             key: format!("{title}|{detail}"),
+            title,
             detail,
             icon: first_path,
             ..ActivityItem::default()

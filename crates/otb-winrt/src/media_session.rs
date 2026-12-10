@@ -82,9 +82,12 @@ struct WinRtManagerBinding {
 pub struct WinRtMediaBackend {
     handles: Arc<Mutex<WinRtManagerBinding>>,
     wake: Option<Sender<BusCmd<MediaCommand>>>,
+    session_dirty: Arc<AtomicBool>,
+    timeline_start_100ns: i64,
     cached_title: String,
     cached_artist: String,
     cached_app: String,
+    cached_has_cover: bool,
 }
 
 impl WinRtMediaBackend {
@@ -92,9 +95,28 @@ impl WinRtMediaBackend {
         Self {
             handles: Arc::new(Mutex::new(WinRtManagerBinding::default())),
             wake: None,
+            session_dirty: Arc::new(AtomicBool::new(true)),
+            timeline_start_100ns: 0,
             cached_title: String::new(),
             cached_artist: String::new(),
             cached_app: String::new(),
+            cached_has_cover: false,
+        }
+    }
+
+    fn refresh_media_properties(&mut self, session: &WinRtSession) {
+        self.cached_app = session
+            .SourceAppUserModelId()
+            .map(|h| h.to_string_lossy())
+            .unwrap_or_default();
+        if let Ok(op) = session.TryGetMediaPropertiesAsync()
+            && let Ok(props) = op.join()
+        {
+            self.cached_title = props.Title().map(|h| h.to_string_lossy()).unwrap_or_default();
+            self.cached_artist = props.Artist().map(|h| h.to_string_lossy()).unwrap_or_default();
+            self.cached_has_cover = props.Thumbnail().is_ok();
+        } else {
+            self.cached_has_cover = false;
         }
     }
 
@@ -127,19 +149,12 @@ impl WinRtMediaBackend {
             self.cached_title.clear();
             self.cached_artist.clear();
             self.cached_app.clear();
+            self.cached_has_cover = false;
+            self.timeline_start_100ns = 0;
             return;
         };
 
-        self.cached_app = session
-            .SourceAppUserModelId()
-            .map(|h| h.to_string_lossy())
-            .unwrap_or_default();
-        if let Ok(op) = session.TryGetMediaPropertiesAsync()
-            && let Ok(props) = op.join()
-        {
-            self.cached_title = props.Title().map(|h| h.to_string_lossy()).unwrap_or_default();
-            self.cached_artist = props.Artist().map(|h| h.to_string_lossy()).unwrap_or_default();
-        }
+        self.refresh_media_properties(&session);
 
         let mut media_token = None;
         let mut playback_token = None;
@@ -195,8 +210,10 @@ impl MediaBackend for WinRtMediaBackend {
             return;
         };
         let w = wake;
+        let dirty_flag = Arc::clone(&self.session_dirty);
         let token = manager
             .CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
+                dirty_flag.store(true, std::sync::atomic::Ordering::Release);
                 let _ = w.try_send(BusCmd::Refresh);
                 Ok(())
             }))
@@ -207,23 +224,33 @@ impl MediaBackend for WinRtMediaBackend {
             guard.manager = Some(manager);
             guard.current_changed_token = token;
         }
+        self.session_dirty.store(false, std::sync::atomic::Ordering::Release);
         self.rebind_session();
     }
 
     fn read_state(&mut self, prev: &MediaState) -> MediaState {
-        // Refresh active session in case manager switched current session.
-        self.rebind_session();
+        // Only tear down & rebind handlers when `CurrentSessionChanged` flagged a session change!
+        if self
+            .session_dirty
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.rebind_session();
+        }
 
         let session = {
             let guard = self.handles.lock();
             guard.session.as_ref().map(|b| b.session.clone())
         };
+        if let Some(ref s) = session {
+            self.refresh_media_properties(s);
+        }
 
         let mut next = MediaState {
             version: prev.version + 1,
             title: self.cached_title.clone(),
             artist: self.cached_artist.clone(),
             app_id: self.cached_app.clone(),
+            has_cover: self.cached_has_cover,
             ..MediaState::default()
         };
 
@@ -265,6 +292,7 @@ impl MediaBackend for WinRtMediaBackend {
 
         if let Ok(timeline) = session.GetTimelineProperties() {
             let start = timeline.StartTime().map(|t| t.Duration).unwrap_or(0);
+            self.timeline_start_100ns = start;
             let end = timeline.EndTime().map(|t| t.Duration).unwrap_or(0);
             let pos = timeline.Position().map(|t| t.Duration).unwrap_or(0);
             next.duration = ((end - start) as f64 / 1e7).max(0.0);
@@ -299,7 +327,8 @@ impl MediaBackend for WinRtMediaBackend {
             && (prev.position - next.position).abs() < f64::EPSILON
             && prev.title == next.title
             && prev.artist == next.artist
-            && prev.app_id == next.app_id;
+            && prev.app_id == next.app_id
+            && prev.has_cover == next.has_cover;
 
         if same && prev.version > 0 {
             prev.clone()
@@ -333,7 +362,7 @@ impl MediaBackend for WinRtMediaBackend {
                 }
             }
             MediaCommand::SeekSeconds(sec) => {
-                let target_100ns = (sec.max(0.0) * 1e7) as i64;
+                let target_100ns = compute_seek_position_100ns(self.timeline_start_100ns, sec);
                 if let Ok(op) = session.TryChangePlaybackPositionAsync(target_100ns) {
                     let _ = op.join();
                 }
@@ -369,6 +398,16 @@ impl MediaBackend for WinRtMediaBackend {
             let _ = manager.RemoveCurrentSessionChanged(tok);
         }
     }
+}
+
+#[inline]
+pub fn compute_seek_position_100ns(start_100ns: i64, seconds: f64) -> i64 {
+    let clamped = if seconds.is_finite() {
+        seconds.max(0.0)
+    } else {
+        0.0
+    };
+    start_100ns.saturating_add((clamped * 1e7) as i64)
 }
 
 pub struct MediaWorkerDriver<B> {
@@ -552,6 +591,8 @@ mod tests {
         drop(sub2);
         assert!(!svc.is_worker_running());
         assert_eq!(detached.load(Ordering::Relaxed), 1);
+
+        assert_eq!(compute_seek_position_100ns(50_000_000, 12.5), 175_000_000);
     }
 
     #[test]

@@ -60,11 +60,12 @@ impl GuardLeaseRegistry {
     }
 }
 
-/// Abstract OS surface for lease recovery (`Win32GuardSystem` in runtime, `MockGuardSystem` in tests).
+/// Abstract OS surface for lease recovery (`Win32GuardSystem` in runtime, fake mock in tests).
 pub trait GuardSystem {
     fn is_process_alive(&self, pid: u32, start_time_100ns: u64) -> bool;
     fn other_instance_running(&self) -> bool;
-    fn window_signature(&self, hwnd: usize) -> Option<(u32, WindowSignature)>;
+    /// Returns `(owner_pid, process_start_time_100ns, WindowSignature)` when `hwnd` is live.
+    fn window_signature(&self, hwnd: usize) -> Option<(u32, u64, WindowSignature)>;
     fn restore_window(&mut self, entry: &WindowLeaseEntry) -> bool;
     fn set_taskbar_state(&mut self, state: u32) -> bool;
     fn remove_appbar(&mut self, entry: &AppBarLeaseEntry) -> bool;
@@ -195,11 +196,11 @@ pub fn recover_leases(store: &LeaseStore, sys: &mut dyn GuardSystem) -> io::Resu
     }
 
     for entry in &reg.windows {
-        let Some((live_pid, sig)) = sys.window_signature(entry.hwnd) else {
-            // Window already destroyed; nothing to restore.
+        let Some((live_pid, live_start, sig)) = sys.window_signature(entry.hwnd) else {
             continue;
         };
-        if live_pid != entry.pid || !role_matches_kind(entry.kind, &sig) {
+        let pid_reused = entry.start_time_100ns != 0 && live_start != entry.start_time_100ns;
+        if live_pid != entry.pid || pid_reused || !role_matches_kind(entry.kind, &sig) {
             report.skipped_reused_windows += 1;
             continue;
         }
@@ -233,50 +234,78 @@ pub fn recover_leases(store: &LeaseStore, sys: &mut dyn GuardSystem) -> io::Resu
     Ok(report)
 }
 
+/// Recovers stale crash leases on startup regardless of whether `--replace` was supplied (§6.3).
+pub fn recover_stale_leases_on_startup(
+    store: &LeaseStore,
+    _has_replace_flag: bool,
+    sys: &mut dyn GuardSystem,
+) -> io::Result<RecoveryReport> {
+    recover_leases(store, sys)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::collections::HashMap;
+
+    use crate::rules::ZBID_ABOVELOCK_UX;
+
+    use super::*;
 
     struct FakeWindow {
         pid: u32,
+        start_time_100ns: u64,
         sig: WindowSignature,
         ex_style: isize,
         alpha: u8,
         dwm_corner: Option<i32>,
     }
 
+    #[derive(Default)]
     struct MockGuardSystem {
         alive_processes: HashMap<u32, u64>,
-        new_instance_running: bool,
+        other_instance: bool,
         windows: HashMap<usize, FakeWindow>,
+        appbars_alive: Vec<usize>,
         taskbar_state: u32,
-        removed_appbars: Vec<usize>,
+        restore_should_fail: bool,
     }
 
     impl GuardSystem for MockGuardSystem {
         fn is_process_alive(&self, pid: u32, start_time_100ns: u64) -> bool {
-            self.alive_processes.get(&pid).copied() == Some(start_time_100ns)
+            self.alive_processes
+                .get(&pid)
+                .is_some_and(|&st| st == start_time_100ns)
         }
 
         fn other_instance_running(&self) -> bool {
-            self.new_instance_running
+            self.other_instance
         }
 
-        fn window_signature(&self, hwnd: usize) -> Option<(u32, WindowSignature)> {
-            self.windows.get(&hwnd).map(|w| (w.pid, w.sig.clone()))
+        fn window_signature(&self, hwnd: usize) -> Option<(u32, u64, WindowSignature)> {
+            self.windows
+                .get(&hwnd)
+                .map(|w| (w.pid, w.start_time_100ns, w.sig.clone()))
         }
 
         fn restore_window(&mut self, entry: &WindowLeaseEntry) -> bool {
-            let Some(w) = self.windows.get_mut(&entry.hwnd) else {
+            if self.restore_should_fail {
                 return false;
-            };
-            w.ex_style = entry.ex_style;
-            w.alpha = entry.alpha;
-            if entry.dwm_corner.is_some() {
-                w.dwm_corner = entry.dwm_corner;
             }
-            true
+            if let Some(w) = self.windows.get_mut(&entry.hwnd) {
+                match entry.kind {
+                    LeaseKind::RoundedCorner => {
+                        w.dwm_corner = entry.dwm_corner;
+                    }
+                    LeaseKind::MediaFlightTarget => {}
+                    _ => {
+                        w.ex_style = entry.ex_style;
+                        w.alpha = entry.alpha;
+                    }
+                }
+                true
+            } else {
+                false
+            }
         }
 
         fn set_taskbar_state(&mut self, state: u32) -> bool {
@@ -285,7 +314,7 @@ mod tests {
         }
 
         fn remove_appbar(&mut self, entry: &AppBarLeaseEntry) -> bool {
-            self.removed_appbars.push(entry.hwnd);
+            self.appbars_alive.retain(|&h| h != entry.hwnd);
             true
         }
     }
@@ -293,135 +322,174 @@ mod tests {
     #[test]
     fn simulates_forced_crash_and_recovers_window_hierarchy_safely() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = LeaseStore::new(dir.path().join("guard-lease.json"));
+        let store = LeaseStore::new(dir.path().join("leases.json"));
 
-        let owner_pid = 4242;
-        let owner_start = 133_700_000_000_u64;
-        let reg = GuardLeaseRegistry {
-            owner_pid,
-            owner_start_time_100ns: owner_start,
-            saved_taskbar_state: Some(0), // user did NOT have auto-hide
-            windows: vec![
-                WindowLeaseEntry {
-                    kind: LeaseKind::Taskbar,
-                    hwnd: 0x1001,
-                    pid: 100,
-                    start_time_100ns: 1,
-                    ex_style: 0,
-                    style: None,
-                    color_ref: 0,
-                    layered_flags: 2,
-                    alpha: 255,
-                    dwm_border: None,
-                    dwm_corner: None,
-                },
-                WindowLeaseEntry {
-                    kind: LeaseKind::Toast,
-                    hwnd: 0x2002,
-                    pid: 200,
-                    start_time_100ns: 2,
-                    ex_style: 0,
-                    style: None,
-                    color_ref: 0,
-                    layered_flags: 2,
-                    alpha: 255,
-                    dwm_border: None,
-                    dwm_corner: None,
-                },
-                // Stale reused HWND belonging to a different PID must NOT be touched.
-                WindowLeaseEntry {
-                    kind: LeaseKind::Osd,
-                    hwnd: 0x3003,
-                    pid: 300,
-                    start_time_100ns: 3,
-                    ex_style: 0,
-                    style: None,
-                    color_ref: 0,
-                    layered_flags: 2,
-                    alpha: 255,
-                    dwm_border: None,
-                    dwm_corner: None,
-                },
-            ],
+        let mut registry = GuardLeaseRegistry {
+            owner_pid: 4444,
+            owner_start_time_100ns: 999_001,
+            saved_taskbar_state: Some(0),
             appbars: vec![AppBarLeaseEntry {
-                hwnd: 0x9001,
+                hwnd: 0xDEAD_BEEF,
                 edge: 3,
             }],
-        };
-        store.save_atomic(&reg).expect("atomic lease write");
-
-        let mut mock = MockGuardSystem {
-            alive_processes: HashMap::from([(owner_pid, owner_start)]),
-            new_instance_running: false,
-            windows: HashMap::from([
-                (
-                    0x1001,
-                    FakeWindow {
-                        pid: 100,
-                        sig: WindowSignature {
-                            class_name: "Shell_TrayWnd".into(),
-                            exe_name: "explorer.exe".into(),
-                            ..Default::default()
-                        },
-                        ex_style: 0x0008_0020,
-                        alpha: 0,
-                        dwm_corner: None,
-                    },
-                ),
-                (
-                    0x2002,
-                    FakeWindow {
-                        pid: 200,
-                        sig: WindowSignature {
-                            class_name: "Windows.UI.Core.CoreWindow".into(),
-                            exe_name: "ShellExperienceHost.exe".into(),
-                            is_root: true,
-                            automation_id: "ToastCenterWindow".into(),
-                            ..Default::default()
-                        },
-                        ex_style: 0x0008_0020,
-                        alpha: 0,
-                        dwm_corner: None,
-                    },
-                ),
-                (
-                    0x3003,
-                    FakeWindow {
-                        pid: 999, // reused PID!
-                        sig: WindowSignature {
-                            class_name: "Notepad".into(),
-                            exe_name: "notepad.exe".into(),
-                            ..Default::default()
-                        },
-                        ex_style: 0x10,
-                        alpha: 255,
-                        dwm_corner: None,
-                    },
-                ),
-            ]),
-            taskbar_state: 1, // forced autohide while masked
-            removed_appbars: Vec::new(),
+            ..GuardLeaseRegistry::default()
         };
 
-        // 1. While owner process is alive, recover_leases must leave everything alone.
-        let r1 = recover_leases(&store, &mut mock).expect("check alive");
-        assert!(r1.skipped_owner_alive);
-        assert_eq!(mock.taskbar_state, 1);
+        registry.windows.push(WindowLeaseEntry {
+            kind: LeaseKind::Taskbar,
+            hwnd: 0x1001,
+            pid: 700,
+            start_time_100ns: 100,
+            ex_style: 0,
+            style: None,
+            color_ref: 0,
+            layered_flags: 2,
+            alpha: 255,
+            dwm_border: None,
+            dwm_corner: None,
+        });
+        registry.windows.push(WindowLeaseEntry {
+            kind: LeaseKind::Osd,
+            hwnd: 0x2002,
+            pid: 700,
+            start_time_100ns: 100,
+            ex_style: 0,
+            style: None,
+            color_ref: 0,
+            layered_flags: 2,
+            alpha: 255,
+            dwm_border: None,
+            dwm_corner: None,
+        });
+        // Same PID recycled onto a DIFFERENT process start timestamp (`start_time_100ns` changed)!
+        registry.windows.push(WindowLeaseEntry {
+            kind: LeaseKind::Osd,
+            hwnd: 0x3003,
+            pid: 800,
+            start_time_100ns: 100,
+            ex_style: 0,
+            style: None,
+            color_ref: 0,
+            layered_flags: 2,
+            alpha: 255,
+            dwm_border: None,
+            dwm_corner: None,
+        });
+        // Third-party RoundedCorner window must keep its own `ex_style`.
+        registry.windows.push(WindowLeaseEntry {
+            kind: LeaseKind::RoundedCorner,
+            hwnd: 0x4004,
+            pid: 900,
+            start_time_100ns: 200,
+            ex_style: 0x1111,
+            style: None,
+            color_ref: 0,
+            layered_flags: 0,
+            alpha: 255,
+            dwm_border: None,
+            dwm_corner: Some(2),
+        });
+        store.save_atomic(&registry).expect("atomic save");
 
-        // 2. Simulate forced termination (owner dies without calling Restore).
-        mock.alive_processes.remove(&owner_pid);
-        let r2 = recover_leases(&store, &mut mock).expect("recover after crash");
-        assert_eq!(r2.restored_windows, 2);
-        assert_eq!(r2.skipped_reused_windows, 1);
-        assert_eq!(r2.removed_appbars, 1);
-        assert!(r2.taskbar_restored);
-        assert!(r2.lease_cleared);
+        let mut sys = MockGuardSystem {
+            appbars_alive: vec![0xDEAD_BEEF],
+            taskbar_state: 1,
+            ..MockGuardSystem::default()
+        };
+        sys.alive_processes.insert(4444, 999_001);
+        sys.windows.insert(
+            0x1001,
+            FakeWindow {
+                pid: 700,
+                start_time_100ns: 100,
+                sig: WindowSignature {
+                    class_name: "Shell_TrayWnd".into(),
+                    exe_name: "explorer.exe".into(),
+                    ..WindowSignature::default()
+                },
+                ex_style: 0x0008_0020,
+                alpha: 0,
+                dwm_corner: None,
+            },
+        );
+        sys.windows.insert(
+            0x2002,
+            FakeWindow {
+                pid: 700,
+                start_time_100ns: 100,
+                sig: WindowSignature {
+                    class_name: "XamlExplorerHostIslandWindow".into(),
+                    exe_name: "explorer.exe".into(),
+                    band: ZBID_ABOVELOCK_UX,
+                    has_desktop_xaml_child: true,
+                    ..WindowSignature::default()
+                },
+                ex_style: 0x0008_0000,
+                alpha: 0,
+                dwm_corner: None,
+            },
+        );
+        // Same PID 800 & matching OSD class, but DIFFERENT `start_time_100ns` (555 != 100)!
+        sys.windows.insert(
+            0x3003,
+            FakeWindow {
+                pid: 800,
+                start_time_100ns: 555,
+                sig: WindowSignature {
+                    class_name: "XamlExplorerHostIslandWindow".into(),
+                    exe_name: "explorer.exe".into(),
+                    band: ZBID_ABOVELOCK_UX,
+                    has_desktop_xaml_child: true,
+                    ..WindowSignature::default()
+                },
+                ex_style: 0x0008_0000,
+                alpha: 120,
+                dwm_corner: None,
+            },
+        );
+        sys.windows.insert(
+            0x4004,
+            FakeWindow {
+                pid: 900,
+                start_time_100ns: 200,
+                sig: WindowSignature {
+                    class_name: "Chrome_WidgetWin_1".into(),
+                    exe_name: "chrome.exe".into(),
+                    ..WindowSignature::default()
+                },
+                ex_style: 0x7777,
+                alpha: 255,
+                dwm_corner: Some(1),
+            },
+        );
 
-        assert_eq!(mock.windows[&0x1001].alpha, 255);
-        assert_eq!(mock.windows[&0x2002].alpha, 255);
-        assert_eq!(mock.windows[&0x3003].ex_style, 0x10); // untouched!
-        assert_eq!(mock.taskbar_state, 0);
-        assert_eq!(mock.removed_appbars, vec![0x9001]);
-        assert!(store.load().expect("reload").is_none());
+        let alive_report = recover_leases(&store, &mut sys).expect("recover while alive");
+        assert!(alive_report.skipped_owner_alive);
+
+        // Simulate forced termination (`taskkill /f`) + restart WITHOUT `--replace` (§6.3).
+        sys.alive_processes.remove(&4444);
+
+        // Failure leaves lease intact.
+        sys.restore_should_fail = true;
+        let failed = recover_stale_leases_on_startup(&store, false, &mut sys).expect("recover fail");
+        assert!(failed.failed_items > 0);
+        assert!(!failed.lease_cleared);
+        assert!(store.load().expect("still present").is_some());
+
+        sys.restore_should_fail = false;
+        let crash_report = recover_stale_leases_on_startup(&store, false, &mut sys).expect("recover ok");
+        assert_eq!(crash_report.restored_windows, 3);
+        assert_eq!(crash_report.skipped_reused_windows, 1);
+        assert_eq!(crash_report.removed_appbars, 1);
+        assert!(crash_report.taskbar_restored);
+        assert!(crash_report.lease_cleared);
+
+        assert_eq!(sys.windows[&0x1001].alpha, 255);
+        assert_eq!(sys.windows[&0x3003].alpha, 120);
+        // RoundedCorner kept its runtime ex_style 0x7777 and restored dwm_corner = 2.
+        assert_eq!(sys.windows[&0x4004].ex_style, 0x7777);
+        assert_eq!(sys.windows[&0x4004].dwm_corner, Some(2));
+        assert_eq!(sys.taskbar_state, 0);
+        assert!(store.load().expect("cleared").is_none());
     }
 }

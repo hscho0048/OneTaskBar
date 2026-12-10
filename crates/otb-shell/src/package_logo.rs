@@ -113,18 +113,38 @@ pub fn resolve_unplated_logo_in_dir(
         return None;
     }
 
-    let joined = package_root.join(rel_path);
+    let canon_root = std::fs::canonicalize(package_root).ok()?;
+    let joined = canon_root.join(rel_path);
     let folder = joined.parent()?;
+    if std::fs::symlink_metadata(folder)
+        .ok()
+        .is_some_and(|m| m.file_type().is_symlink())
+    {
+        return None;
+    }
+    let canon_folder = std::fs::canonicalize(folder).ok()?;
+    if !canon_folder.starts_with(&canon_root) {
+        return None;
+    }
     let stem = joined.file_stem()?.to_string_lossy().to_ascii_lowercase();
     let prefix = format!("{stem}.");
 
     let mut best: Option<(i32, String, PathBuf)> = None;
-    for entry in std::fs::read_dir(folder).ok()?.take(256) {
+    for entry in std::fs::read_dir(&canon_folder).ok()?.take(256) {
         let Ok(entry) = entry else {
             continue;
         };
+        if entry.file_type().ok().is_some_and(|ft| ft.is_symlink()) {
+            continue;
+        }
         let path = entry.path();
         if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+            continue;
+        }
+        let Ok(canon_asset) = std::fs::canonicalize(&path) else {
+            continue;
+        };
+        if !canon_asset.starts_with(&canon_root) {
             continue;
         }
         let file_name = entry.file_name().to_string_lossy().into_owned();

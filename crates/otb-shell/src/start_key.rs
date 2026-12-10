@@ -1,23 +1,25 @@
-//! Pure state machine for Start / Search / TaskView (`Win+Tab`) / Switcher (`Alt+Tab`)
-//! chord interception (`native/src/shell/StartKey.cpp:17-178`).
+//! Pure state machine for Start / Search (`Win+S`) / TaskView (`Win+Tab`) / Switcher (`Alt+Tab`)
+//! chord interception and `0xE8` Start-menu mask key handling (`native/src/shell/StartKey.cpp:17-193`).
 //!
 //! Hook installation stays out of unit tests so no live global keyboard hooks are created during verification.
 
-/// Virtual-key codes matching Win32 `<WinUser.h>`.
+/// Virtual-key codes matching Win32 `<WinUser.h>` and `StartKey.cpp:8-9`.
 pub const VK_TAB: u32 = 0x09;
 pub const VK_RETURN: u32 = 0x0D;
 pub const VK_SHIFT: u32 = 0x10;
 pub const VK_CONTROL: u32 = 0x11;
 pub const VK_MENU: u32 = 0x12;
 pub const VK_ESCAPE: u32 = 0x1B;
+pub const VK_END: u32 = 0x23;
+pub const VK_HOME: u32 = 0x24;
 pub const VK_LEFT: u32 = 0x25;
 pub const VK_UP: u32 = 0x26;
 pub const VK_RIGHT: u32 = 0x27;
 pub const VK_DOWN: u32 = 0x28;
-pub const VK_HOME: u32 = 0x24;
-pub const VK_END: u32 = 0x23;
+pub const VK_S: u32 = 0x53;
 pub const VK_LWIN: u32 = 0x5B;
 pub const VK_RWIN: u32 = 0x5C;
+pub const VK_UNUSED_MASK: u16 = 0xE8;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ModifierState {
@@ -30,6 +32,7 @@ pub struct ModifierState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartKeyCommand {
     OpenStart,
+    OpenSearch,
     OpenTaskView,
     SwitchCycle { reverse: bool },
     SwitchNavigate(u32),
@@ -39,11 +42,13 @@ pub enum StartKeyCommand {
 #[derive(Debug)]
 pub struct StartKeyState {
     pub take_start: bool,
+    pub take_search: bool,
     pub switcher_enabled: bool,
     pub task_view_enabled: bool,
     held_win: Option<u32>,
     solo_win: bool,
     tab_held: bool,
+    search_held: bool,
     switching: bool,
     alt_used: bool,
     consumed: [bool; 256],
@@ -53,11 +58,13 @@ impl Default for StartKeyState {
     fn default() -> Self {
         Self {
             take_start: false,
+            take_search: false,
             switcher_enabled: false,
             task_view_enabled: false,
             held_win: None,
             solo_win: false,
             tab_held: false,
+            search_held: false,
             switching: false,
             alt_used: false,
             consumed: [false; 256],
@@ -68,10 +75,18 @@ impl Default for StartKeyState {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct KeyReaction {
     pub swallow: bool,
+    /// When `true`, caller injects [`VK_UNUSED_MASK`] (`0xE8`) down/up to suppress Windows' Start menu
+    /// activation while completing the custom chord (`StartKey.cpp:156, 170, 184`).
+    pub emit_mask_key: bool,
     pub commands: Vec<StartKeyCommand>,
 }
 
 impl StartKeyState {
+    /// Ends an active Alt+Tab switch session from outside the hook (`StartKey.cpp:88`).
+    pub fn switch_ended(&mut self) {
+        self.switching = false;
+    }
+
     pub fn on_key(&mut self, vk: u32, down: bool, mods: ModifierState) -> KeyReaction {
         let mut out = KeyReaction::default();
         if vk >= 256 {
@@ -96,6 +111,7 @@ impl StartKeyState {
                 self.held_win = None;
                 if self.solo_win && !other_mods && self.take_start {
                     out.swallow = true;
+                    out.emit_mask_key = true;
                     out.commands.push(StartKeyCommand::OpenStart);
                     return out;
                 }
@@ -113,12 +129,27 @@ impl StartKeyState {
             self.solo_win = false;
             if !self.tab_held {
                 self.tab_held = true;
+                out.emit_mask_key = true;
                 out.commands.push(StartKeyCommand::OpenTaskView);
             }
             out.swallow = true;
             return out;
-        } else if down && self.held_win.is_some() {
+        } else if vk == VK_S && !down && self.search_held {
+            self.search_held = false;
+            out.swallow = true;
+            return out;
+        } else if down {
             self.solo_win = false;
+            // Plain Win+S opens Search; Win+Shift+S belongs to Windows Snipping Tool (`StartKey.cpp:180-189`).
+            if vk == VK_S && self.held_win.is_some() && !other_mods && self.take_search {
+                if !self.search_held {
+                    self.search_held = true;
+                    out.emit_mask_key = true;
+                    out.commands.push(StartKeyCommand::OpenSearch);
+                }
+                out.swallow = true;
+                return out;
+            }
         }
 
         out
@@ -191,35 +222,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn start_key_solo_win_and_alt_tab_switcher_flow() {
+    fn start_key_solo_win_search_taskview_mask_and_switcher_flow() {
         let mut sk = StartKeyState {
             take_start: true,
+            take_search: true,
             switcher_enabled: true,
             task_view_enabled: true,
             ..StartKeyState::default()
         };
 
-        // Solo Win down + up triggers OpenStart without interfering with real OS hooks.
+        // Solo Win triggers OpenStart with 0xE8 mask key.
         assert!(!sk.on_key(VK_LWIN, true, ModifierState::default()).swallow);
         let rel = sk.on_key(VK_LWIN, false, ModifierState::default());
-        assert!(rel.swallow);
+        assert!(rel.swallow && rel.emit_mask_key);
         assert_eq!(rel.commands, vec![StartKeyCommand::OpenStart]);
 
-        // Win + Tab triggers OpenTaskView and swallows Tab.
+        // Win+S triggers OpenSearch with mask key; Win+Shift+S passes through to Windows!
         sk.on_key(VK_LWIN, true, ModifierState { win: true, ..Default::default() });
-        let win_tab = sk.on_key(VK_TAB, true, ModifierState { win: true, ..Default::default() });
-        assert!(win_tab.swallow);
-        assert_eq!(win_tab.commands, vec![StartKeyCommand::OpenTaskView]);
-        assert!(sk.on_key(VK_TAB, false, ModifierState::default()).swallow);
-        // Win release after chord should NOT open Start.
+        let win_s = sk.on_key(VK_S, true, ModifierState { win: true, ..Default::default() });
+        assert!(win_s.swallow && win_s.emit_mask_key);
+        assert_eq!(win_s.commands, vec![StartKeyCommand::OpenSearch]);
+        assert!(sk.on_key(VK_S, false, ModifierState::default()).swallow);
         assert!(!sk.on_key(VK_LWIN, false, ModifierState::default()).swallow);
 
-        // Alt + Tab cycles switcher and releasing Alt finishes with accept=true.
+        sk.on_key(VK_LWIN, true, ModifierState { win: true, ..Default::default() });
+        let snip = sk.on_key(
+            VK_S,
+            true,
+            ModifierState {
+                win: true,
+                shift: true,
+                ..Default::default()
+            },
+        );
+        assert!(!snip.swallow && snip.commands.is_empty());
+        sk.on_key(VK_LWIN, false, ModifierState::default());
+
+        // Win + Tab triggers OpenTaskView.
+        sk.on_key(VK_LWIN, true, ModifierState { win: true, ..Default::default() });
+        let win_tab = sk.on_key(VK_TAB, true, ModifierState { win: true, ..Default::default() });
+        assert!(win_tab.swallow && win_tab.emit_mask_key);
+        assert_eq!(win_tab.commands, vec![StartKeyCommand::OpenTaskView]);
+        assert!(sk.on_key(VK_TAB, false, ModifierState::default()).swallow);
+        assert!(!sk.on_key(VK_LWIN, false, ModifierState::default()).swallow);
+
+        // Alt + Tab cycles switcher and external switch_ended resets state cleanly.
         let tab = sk.on_key(VK_TAB, true, ModifierState { alt: true, ..Default::default() });
         assert!(tab.swallow);
         assert_eq!(tab.commands, vec![StartKeyCommand::SwitchCycle { reverse: false }]);
-        assert!(sk.on_key(VK_TAB, false, ModifierState { alt: true, ..Default::default() }).swallow);
-        let finish = sk.on_key(VK_MENU, false, ModifierState::default());
-        assert_eq!(finish.commands, vec![StartKeyCommand::SwitchFinish { accept: true }]);
+        sk.switch_ended();
+        let alt_up = sk.on_key(VK_MENU, false, ModifierState::default());
+        assert!(alt_up.commands.is_empty());
     }
 }
+

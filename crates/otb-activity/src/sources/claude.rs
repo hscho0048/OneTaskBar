@@ -31,8 +31,8 @@ impl ClaudeMonitor {
             return Some(ActivityItem {
                 kind: ActivityKind::Claude,
                 seconds: secs,
-                title: "Claude 응답 중".to_owned(),
-                detail: "생성 중".to_owned(),
+                title: otb_i18n::t("Claude 응답 중"),
+                detail: otb_i18n::t("생성 중"),
                 key: "claude|answering".to_owned(),
                 ..ActivityItem::default()
             });
@@ -43,7 +43,7 @@ impl ClaudeMonitor {
             return Some(ActivityItem {
                 kind: ActivityKind::Claude,
                 title: "Claude".to_owned(),
-                detail: "응답 완료".to_owned(),
+                detail: otb_i18n::t("응답 완료"),
                 key: "claude|done".to_owned(),
                 ..ActivityItem::default()
             });

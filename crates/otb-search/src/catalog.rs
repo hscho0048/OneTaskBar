@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 use crate::search_text::{FoldedTarget, PreparedQuery, aliases, fold};
 
@@ -44,10 +44,26 @@ impl CatalogApp {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+fn de_ticks_i64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RawTicks {
+        Int(i64),
+        UInt(u64),
+        Float(f64),
+    }
+    Ok(match Option::<RawTicks>::deserialize(deserializer)? {
+        Some(RawTicks::Int(v)) => v,
+        Some(RawTicks::UInt(v)) => i64::try_from(v).unwrap_or(i64::MAX),
+        Some(RawTicks::Float(v)) if v.is_finite() => v as i64,
+        _ => 0,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecentAppUse {
     pub key: String,
-    pub used_utc_ticks: f64,
+    pub used_utc_ticks: i64,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -67,8 +83,8 @@ struct RawCatalogRow {
 struct RawRecentRow {
     #[serde(rename = "Key", default)]
     key: String,
-    #[serde(rename = "UsedUtcTicks", default)]
-    used_utc_ticks: f64,
+    #[serde(rename = "UsedUtcTicks", default, deserialize_with = "de_ticks_i64")]
+    used_utc_ticks: i64,
 }
 
 impl Catalog {
@@ -144,11 +160,7 @@ impl Catalog {
     pub fn recommend(&self, recent: &[RecentAppUse], count: usize) -> Vec<&CatalogApp> {
         let mut uses: Vec<&RecentAppUse> =
             recent.iter().filter(|u| !u.key.is_empty()).collect();
-        uses.sort_by(|a, b| {
-            b.used_utc_ticks
-                .partial_cmp(&a.used_utc_ticks)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
+        uses.sort_by(|a, b| b.used_utc_ticks.cmp(&a.used_utc_ticks));
 
         let mut result: Vec<&CatalogApp> = Vec::new();
         let mut seen_ids = HashSet::new();
@@ -218,16 +230,22 @@ mod tests {
         let recent = vec![
             RecentAppUse {
                 key: "chrome".into(),
-                used_utc_ticks: 100.0,
+                used_utc_ticks: 638_000_000_000_000_100,
             },
             RecentAppUse {
                 key: "OpenAI.ChatGPT".into(),
-                used_utc_ticks: 300.0,
+                used_utc_ticks: 638_000_000_000_000_300,
             },
         ];
         let recs = catalog.recommend(&recent, 2);
         assert_eq!(recs.len(), 2);
         assert_eq!(recs[0].name, "ChatGPT");
         assert_eq!(recs[1].name, "Google Chrome");
+
+        let parsed_recent = Catalog::parse_recent_json(
+            r#"[{"Key":"chrome","UsedUtcTicks":638000000000000123}]"#,
+        )
+        .expect("64-bit ticks parse");
+        assert_eq!(parsed_recent[0].used_utc_ticks, 638_000_000_000_000_123);
     }
 }

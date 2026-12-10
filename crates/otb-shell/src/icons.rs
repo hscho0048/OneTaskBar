@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
@@ -30,22 +31,25 @@ pub struct DecodedIcon {
     pub bgra: Vec<u8>,
 }
 
-/// Computes target decode size preserving aspect ratio and clamping UWP package logos to 160px
-/// (`Icons.cpp:59-64`), avoiding full-resolution bitmap retention in cache.
+/// Computes bounded target decode dimensions keeping aspect ratio and clamping **both** width
+/// and height to `min(requested_pixels, MAX_PACKAGE_LOGO_DECODE_WIDTH)` (`Icons.cpp:59-64`, OOM guard).
 pub fn compute_decode_dimensions(src_w: u32, src_h: u32, requested_pixels: u32) -> (u32, u32) {
     if src_w == 0 || src_h == 0 || requested_pixels == 0 {
         return (1, 1);
     }
     let cap = requested_pixels.min(MAX_PACKAGE_LOGO_DECODE_WIDTH);
-    let scaled_h = ((u64::from(src_h) * u64::from(cap)) / u64::from(src_w)).max(1) as u32;
-    (cap, scaled_h)
+    let max_dim = src_w.max(src_h);
+    let scale = (f64::from(cap) / f64::from(max_dim)).min(1.0);
+    let out_w = ((f64::from(src_w) * scale).round() as u32).clamp(1, cap);
+    let out_h = ((f64::from(src_h) * scale).round() as u32).clamp(1, cap);
+    (out_w, out_h)
 }
 
 pub trait IconDecoder {
     fn decode(&self, key: &IconKey) -> Option<DecodedIcon>;
 }
 
-/// Bounded LRU icon cache preventing unbounded map growth and repeated disk misses (`Icons.cpp:26-34`).
+/// Bounded LRU icon cache preventing unbounded map growth, repeated disk misses, and per-hit Vec copies.
 pub struct IconCache {
     capacity: usize,
     fail_ttl: Duration,
@@ -54,7 +58,7 @@ pub struct IconCache {
 }
 
 enum CachedEntry {
-    Hit(DecodedIcon),
+    Hit(Arc<DecodedIcon>),
     MissUntil(Instant),
 }
 
@@ -87,11 +91,11 @@ impl IconCache {
         key: IconKey,
         now: Instant,
         decoder: &dyn IconDecoder,
-    ) -> Option<DecodedIcon> {
+    ) -> Option<Arc<DecodedIcon>> {
         if let Some(existing) = self.entries.get(&key) {
             match existing {
                 CachedEntry::Hit(icon) => {
-                    let cloned = icon.clone();
+                    let cloned = Arc::clone(icon);
                     self.touch(&key);
                     return Some(cloned);
                 }
@@ -103,9 +107,9 @@ impl IconCache {
             }
         }
 
-        let loaded = decoder.decode(&key);
-        let value = match loaded.clone() {
-            Some(icon) => CachedEntry::Hit(icon),
+        let loaded = decoder.decode(&key).map(Arc::new);
+        let value = match loaded.as_ref() {
+            Some(icon) => CachedEntry::Hit(Arc::clone(icon)),
             None => CachedEntry::MissUntil(now + self.fail_ttl),
         };
         self.insert_evicting(key, value);
@@ -185,9 +189,11 @@ mod tests {
     }
 
     #[test]
-    fn lru_evicts_oldest_and_negative_ttl_suppresses_retries() {
+    fn lru_evicts_oldest_negative_ttl_suppresses_retries_and_tall_images_stay_bounded() {
         assert_eq!(compute_decode_dimensions(512, 512, 48), (48, 48));
         assert_eq!(compute_decode_dimensions(1024, 512, 256), (160, 80));
+        let (tw, th) = compute_decode_dimensions(10, 100_000, 48);
+        assert!(tw <= 48 && th <= 48);
 
         let mut cache = IconCache::with_capacity(2, Duration::from_secs(30));
         let dec = CountingDecoder {

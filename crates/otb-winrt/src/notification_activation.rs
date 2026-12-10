@@ -81,6 +81,21 @@ pub fn parse_toast_payload(xml: &str, notification_words: &str) -> Option<ToastP
             Ok(Event::Text(t)) if in_text => {
                 shown.push_str(&t.decode().ok()?);
             }
+            Ok(Event::GeneralRef(g)) if in_text => {
+                let name = g.decode().ok()?;
+                match name.as_ref() {
+                    "amp" => shown.push('&'),
+                    "lt" => shown.push('<'),
+                    "gt" => shown.push('>'),
+                    "quot" => shown.push('"'),
+                    "apos" => shown.push('\''),
+                    _ => {
+                        if let Some(ch) = g.resolve_char_ref().ok().flatten() {
+                            shown.push(ch);
+                        }
+                    }
+                }
+            }
             Ok(Event::CData(c)) if in_text => {
                 shown.push_str(&String::from_utf8_lossy(c.as_ref()));
             }
@@ -126,6 +141,17 @@ mod tests {
         assert_eq!(payload.activation_type, "protocol");
 
         assert!(parse_toast_payload(xml, "Bob\nOther").is_none());
+
+        let entity_xml = r#"
+<toast launch="x">
+  <visual>
+    <binding template="ToastGeneric">
+      <text>Cats &amp; Dogs &#38; Kids</text>
+      <text>5 &lt; 10 &gt; 1</text>
+    </binding>
+  </visual>
+</toast>"#;
+        assert!(parse_toast_payload(entity_xml, "Cats & Dogs & Kids\n5 < 10 > 1").is_some());
 
         let huge = "<toast>".to_owned() + &"a".repeat(MAX_TOAST_XML_BYTES + 1) + "</toast>";
         assert!(parse_toast_payload(&huge, "a").is_none());

@@ -12,7 +12,7 @@ use windows::Foundation::TypedEventHandler;
 use windows::UI::Notifications::Management::{
     UserNotificationListener, UserNotificationListenerAccessStatus,
 };
-use windows::UI::Notifications::NotificationKinds;
+use windows::UI::Notifications::{KnownNotificationBindings, NotificationKinds};
 use windows::Win32::Foundation::APPMODEL_ERROR_NO_PACKAGE;
 use windows::Win32::Storage::Packaging::Appx::GetCurrentPackageFamilyName;
 
@@ -185,12 +185,39 @@ impl NotificationBackend for WinRtNotificationBackend {
                             .unwrap_or_default();
                     }
                 }
+                let mut title = String::new();
+                let mut body = String::new();
+                if let Ok(notif) = notice.Notification()
+                    && let Ok(visual) = notif.Visual()
+                    && let Ok(template) = KnownNotificationBindings::ToastGeneric()
+                    && let Ok(binding) = visual.GetBinding(&template)
+                    && let Ok(texts) = binding.GetTextElements()
+                    && let Ok(tcount) = texts.Size()
+                {
+                    for idx in 0..tcount {
+                        let Ok(elem) = texts.GetAt(idx) else {
+                            continue;
+                        };
+                        let Ok(line_h) = elem.Text() else {
+                            continue;
+                        };
+                        let line = line_h.to_string_lossy();
+                        if idx == 0 {
+                            title = line;
+                        } else {
+                            if !body.is_empty() {
+                                body.push('\n');
+                            }
+                            body.push_str(&line);
+                        }
+                    }
+                }
                 items.push(NotificationItem {
                     id,
                     app_id,
                     app_name,
-                    title: String::new(),
-                    body: String::new(),
+                    title,
+                    body,
                     created_ticks,
                     rich_buds: false,
                 });

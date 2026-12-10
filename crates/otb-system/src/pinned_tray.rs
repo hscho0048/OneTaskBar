@@ -32,6 +32,7 @@ pub fn is_pinned_tray_peer(automation_id: &str, class_name: &str, allow_classic:
 #[derive(Debug)]
 pub struct TrayMonitor {
     host_visible: bool,
+    immediate: bool,
     dirty_since: Option<Instant>,
     last_scan: Option<Instant>,
     debounce: Duration,
@@ -42,6 +43,7 @@ impl Default for TrayMonitor {
     fn default() -> Self {
         Self {
             host_visible: false,
+            immediate: false,
             dirty_since: None,
             last_scan: None,
             debounce: DEFAULT_DEBOUNCE,
@@ -53,8 +55,9 @@ impl Default for TrayMonitor {
 impl TrayMonitor {
     pub fn set_host_visible(&mut self, visible: bool, now: Instant) {
         if visible && !self.host_visible {
-            // Reveal after hiding must refresh promptly (`PinnedTray.cpp:142`).
-            self.dirty_since = Some(now - self.debounce);
+            // Reveal after hiding must refresh promptly without `Instant` underflow (`PinnedTray.cpp:142`).
+            self.immediate = true;
+            self.dirty_since = Some(now.checked_sub(self.debounce).unwrap_or(now));
         }
         self.host_visible = visible;
     }
@@ -65,11 +68,14 @@ impl TrayMonitor {
         }
     }
 
-    /// Returns `true` only when visible AND either the debounce window elapsed after a UIA event
+    /// Returns `true` only when visible AND either reveal/debounce window elapsed after a UIA event
     /// or the 30s fallback safety interval expired (never wakes every 1s when idle/hidden).
     pub fn should_refresh(&self, now: Instant) -> bool {
         if !self.host_visible {
             return false;
+        }
+        if self.immediate {
+            return true;
         }
         if let Some(dirty_at) = self.dirty_since
             && now.saturating_duration_since(dirty_at) >= self.debounce
@@ -81,6 +87,7 @@ impl TrayMonitor {
     }
 
     pub fn mark_refreshed(&mut self, now: Instant) {
+        self.immediate = false;
         self.dirty_since = None;
         self.last_scan = Some(now);
     }

@@ -1,6 +1,8 @@
 //! Pure-Rust built-in Windows Settings, Control Panel, and MMC search catalog (`native/src/search/SettingsCatalog.cpp`).
 
-use crate::search_text::matches;
+use std::sync::OnceLock;
+
+use crate::search_text::{FoldedTarget, PreparedQuery, matches};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchSettingAction {
@@ -158,13 +160,28 @@ pub static SEARCH_SETTINGS: &[SearchSettingSpec] = &[
     console("고급 보안이 포함된 Windows 방화벽", "방화벽 인바운드 아웃바운드 규칙 firewall 제어판 control panel", "window", "wf.msc"),
 ];
 
+static PREFOLDED_SETTINGS: OnceLock<Vec<FoldedTarget>> = OnceLock::new();
+
+fn prefolded_targets() -> &'static [FoldedTarget] {
+    PREFOLDED_SETTINGS.get_or_init(|| {
+        SEARCH_SETTINGS
+            .iter()
+            .map(|spec| FoldedTarget::from_text(&format!("{} {}", spec.name, spec.keywords)))
+            .collect()
+    })
+}
+
 pub fn match_settings(query: &str, limit: usize) -> Vec<&'static SearchSettingSpec> {
-    if query.trim().is_empty() {
+    let prepared = PreparedQuery::new(query);
+    if prepared.is_empty() {
         return Vec::new();
     }
+    let targets = prefolded_targets();
     SEARCH_SETTINGS
         .iter()
-        .filter(|item| item.matches_query(query))
+        .zip(targets.iter())
+        .filter(|(_, target)| prepared.matches_target(target))
+        .map(|(spec, _)| spec)
         .take(limit)
         .collect()
 }

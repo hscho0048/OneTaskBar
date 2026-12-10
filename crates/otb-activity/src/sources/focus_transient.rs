@@ -47,8 +47,8 @@ impl FocusSessionState {
             seconds: rem,
             total: total_s,
             progress: (1.0 - rem / total_s).clamp(0.0, 1.0),
-            title: "집중 세션".to_owned(),
-            detail: format!("{clock} 남음"),
+            title: otb_i18n::t("집중 세션"),
+            detail: otb_i18n::t("%t 남음").replace("%t", &clock),
             key: "focus|active".to_owned(),
             ..ActivityItem::default()
         })
@@ -69,16 +69,16 @@ impl QuietState {
             return None;
         }
         let detail = if self.minutes_on >= 60 {
-            format!("{}시간째 켜짐", self.minutes_on / 60)
+            otb_i18n::t("%d시간째 켜짐").replace("%d", &(self.minutes_on / 60).to_string())
         } else if self.minutes_on > 0 {
-            format!("{}분째 켜짐", self.minutes_on)
+            otb_i18n::t("%d분째 켜짐").replace("%d", &self.minutes_on.to_string())
         } else {
-            "켜짐".to_owned()
+            otb_i18n::t("켜짐")
         };
         Some(ActivityItem {
             kind: ActivityKind::Quiet,
             seconds: (self.minutes_on * 60) as f64,
-            title: "방해 금지".to_owned(),
+            title: otb_i18n::t("방해 금지"),
             detail,
             key: "quiet|on".to_owned(),
             ..ActivityItem::default()

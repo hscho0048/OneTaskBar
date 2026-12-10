@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 otb-core = { path = "../otb-core" }
+otb-i18n = { path = "../otb-i18n" }
 otb-storage = { path = "../otb-storage" }
 otb-system = { path = "../otb-system" }
 otb-winrt = { path = "../otb-winrt" }
