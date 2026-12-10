@@ -1,0 +1,16 @@
+[package]
+name = "otb-helper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Elevated Named Pipe helper with SID DACL and PID/image-path verification"
+
+[[bin]]
+name = "OneTaskBarHelper"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+otb-core = { path = "../otb-core" }

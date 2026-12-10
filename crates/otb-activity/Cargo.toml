@@ -1,0 +1,14 @@
+[package]
+name = "otb-activity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Live activities, Windows Clock hive parser, and 7-module LiveSources coordinator"
+
+[lints]
+workspace = true
+
+[dependencies]
+otb-core = { path = "../otb-core" }
+otb-storage = { path = "../otb-storage" }
+otb-system = { path = "../otb-system" }

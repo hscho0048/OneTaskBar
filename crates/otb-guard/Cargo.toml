@@ -1,0 +1,13 @@
+[package]
+name = "otb-guard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Atomic window/appbar/OSD/toast/browser/flight leases and crash recovery"
+
+[lints]
+workspace = true
+
+[dependencies]
+otb-core = { path = "../otb-core" }
+otb-storage = { path = "../otb-storage" }

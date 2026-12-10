@@ -1,0 +1,21 @@
+[package]
+name = "otb-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Desktop widgets, catalog, editing, gallery, FullscreenMedia, MediaFlight"
+
+[lints]
+workspace = true
+
+[dependencies]
+otb-core = { path = "../otb-core" }
+otb-i18n = { path = "../otb-i18n" }
+otb-storage = { path = "../otb-storage" }
+otb-guard = { path = "../otb-guard" }
+otb-winrt = { path = "../otb-winrt" }
+otb-system = { path = "../otb-system" }
+otb-shell = { path = "../otb-shell" }
+otb-gfx = { path = "../otb-gfx" }
+otb-theme = { path = "../otb-theme" }
+otb-widgets = { path = "../otb-widgets" }

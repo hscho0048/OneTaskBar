@@ -107,8 +107,8 @@ int Dock::SideStatusHit(float dip) const {
         return kQuick;
     if (dip < extrasX)
         return kPower;
-    if (dip < clockX)
-        return kExtra + int((dip - extrasX) / 24);
+    if (dip < clockX && !extras.empty())
+        return kExtra + std::min(int((dip - extrasX) / 24), int(extras.size()) - 1);
     return kClock;
 }
 

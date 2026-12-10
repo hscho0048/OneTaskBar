@@ -1,0 +1,20 @@
+[package]
+name = "otb-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Atomic JSON/line persistence, cross-process RMW locking, and lossless C#/C++ data schemas"
+
+[lints]
+workspace = true
+
+[dependencies]
+otb-core = { path = "../otb-core" }
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+windows.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "otb-widgets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared UI controls (Text, TextField, GlassMenu, BatteryPill, PillSlider, TouchInput, OutsideClick)"
+
+[lints]
+workspace = true
+
+[dependencies]
+otb-core = { path = "../otb-core" }
+otb-i18n = { path = "../otb-i18n" }
+otb-gfx = { path = "../otb-gfx" }
+otb-theme = { path = "../otb-theme" }

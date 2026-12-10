@@ -1,0 +1,20 @@
+[package]
+name = "otb-dock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Always-on Dock (4-side + Dex), TopBar, PinnedTrayView, TrayPanel, WindowDrop, WindowPreview"
+
+[lints]
+workspace = true
+
+[dependencies]
+otb-core = { path = "../otb-core" }
+otb-i18n = { path = "../otb-i18n" }
+otb-storage = { path = "../otb-storage" }
+otb-guard = { path = "../otb-guard" }
+otb-system = { path = "../otb-system" }
+otb-shell = { path = "../otb-shell" }
+otb-gfx = { path = "../otb-gfx" }
+otb-theme = { path = "../otb-theme" }
+otb-widgets = { path = "../otb-widgets" }

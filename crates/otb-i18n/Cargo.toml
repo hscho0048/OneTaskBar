@@ -1,0 +1,20 @@
+[package]
+name = "otb-i18n"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Localization tables compiled with phf + Aho-Corasick phrase joining and Windows date formatting"
+
+[lints]
+workspace = true
+
+[dependencies]
+aho-corasick.workspace = true
+otb-core = { path = "../otb-core" }
+parking_lot.workspace = true
+phf.workspace = true
+windows.workspace = true
+
+[build-dependencies]
+phf_codegen.workspace = true
+serde_json.workspace = true

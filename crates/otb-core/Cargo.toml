@@ -1,0 +1,20 @@
+[package]
+name = "otb-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Layer 0 pure-Rust core: settings schema, errors, rotating tracing logger, shared math/color and UTF-16 helpers"
+
+[lints]
+workspace = true
+
+[dependencies]
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

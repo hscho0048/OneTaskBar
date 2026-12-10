@@ -1,0 +1,22 @@
+[package]
+name = "otb-launcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Launcher panels, StartMenu, AppDrawer, Search, QuickPanel, DetailPanel, Notice, NowBar, Overview"
+
+[lints]
+workspace = true
+
+[dependencies]
+otb-core = { path = "../otb-core" }
+otb-i18n = { path = "../otb-i18n" }
+otb-search = { path = "../otb-search" }
+otb-storage = { path = "../otb-storage" }
+otb-winrt = { path = "../otb-winrt" }
+otb-system = { path = "../otb-system" }
+otb-shell = { path = "../otb-shell" }
+otb-activity = { path = "../otb-activity" }
+otb-gfx = { path = "../otb-gfx" }
+otb-theme = { path = "../otb-theme" }
+otb-widgets = { path = "../otb-widgets" }

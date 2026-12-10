@@ -314,7 +314,7 @@ private:
     DockPress startPress;
     Tween startGrow;  // the whole start button grows to 1.09 under the pointer (220 ms, Smooth)
     int pressed = -1;
-    ButtonPress statusPress[10];  // tray, quick settings, battery, clock, up to four shortcuts, then 한/A and the show-desktop strip
+    ButtonPress statusPress[11];  // tray, quick settings, battery, clock, up to four shortcuts, 한/A, show-desktop strip, and media lead
     // The buttons before the apps (DockSearchButton, DockDesktopsButton) and where the apps start.
     bool searchButton = true, desktopsButton = true, behindDock = false;
     bool systemStart = false;  // NativeStartButton: the start piece shows Windows' mark and opens Windows Start

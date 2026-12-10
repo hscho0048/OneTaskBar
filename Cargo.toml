@@ -1,0 +1,70 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/otb-core",
+    "crates/otb-i18n",
+    "crates/otb-search",
+    "crates/otb-storage",
+    "crates/otb-guard",
+    "crates/otb-winrt",
+    "crates/otb-system",
+    "crates/otb-shell",
+    "crates/otb-activity",
+    "crates/otb-gfx",
+    "crates/otb-theme",
+    "crates/otb-widgets",
+    "crates/otb-dock",
+    "crates/otb-island",
+    "crates/otb-launcher",
+    "crates/otb-desktop",
+    "crates/otb-settings",
+    "crates/otb-app",
+    "crates/otb-guard-bin",
+    "crates/otb-helper",
+    "crates/otb-qa",
+]
+
+[workspace.package]
+version = "10.0.2"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+aho-corasick = "1.1"
+crossbeam-channel = "0.5"
+parking_lot = "0.12"
+phf = "0.11"
+phf_codegen = "0.11"
+quick-xml = "0.39"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+slotmap = "1.1"
+tempfile = "3"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Environment",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }
+windows-core = "0.62"
+zeroize = { version = "1.8", features = ["derive"] }
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+[profile.release]
+lto = true
+strip = "symbols"
+panic = "abort"
+codegen-units = 1
