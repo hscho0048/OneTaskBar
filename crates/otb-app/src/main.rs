@@ -447,6 +447,25 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     if let Some(list) = &mut catalog {
         list.refresh();
     }
+    // The desktop widgets (`DesktopWidgets`), when on: children of the desktop's icon view. What plays and the Wi-Fi
+    // are read only while a widget shows them.
+    let start_widgets = || {
+        let look = otb_theme::WindowsLook::read();
+        DataStore::from_env().load_settings().ok().and_then(|core| otb_desktop::widgets::DesktopWidgets::start(&core, settings.theme_style(look), look.apps_dark))
+    };
+    let mut widgets = start_widgets();
+    type WidgetFeeds = (
+        Option<otb_winrt::Subscription<otb_winrt::MediaState, otb_winrt::MediaCommand, otb_winrt::media_session::MediaWorkerDriver<otb_winrt::WinRtMediaBackend>>>,
+        Option<otb_winrt::Subscription<otb_system::wifi::WifiState, otb_system::WifiCommand, otb_system::wifi::WifiWorkerDriver<otb_system::Win32WifiBackend>>>,
+    );
+    let widget_feeds = |host: &Option<otb_desktop::widgets::DesktopWidgets>| -> WidgetFeeds {
+        let Some(host) = host else { return (None, None) };
+        (
+            host.wants_media().then(|| quick_services.media.as_ref().map(|m| m.subscribe_with_wake(Arc::clone(&control_wake)))).flatten(),
+            host.wants_wifi().then(|| quick_services.wifi.as_ref().map(|w| w.subscribe_with_wake(Arc::clone(&control_wake)))).flatten(),
+        )
+    };
+    let (mut widget_media, mut widget_wifi) = widget_feeds(&widgets);
     // The power menus act only in the real app (not under an isolated data folder).
     if std::env::var_os("ONETASKBAR_DATA_FOLDER").is_none() {
         otb_launcher::system_actions::allow();
@@ -846,6 +865,40 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                     }
                     // ponytail: the notification centre, tray panel and quick settings come with the next panels.
                     other => tracing::debug!(?other, "top bar action"),
+                }
+            }
+        }
+        // The desktop widgets: laid out again when the monitors or a wallpaper changed; fed what plays and the Wi-Fi;
+        // their keys done here.
+        if events & control::SHELL_CHANGED != 0 && widgets.as_ref().is_some_and(|w| w.outdated()) {
+            // The old windows and feeds go before the new ones come.
+            drop((widget_media.take(), widget_wifi.take(), widgets.take()));
+            widgets = start_widgets();
+            (widget_media, widget_wifi) = widget_feeds(&widgets);
+            tracing::info!("desktop widgets laid out again");
+        }
+        if let Some(host) = &mut widgets {
+            if events & control::TIME_CHANGED != 0 {
+                host.time_changed();
+            }
+            if let Some(state) = widget_media.as_ref().and_then(|s| s.receiver().try_iter().last()) {
+                host.set_media(state.active.then_some(otb_desktop::widgets::Media { title: state.title, artist: state.artist, playing: state.playing, app_id: state.app_id, cover: state.cover }));
+            }
+            if let Some(state) = widget_wifi.as_ref().and_then(|s| s.receiver().try_iter().last()) {
+                host.set_wifi(otb_desktop::tiles_extra::WifiView { present: state.available, connected: state.connected, name: state.ssid, quality: state.signal });
+            }
+            host.pump();
+            for action in host.take_actions() {
+                match action {
+                    otb_desktop::widgets::Action::Media(command) => {
+                        if let Some(media) = &quick_services.media {
+                            media.send(command);
+                        }
+                    }
+                    otb_desktop::widgets::Action::OpenSearch => intents_early.push(PanelIntent::Search(String::new())),
+                    otb_desktop::widgets::Action::OpenApp(app) => {
+                        otb_desktop::catalog::launch(&format!("app:{app}"));
+                    }
                 }
             }
         }

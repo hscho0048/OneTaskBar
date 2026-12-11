@@ -358,6 +358,8 @@ pub struct DesktopWidgets {
     actions: Vec<Action>,
     /// The cover hooks, held only while a widget sleeps.
     hooks: Vec<windows::Win32::UI::Accessibility::HWINEVENTHOOK>,
+    /// The monitors and their pictures when the widgets were laid out.
+    signature: String,
     /// Timer wake-ups handled (checks), and a check's stand-in for a covering window.
     wakes: u32,
     assume_covered: Option<bool>,
@@ -448,6 +450,7 @@ impl DesktopWidgets {
             worker: Worker::start(),
             actions: Vec::new(),
             hooks: Vec::new(),
+            signature: Self::signature(),
             wakes: 0,
             assume_covered: None,
         };
@@ -801,6 +804,20 @@ impl DesktopWidgets {
     pub fn assume_covered(&mut self, on: Option<bool>) {
         self.assume_covered = on;
         COVER_MAY_CHANGE.with(|c| c.set(true));
+    }
+
+    /// The monitors (place, work area, scale) and the picture on each, as one string.
+    pub fn signature() -> String {
+        crate::screens::read()
+            .iter()
+            .map(|s| format!("{}:{:?}:{:?}:{}:{}", s.id, s.bounds, s.work, s.scale, crate::wallpaper::identity(s.bounds)))
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+
+    /// The monitors or a wallpaper changed since the widgets were laid out (they start again).
+    pub fn outdated(&self) -> bool {
+        Self::signature() != self.signature
     }
 
     /// How many widgets sleep under a cover (checks).

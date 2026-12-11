@@ -71,6 +71,12 @@ fn file_for(monitor: RECT) -> (String, u32, DESKTOP_WALLPAPER_POSITION) {
 
 /// The picture of `monitor` (`Wallpaper::Read`); the background colour alone when there is no picture. The caller's
 /// thread must have COM.
+/// What the desktop shows on `monitor` (file, colour, position), to tell whether the picture changed.
+pub fn identity(monitor: RECT) -> String {
+    let (file, colour, position) = file_for(monitor);
+    format!("{file}|{colour}|{}", position.0)
+}
+
 pub fn read(monitor: RECT) -> Wallpaper {
     use windows::Win32::Graphics::Imaging::{
         CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
