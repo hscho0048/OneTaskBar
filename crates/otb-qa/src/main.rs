@@ -2,6 +2,7 @@
 
 mod dock_preview;
 mod guard_verify;
+mod widget_pictures;
 mod taskbar_mask_check;
 
 use std::path::{Path, PathBuf};
@@ -29,6 +30,7 @@ fn main() {
         Some("dock-preview") => std::process::exit(dock_preview::run(&args[2..])),
         Some("taskbar-mask-check") => std::process::exit(taskbar_mask_check::run(&args[2..])),
         Some("guard-verify") => std::process::exit(guard_verify::run(&args[2..])),
+        Some("widget-pictures") => std::process::exit(widget_pictures::run(&args[2..])),
         Some("phase1-samples") => {
             let mut out_dir = PathBuf::from(".qa-data/phase1");
             let mut idx = 2;

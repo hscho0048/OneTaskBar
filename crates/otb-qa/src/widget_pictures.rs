@@ -1,0 +1,50 @@
+//! `otb-qa widget-pictures FOLDER`: every widget kind at its first size on the glass card over this PC's wallpaper,
+//! saved as FOLDER/widget-<kind>.png (2x). Reads the wallpaper; changes nothing.
+
+use otb_desktop::card::{Backdrop, CardLook};
+use otb_desktop::host::Canvas;
+use otb_desktop::picture::{Kit, Look, paint, save_png};
+use otb_desktop::scheme::TileScheme;
+use otb_desktop::tiles::WidgetTile;
+
+pub fn run(args: &[String]) -> i32 {
+    let Some(folder) = args.first().map(std::path::PathBuf::from) else {
+        eprintln!("usage: otb-qa widget-pictures FOLDER");
+        return 2;
+    };
+    let _ = std::fs::create_dir_all(&folder);
+    // SAFETY: COM for this thread.
+    let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
+    let Some(screen) = otb_desktop::screens::read().into_iter().next() else { return 1 };
+    let wallpaper = otb_desktop::wallpaper::read(screen.bounds);
+    let tint = TileScheme::tinted(wallpaper.average);
+    let Ok(mut kit) = Kit::new() else { return 1 };
+    let scale = 2.0f32;
+    let mut saved = 0;
+    for kind in otb_desktop::catalog::KINDS {
+        let Some((columns, rows)) = otb_desktop::catalog::span(kind.spans[0]) else { continue };
+        let mut tile = WidgetTile::new(kind.key, columns, rows);
+        let (w, h) = (tile.width() * 0.72, tile.height() * 0.72);
+        let Ok(mut canvas) = Canvas::new(&kit.factory, (w * scale) as i32, (h * scale) as i32, scale) else { continue };
+        let back = canvas.bitmap(&wallpaper.pixels, wallpaper.width, wallpaper.height).ok();
+        let look = Look {
+            card: CardLook { glass: true, opacity: 1.0, blur: 26.0, outline: false, dark: false },
+            tint,
+            colours: None,
+            bare: false,
+            dark_theme: false,
+            backdrop: back.as_ref().map(|bitmap| Backdrop { bitmap, offset_x: -200.0, offset_y: -200.0 }),
+        };
+        // SAFETY: plain clock read.
+        let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        if let Err(e) = paint(&mut kit, &mut canvas, &mut tile, look, scale, &now) {
+            eprintln!("{}: {e}", kind.key);
+            continue;
+        }
+        if save_png(&folder.join(format!("widget-{}.png", kind.key)), canvas.pixels(), canvas.width as u32, canvas.height as u32).is_ok() {
+            saved += 1;
+        }
+    }
+    println!("widget pictures saved: {saved}");
+    0
+}

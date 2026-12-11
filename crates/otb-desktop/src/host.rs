@@ -114,6 +114,15 @@ impl Canvas {
         drawn.and(ended)
     }
 
+    /// A bitmap on this canvas's target from premultiplied BGRA pixels (the wallpaper piece behind the widget).
+    pub fn bitmap(&self, pixels: &[u8], width: u32, height: u32) -> WinResult<windows::Win32::Graphics::Direct2D::ID2D1Bitmap> {
+        use windows::Win32::Graphics::Direct2D::D2D1_BITMAP_PROPERTIES;
+        let props = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0 };
+        let target: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget = &self.target;
+        // SAFETY: the pixels hold height rows of width x 4 bytes.
+        unsafe { target.CreateBitmap(windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U { width, height }, Some(pixels.as_ptr().cast()), width * 4, &props) }
+    }
+
     /// Hands the pixels to `window` at screen pixel `at` (alpha blended, `opacity` 0..1).
     pub fn present(&self, window: HWND, at: POINT, opacity: f32) -> WinResult<()> {
         let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: (opacity.clamp(0.0, 1.0) * 255.0) as u8, AlphaFormat: AC_SRC_ALPHA as u8 };
