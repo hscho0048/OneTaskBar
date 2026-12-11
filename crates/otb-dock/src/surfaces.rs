@@ -221,6 +221,12 @@ impl DockSurfaces {
 
     /// Redraws one piece where it is (motion frames, new values, arrived icons).
     pub fn repaint(&mut self, comp: &WinComp, device: &GraphicsDevice, piece: Piece, layout: &DockLayout, scene: &DockScene<'_>) -> WinResult<()> {
+        self.repaint_part(comp, device, piece, layout, scene, false)
+    }
+
+    /// `repaint`, or with `clock_only` just the status piece's clock strip (the rest of the piece kept): a ticking
+    /// clock no longer draws the plate, the tray and the pills again every second.
+    pub fn repaint_part(&mut self, comp: &WinComp, device: &GraphicsDevice, piece: Piece, layout: &DockLayout, scene: &DockScene<'_>, clock_only: bool) -> WinResult<()> {
         let bounds = self.bounds[index(piece)];
         let shape = self.shape(piece);
         let dex = self.dex;
@@ -233,7 +239,7 @@ impl DockSurfaces {
             Piece::Apps => apps,
             Piece::Status => status,
         };
-        surface.draw(comp, |ctx| {
+        let paint = |ctx: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext| {
             // SAFETY: valid device context scaled to DIPs by `Surface::draw`.
             unsafe { ctx.Clear(Some(&to_d2d_color(Color::from_rgba8(0, 0, 0, 0)))) };
             let mut dc = DrawCtx { ctx, factory, geom_cache, paint_cache, generation };
@@ -250,7 +256,14 @@ impl DockSurfaces {
                     tray.draw(&mut dc, write, formats, crate::paint::ink(scene.dark_ink[2], 1.0))
                 }),
             };
-        })
+        };
+        if clock_only && piece == Piece::Status {
+            // The strip along the row the clock takes, across the whole piece (a vertical dock runs down).
+            let (from, to) = (layout.clock_x - 2.0, layout.clock_x + layout.clock_width + 2.0);
+            let part = if layout.vertical { (0.0, from, bounds.width(), to) } else { (from, 0.0, to, bounds.height()) };
+            return surface.draw_part(comp, part, paint);
+        }
+        surface.draw(comp, paint)
     }
 
     /// Shows the dragged app's icon centred on `at` (screen pixels), 42 DIPs with the icon at 30 (`DragStart`).

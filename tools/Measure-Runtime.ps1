@@ -5,12 +5,15 @@ param(
     [string]$Report,
     [switch]$IsolatedFixture,
     [switch]$Native,
+    # The Rust build: OneTaskBarNative.exe with its guard OneTaskBarGuard.exe beside it (a child process); VRAM sampled too.
+    [switch]$Rust,
     [string]$Scenario = ''
 )
 $ErrorActionPreference='Stop'
 $Executable=(Resolve-Path -LiteralPath $Executable).Path
 if(-not $DataDirectory){$DataDirectory=Join-Path (Split-Path -Parent (Split-Path -Parent $Executable)) 'Data'}
 if(-not $Report){$Report=Join-Path (Split-Path -Parent $PSScriptRoot) ('.qa-data\runtime-'+[Guid]::NewGuid().ToString('N')+'.json')}
+if ($Rust) { $Native = $true }
 $taskName = if ($Native) { 'OneTaskBarNative.exe' } else { 'OneTaskBar.exe' }
 $taskInfos = @(Get-CimInstance Win32_Process -Filter "Name='$taskName'" | Where-Object {$_.ExecutablePath -eq $Executable})
 $taskMainInfo = $taskInfos | Where-Object { -not $Native -or $_.CommandLine -notmatch '(?:^|\s)--guard\s' } | Select-Object -First 1
@@ -18,8 +21,10 @@ if(-not $taskMainInfo){throw 'The specified app is not running'}
 $taskMain=Get-Process -Id $taskMainInfo.ProcessId
 $taskProcesses=@($taskMain)
 if ($Native) {
-    if ($IsolatedFixture -and $taskMainInfo.CommandLine -notmatch '(?:^|\s)--unpackaged(?:\s|$)') { throw 'Native fixtures must explicitly use unpackaged mode' }
-    $taskGuardInfo = $taskInfos | Where-Object { $_.ParentProcessId -eq $taskMainInfo.ProcessId -and $_.CommandLine -match "--guard $($taskMainInfo.ProcessId)(?:\s|$)" } | Select-Object -First 1
+    if ($IsolatedFixture -and -not $Rust -and $taskMainInfo.CommandLine -notmatch '(?:^|\s)--unpackaged(?:\s|$)') { throw 'Native fixtures must explicitly use unpackaged mode' }
+    $taskGuardInfo = if ($Rust) {
+        Get-CimInstance Win32_Process -Filter "Name='OneTaskBarGuard.exe'" | Where-Object { $_.ParentProcessId -eq $taskMainInfo.ProcessId } | Select-Object -First 1
+    } else { $taskInfos | Where-Object { $_.ParentProcessId -eq $taskMainInfo.ProcessId -and $_.CommandLine -match "--guard $($taskMainInfo.ProcessId)(?:\s|$)" } | Select-Object -First 1 }
     if (-not $taskGuardInfo) { throw 'Native recovery guard is not running' }
     $taskProcesses += Get-Process -Id $taskGuardInfo.ProcessId
     if (-not ('NativeRuntimeReader' -as [type])) {
@@ -45,6 +50,8 @@ public static class NativeRuntimeReader {
 $taskStarts=@($taskProcesses|ForEach-Object {$_.StartTime})
 $taskFilter=($taskProcesses|ForEach-Object {'IDProcess='+$_.Id}) -join ' OR '
 function Read-RuntimeState {
+    # The Rust build answers no state message; its own probes (otb-qa) say what is open.
+    if ($Rust) { return [pscustomobject]@{fixture='rust-shell'} }
     if ($Native) {
         $control = [NativeRuntimeReader]::FindWindow('OneTaskBar.Native.Control',[NullString]::Value)
         [uint32]$controlProcess = 0
@@ -80,7 +87,13 @@ while($taskTimer.Elapsed.TotalSeconds -lt $Seconds){
     $taskPrivate=($taskCounters|Measure-Object WorkingSetPrivate -Sum).Sum
     $taskWorking=($taskProcesses|Measure-Object WorkingSet64 -Sum).Sum
     $taskBytes=($taskProcesses|Measure-Object PrivateMemorySize64 -Sum).Sum
-    $taskSamples.Add([pscustomobject]@{seconds=[Math]::Round($taskTimer.Elapsed.TotalSeconds,2);totalWorkingSetMiB=[Math]::Round($taskWorking/1MB,2);privateWorkingSetMiB=[Math]::Round($taskPrivate/1MB,2);privateBytesMiB=[Math]::Round($taskBytes/1MB,2)})
+    # Dedicated GPU memory of the measured processes (the GPU Process Memory counters, by pid).
+    $taskVram = 0
+    if ($Rust) {
+        $taskGpu = @(Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory -ErrorAction SilentlyContinue)
+        foreach ($taskProcess in $taskProcesses) { $taskVram += ($taskGpu | Where-Object { $_.Name -like "pid_$($taskProcess.Id)_*" } | Measure-Object DedicatedUsage -Sum).Sum + ($taskGpu | Where-Object { $_.Name -like "pid_$($taskProcess.Id)_*" } | Measure-Object SharedUsage -Sum).Sum }
+    }
+    $taskSamples.Add([pscustomobject]@{seconds=[Math]::Round($taskTimer.Elapsed.TotalSeconds,2);totalWorkingSetMiB=[Math]::Round($taskWorking/1MB,2);privateWorkingSetMiB=[Math]::Round($taskPrivate/1MB,2);privateBytesMiB=[Math]::Round($taskBytes/1MB,2);dedicatedGpuMiB=[Math]::Round($taskVram/1MB,2)})
     $taskRemaining=$Seconds-$taskTimer.Elapsed.TotalSeconds
     if($taskRemaining -gt 0){Start-Sleep -Milliseconds ([int](1000*[Math]::Min(5,$taskRemaining)))}
 }
@@ -96,4 +109,4 @@ $taskResult.processes = @($taskProcesses | ForEach-Object { [ordered]@{id=$_.Id;
 $taskResult.sourceCommit = (& git -C (Split-Path -Parent $PSScriptRoot) rev-parse HEAD)
 New-Item -ItemType Directory -Path (Split-Path -Parent ([IO.Path]::GetFullPath($Report))) -Force | Out-Null
 $taskResult|ConvertTo-Json -Depth 5|Set-Content -LiteralPath $Report -Encoding utf8
-[pscustomobject]@{version=$taskResult.version;cpuPercent=$taskResult.cpuPercent;cpuOneCorePercent=$taskResult.cpuOneCorePercent;averageWorkingSetMiB=[Math]::Round(($taskSamples|Measure-Object totalWorkingSetMiB -Average).Average,2);averagePrivateWorkingSetMiB=[Math]::Round(($taskSamples|Measure-Object privateWorkingSetMiB -Average).Average,2);averagePrivateBytesMiB=[Math]::Round(($taskSamples|Measure-Object privateBytesMiB -Average).Average,2);report=[IO.Path]::GetFullPath($Report)}
+[pscustomobject]@{version=$taskResult.version;cpuPercent=$taskResult.cpuPercent;cpuOneCorePercent=$taskResult.cpuOneCorePercent;averageWorkingSetMiB=[Math]::Round(($taskSamples|Measure-Object totalWorkingSetMiB -Average).Average,2);averagePrivateWorkingSetMiB=[Math]::Round(($taskSamples|Measure-Object privateWorkingSetMiB -Average).Average,2);averagePrivateBytesMiB=[Math]::Round(($taskSamples|Measure-Object privateBytesMiB -Average).Average,2);averageDedicatedGpuMiB=[Math]::Round(($taskSamples|Measure-Object dedicatedGpuMiB -Average).Average,2);report=[IO.Path]::GetFullPath($Report)}

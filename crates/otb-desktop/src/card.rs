@@ -7,7 +7,7 @@ use otb_theme::DrawCtx;
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F, D2D1_GRADIENT_STOP};
 use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1GaussianBlur, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_ROUNDED_RECT, ID2D1Bitmap, ID2D1Brush,
+    ID2D1Bitmap, ID2D1Brush,
 };
 use windows::core::{Interface, Result as WinResult};
 use windows_numerics::{Matrix3x2, Vector2};
@@ -60,7 +60,9 @@ fn linear(dc: &DrawCtx<'_>, stops: &[(f32, Color)], from: (f32, f32), to: (f32, 
 pub fn gradient_card(dc: &mut DrawCtx<'_>, r: Rect, radius: f32, top: u32, bottom: u32) -> WinResult<()> {
     let brush = linear(dc, &[(0.0, crate::catalog::rgb(top, 1.0)), (1.0, crate::catalog::rgb(bottom, 1.0))], (r.left, r.top), (r.right, r.bottom))?;
     // SAFETY: a fill on the live context.
-    unsafe { dc.ctx.FillRoundedRectangle(&rounded(r, radius), &brush) };
+    let shape = g2(dc, r, radius)?;
+    // SAFETY: a fill on the live context.
+    unsafe { dc.ctx.FillGeometry(&shape, &brush, None) };
     Ok(())
 }
 
@@ -82,8 +84,9 @@ fn rect(r: Rect) -> D2D_RECT_F {
     D2D_RECT_F { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
 }
 
-fn rounded(r: Rect, radius: f32) -> D2D1_ROUNDED_RECT {
-    D2D1_ROUNDED_RECT { rect: rect(r), radiusX: radius, radiusY: radius }
+/// The card's outline: continuous (G2) corners of `radius`, as every other card (§1.3), not a circular-arc rounded rect.
+fn g2(dc: &DrawCtx<'_>, r: Rect, radius: f32) -> WinResult<windows::Win32::Graphics::Direct2D::ID2D1PathGeometry> {
+    otb_theme::build_contour(r, otb_theme::CornerShape::g2(radius)).to_d2d_geometry(dc.factory)
 }
 
 /// Draws the wallpaper piece `back` blurred by `blur` monitor pixels at 1x (26 for the glass) at `scale`, as the
@@ -150,10 +153,10 @@ pub fn draw(dc: &mut DrawCtx<'_>, (w, h): (f32, f32), radius: f32, look: &CardLo
         }
         // The 1 px rim, in a tone that shows on light and dark wallpapers alike when the outline is asked for.
         let rim_tone = if look.outline { if look.dark { argb(0x5C, 255, 255, 255) } else { argb(0x40, 0, 0, 0) } } else { argb(0x46, 255, 255, 255) };
-        let edge_rect = rounded(Rect::from_ltrb(0.5, 0.5, w - 0.5, h - 0.5), radius - 0.5);
+        let edge_rect = g2(dc, Rect::from_ltrb(0.5, 0.5, w - 0.5, h - 0.5), radius - 0.5)?;
         if !look.glass && !bare && look.outline {
             let edge = dc.paint_cache.brush(dc.ctx, dc.generation, rim_tone)?;
-            dc.ctx.DrawRoundedRectangle(&edge_rect, &edge, 1.0, None);
+            dc.ctx.DrawGeometry(&edge_rect, &edge, 1.0, None);
         }
         if look.glass && !bare {
             // `GlassOptics.Draw`: a shade at the foot, the sheen, the light-facing rim, the soft reflection.
@@ -170,11 +173,11 @@ pub fn draw(dc: &mut DrawCtx<'_>, (w, h): (f32, f32), radius: f32, look: &CardLo
                 (b.left + bw * 0.18, b.top),
                 (b.left + bw * 0.78, b.bottom),
             )?;
-            dc.ctx.DrawRoundedRectangle(&rounded(b, radius), &rim, 0.85, None);
+            dc.ctx.DrawGeometry(&g2(dc, b, radius)?, &rim, 0.85, None);
             let inner = Rect::from_ltrb(1.5, 1.5, w - 1.5, h - 1.5);
             pool(dc, inner, (inner.left + inner.width() * 0.3, inner.top + inner.height() * 0.12), inner.width() * 0.75, inner.height() * 0.8, argb(10, 255, 255, 255))?;
             let edge = dc.paint_cache.brush(dc.ctx, dc.generation, rim_tone)?;
-            dc.ctx.DrawRoundedRectangle(&edge_rect, &edge, 1.0, None);
+            dc.ctx.DrawGeometry(&edge_rect, &edge, 1.0, None);
         }
     }
     Ok(())

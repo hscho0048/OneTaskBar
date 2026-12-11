@@ -1,5 +1,5 @@
 //! `otb-qa widget-pictures FOLDER`: every widget kind at its first size on the glass card over this PC's wallpaper,
-//! saved as FOLDER/widget-<kind>.png (2x). Reads the wallpaper; changes nothing.
+//! saved as FOLDER/widget-<kind>.png (2x; `--scale 1` for 1x). Reads the wallpaper; changes nothing.
 
 use otb_desktop::card::{Backdrop, CardLook};
 use otb_desktop::host::Canvas;
@@ -19,7 +19,7 @@ pub fn run(args: &[String]) -> i32 {
     let wallpaper = otb_desktop::wallpaper::read(screen.bounds);
     let tint = TileScheme::tinted(wallpaper.average);
     let Ok(mut kit) = Kit::new() else { return 1 };
-    let scale = 2.0f32;
+    let scale = args.windows(2).find(|w| w[0] == "--scale").and_then(|w| w[1].parse::<f32>().ok()).unwrap_or(2.0);
     let mut saved = 0;
     for kind in otb_desktop::catalog::KINDS {
         let Some((columns, rows)) = otb_desktop::catalog::span(kind.spans[0]) else { continue };

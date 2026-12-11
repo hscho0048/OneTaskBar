@@ -1,5 +1,6 @@
 //! Dedicated integration tests, probes, and visual QA runner (excluded from production).
 
+mod captures;
 mod dock_preview;
 mod flight_check;
 mod guard_verify;
@@ -29,6 +30,7 @@ const SHEET_HEIGHT: u32 = 640;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
+        Some("captures") => std::process::exit(captures::run(&args[2..])),
         Some("dock-preview") => std::process::exit(dock_preview::run(&args[2..])),
         Some("taskbar-mask-check") => std::process::exit(taskbar_mask_check::run(&args[2..])),
         Some("guard-verify") => std::process::exit(guard_verify::run(&args[2..])),

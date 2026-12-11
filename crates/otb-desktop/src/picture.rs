@@ -65,13 +65,14 @@ pub fn paint(kit: &mut Kit, canvas: &mut Canvas, tile: &mut WidgetTile, look: Lo
     let mut spots = Vec::new();
     let Kit { factory: _, write, formats, glyphs } = kit;
     canvas.draw(|dc| {
-        use windows::Win32::Graphics::Direct2D::{D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_ROUNDED_RECT};
+        use windows::Win32::Graphics::Direct2D::{D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1};
         use windows::core::Interface;
         // The card's shape clips everything drawn on it.
         let whole = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h };
         // SAFETY: a rounded clip pushed here and popped below on the same context.
         unsafe {
-            let shape = dc.factory.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT { rect: whole, radiusX: radius, radiusY: radius })?;
+            // Continuous (G2) corners, as the card itself.
+            let shape = otb_theme::build_contour(Rect::from_ltrb(0.0, 0.0, w, h), otb_theme::CornerShape::g2(radius)).to_d2d_geometry(dc.factory)?;
             let params = D2D1_LAYER_PARAMETERS1 {
                 contentBounds: whole,
                 geometricMask: std::mem::ManuallyDrop::new(Some(shape.cast()?)),

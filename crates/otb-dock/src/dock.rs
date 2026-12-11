@@ -140,6 +140,8 @@ pub struct Dock {
     seconds: bool,
     visible: bool,
     clock_due: Option<Instant>,
+    /// Only the clock's digits changed since the last paint (its strip alone is drawn again).
+    clock_changed: bool,
     launching: HashMap<String, Instant>,
     dirty: [bool; 3],
     moving: [bool; 3],
@@ -243,6 +245,7 @@ impl Dock {
             seconds: false,
             visible: false,
             clock_due: None,
+            clock_changed: false,
             launching: HashMap::new(),
             dirty: [false; 3],
             moving: [false; 3],
@@ -521,10 +524,13 @@ impl Dock {
 
     fn refresh_clock(&mut self) {
         let (time, date) = clock_text(self.seconds);
-        if time != self.status.time || date != self.status.date {
-            self.status.time = time;
+        if date != self.status.date {
             self.status.date = date;
             self.dirty[2] = true;
+        }
+        if time != self.status.time {
+            self.status.time = time;
+            self.clock_changed = true;
         }
         self.clock_due = Some(Instant::now() + clock_wait(self.seconds));
     }
@@ -1011,7 +1017,8 @@ impl Dock {
         if self.visible {
             for piece in PIECES {
                 let i = slot(piece);
-                if self.moving[i] || self.dirty[i] {
+                let clock_only = piece == Piece::Status && self.clock_changed && !self.dirty[i] && !self.moving[i];
+                if self.moving[i] || self.dirty[i] || clock_only {
                     let scene = DockScene {
                         items: &self.items,
                         foreground: self.foreground,
@@ -1025,11 +1032,12 @@ impl Dock {
                     };
                     self.painted += 1;
                     // ponytail: a failed repaint keeps the last frame on screen; the next change paints again.
-                    let _ = self.surfaces.repaint(comp, device, piece, &self.layout, &scene);
+                    let _ = self.surfaces.repaint_part(comp, device, piece, &self.layout, &scene, clock_only);
                 }
             }
         }
         self.dirty = [false; 3];
+        self.clock_changed = false;
         self.animating()
     }
 

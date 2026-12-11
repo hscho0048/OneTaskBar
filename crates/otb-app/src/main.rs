@@ -71,19 +71,24 @@ fn run() -> i32 {
     }
     // `--open-panel widgets` (the desktop's right-click entry) and `--settings` ask the running app (`main.cpp:320-335`);
     // with none running, `--settings` starts it with its settings window open.
-    let open_widgets = args.windows(2).any(|w| w[0] == "--open-panel" && w[1] == "widgets");
+    // `--open-panel <name>` names any panel in `control::PANELS` (they toggle), for the measurements as well.
+    let panel = otb_shell::outside::word(&args, "--open-panel").and_then(|name| control::PANELS.iter().position(|p| *p == name));
     let open_settings = args.iter().any(|a| a == "--settings");
-    if open_widgets || open_settings {
+    if panel.is_some() || open_settings {
         // SAFETY: a lookup and a post to a window of the same name family.
         unsafe {
             if let Ok(control) = FindWindowW(&HSTRING::from(control_class_name()), None) {
                 let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(windows::Win32::UI::WindowsAndMessaging::ASFW_ANY);
-                let message = if open_widgets { control::WIDGETS_MESSAGE } else { control::SETTINGS_MESSAGE };
-                let _ = PostMessageW(Some(control), message, Default::default(), Default::default());
+                let (message, which) = match panel {
+                    Some(0) => (control::WIDGETS_MESSAGE, 0),
+                    Some(i) => (control::PANEL_MESSAGE, i),
+                    None => (control::SETTINGS_MESSAGE, 0),
+                };
+                let _ = PostMessageW(Some(control), message, windows::Win32::Foundation::WPARAM(which), Default::default());
                 return 0;
             }
         }
-        if open_widgets {
+        if panel.is_some() {
             return 0;
         }
     }
@@ -769,6 +774,22 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             // What the tray reader sees from this process (DPI aware), for the replace-mode check.
             tray_logged = true;
             tracing::info!(tray_icons = dock.tray_count(), replace = takeover.is_some(), "tray after start");
+        }
+        if events & control::OPEN_PANEL != 0 {
+            for which in control::take_panels() {
+                intents_early.push(match control::PANELS[which] {
+                    "quick" => PanelIntent::Quick,
+                    "notices" => PanelIntent::Notices,
+                    "start" => PanelIntent::Start,
+                    "apps" => PanelIntent::Drawer,
+                    "overview" => PanelIntent::Overview,
+                    "calendar" => PanelIntent::Calendar(dock.hwnd(otb_dock::surfaces::Piece::Status).0 as isize),
+                    "search" => PanelIntent::Search(String::new()),
+                    "fullscreen" => PanelIntent::Fullscreen,
+                    "icon-editor" => PanelIntent::IconEditor,
+                    _ => PanelIntent::Settings,
+                });
+            }
         }
         if events & control::OPEN_SETTINGS != 0 {
             intents_early.push(PanelIntent::Settings);

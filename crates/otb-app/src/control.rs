@@ -37,6 +37,12 @@ pub const OPEN_SETTINGS: u32 = 64;
 /// The messages another start posts for those (`AppControl::kWidgetsMessage` / `kSettingsMessage`).
 pub const WIDGETS_MESSAGE: u32 = WM_APP + 93;
 pub const SETTINGS_MESSAGE: u32 = WM_APP + 94;
+/// Another start named a panel (`--open-panel <name>`); wParam is its place in [`PANELS`].
+pub const PANEL_MESSAGE: u32 = WM_APP + 95;
+/// A panel was asked for by name.
+pub const OPEN_PANEL: u32 = 128;
+/// The panels `--open-panel` knows (each toggles: named again, it closes). "widgets" is the widget gallery.
+pub const PANELS: [&str; 11] = ["widgets", "quick", "notices", "start", "apps", "overview", "calendar", "search", "fullscreen", "settings", "icon-editor"];
 
 /// The appbar notice message (`ABN_FULLSCREENAPP` arrives through it).
 pub const APPBAR: u32 = WM_APP + 92;
@@ -48,6 +54,7 @@ thread_local! {
     /// The Alt+Tab keys the hook sent since the last look, in order: (command, value).
     static SWITCH: std::cell::RefCell<Vec<(usize, isize)>> = const { std::cell::RefCell::new(Vec::new()) };
     static TASKBAR_MESSAGE: Cell<u32> = const { Cell::new(0) };
+    static PANEL_NAMES: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The full-screen state reported since the last call, if any.
@@ -86,6 +93,11 @@ impl Drop for FullscreenWatch {
 
 /// What happened since the last call (bits above).
 /// The Alt+Tab keys since the last look (`CMD_SWITCH_*` and their values).
+/// The panels named since the last look, by their place in [`PANELS`].
+pub fn take_panels() -> Vec<usize> {
+    PANEL_NAMES.with(|p| std::mem::take(&mut *p.borrow_mut()))
+}
+
 pub fn take_switch() -> Vec<(usize, isize)> {
     SWITCH.with(|s| std::mem::take(&mut *s.borrow_mut()))
 }
@@ -141,6 +153,11 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
         }
         SETTINGS_MESSAGE => {
             note(OPEN_SETTINGS);
+            return LRESULT(0);
+        }
+        PANEL_MESSAGE if wparam.0 < PANELS.len() => {
+            PANEL_NAMES.with(|p| p.borrow_mut().push(wparam.0));
+            note(OPEN_PANEL);
             return LRESULT(0);
         }
         APPBAR if wparam.0 as u32 == ABN_FULLSCREENAPP => {

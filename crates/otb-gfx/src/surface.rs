@@ -718,6 +718,27 @@ impl Surface {
         paint_layer(&backing.content, pixel_width, scale, draw)
     }
 
+    /// Draws only `part` (DIPs) of the content again, the rest kept as it was (a clock's digits): DComp updates that
+    /// rectangle alone and `draw` is clipped to it. A part outside the surface draws nothing.
+    pub fn draw_part(&mut self, comp: &WinComp, part: (f32, f32, f32, f32), draw: impl FnOnce(&ID2D1DeviceContext)) -> WinResult<()> {
+        self.ensure_backing(comp)?;
+        let scale = self.owner.borrow().scale;
+        let (pixel_width, pixel_height) = (self.pixel_width, self.pixel_height);
+        let Some(backing) = self.backing.as_ref() else {
+            return Ok(());
+        };
+        let pixels = RECT {
+            left: ((part.0 * scale).floor() as i32).clamp(0, pixel_width),
+            top: ((part.1 * scale).floor() as i32).clamp(0, pixel_height),
+            right: ((part.2 * scale).ceil() as i32).clamp(0, pixel_width),
+            bottom: ((part.3 * scale).ceil() as i32).clamp(0, pixel_height),
+        };
+        if pixels.right <= pixels.left || pixels.bottom <= pixels.top {
+            return Ok(());
+        }
+        paint_region(&backing.content, Some(pixels), scale, draw)
+    }
+
     /// Updates backdrop blur/saturation and draws into the intermediate `plate` layer (`Surface.cpp:262-265`).
     pub fn draw_plate(
         &mut self,
@@ -974,21 +995,36 @@ fn paint_layer(
     if pixel_width <= 0 {
         return Ok(());
     }
+    paint_region(layer, None, scale, draw)
+}
+
+/// `BeginDraw` over the whole layer, or only `part` (surface pixels, the rest kept): DIP drawing, cleared first,
+/// clipped to the part.
+fn paint_region(layer: &Layer, part: Option<RECT>, scale: f32, draw: impl FnOnce(&ID2D1DeviceContext)) -> WinResult<()> {
     let interop: ICompositionDrawingSurfaceInterop = layer.surface.cast()?;
     let mut offset = POINT::default();
-    // SAFETY: `BeginDraw` returns an `ID2D1DeviceContext` and atlas `offset`; `EndDraw` is always called.
-    let context: ID2D1DeviceContext = unsafe { interop.BeginDraw(None, &mut offset)? };
+    // SAFETY: `BeginDraw` returns an `ID2D1DeviceContext` and atlas `offset` (of the part's corner); `EndDraw` is
+    // always called.
+    let context: ID2D1DeviceContext = unsafe { interop.BeginDraw(part.as_ref().map(|r| r as *const RECT), &mut offset)? };
+    let (left, top) = part.map_or((0, 0), |r| (r.left, r.top));
     let transform = Matrix3x2 {
         M11: scale,
         M12: 0.0,
         M21: 0.0,
         M22: scale,
-        M31: offset.x as f32,
-        M32: offset.y as f32,
+        M31: (offset.x - left) as f32,
+        M32: (offset.y - top) as f32,
     };
-    // SAFETY: `context` is actively bracketed by `BeginDraw`/`EndDraw`.
+    // SAFETY: `context` is actively bracketed by `BeginDraw`/`EndDraw`; the clip is popped before `EndDraw`.
     unsafe {
         context.SetTransform(&transform);
+        if let Some(r) = part {
+            let k = 1.0 / scale;
+            context.PushAxisAlignedClip(
+                &windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F { left: r.left as f32 * k, top: r.top as f32 * k, right: r.right as f32 * k, bottom: r.bottom as f32 * k },
+                windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED,
+            );
+        }
         context.Clear(Some(&D2D1_COLOR_F {
             r: 0.0,
             g: 0.0,
@@ -997,8 +1033,13 @@ fn paint_layer(
         }));
     }
     draw(&context);
-    // SAFETY: closes the `BeginDraw` bracket opened above.
-    unsafe { interop.EndDraw() }
+    // SAFETY: closes the clip and the `BeginDraw` bracket opened above.
+    unsafe {
+        if part.is_some() {
+            context.PopAxisAlignedClip();
+        }
+        interop.EndDraw()
+    }
 }
 
 /// Offscreen WIC render helper that executes `draw` at `(width * scale) x (height * scale)` and writes a PNG file.

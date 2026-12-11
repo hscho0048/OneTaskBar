@@ -347,7 +347,8 @@ impl<C: PanelContent> Panel<C> {
                 WM_LBUTTONUP => unsafe {
                     let _ = ReleaseCapture();
                 },
-                WM_MOUSEMOVE | WM_RBUTTONUP | WM_MOUSEWHEEL | WM_KEYDOWN | WM_CANCELMODE | CLOSE => {}
+                // WM_CLOSE (Alt+F4, the taskbar's "창 닫기" on an ordinary window) hides the panel: the window stays.
+                WM_MOUSEMOVE | WM_RBUTTONUP | WM_MOUSEWHEEL | WM_KEYDOWN | WM_CANCELMODE | CLOSE | windows::Win32::UI::WindowsAndMessaging::WM_CLOSE => {}
                 m if extra != 0 && m == extra => {}
                 // Activation goes on to the default handling after it is noted.
                 WM_ACTIVATE => {
@@ -774,7 +775,9 @@ impl<C: PanelContent> Panel<C> {
                         self.close();
                     }
                 }
-                WM_ACTIVATE if (w & 0xFFFF) as u32 == WA_INACTIVE && self.visible() => {
+                windows::Win32::UI::WindowsAndMessaging::WM_CLOSE => self.close(),
+                // Another window took the keyboard: a popup closes; an ordinary window (the settings) stays.
+                WM_ACTIVATE if (w & 0xFFFF) as u32 == WA_INACTIVE && self.visible() && self.content.closes_outside() => {
                     let mut pt = POINT::default();
                     // SAFETY: plain cursor read.
                     let _ = unsafe { GetCursorPos(&mut pt) };
@@ -1319,6 +1322,28 @@ impl Painter<'_, '_> {
         out
     }
 }
+
+/// `content` drawn off screen at `scale` into a PNG (the 1x / 2x captures, `otb-qa captures`): its plate (the glass
+/// tint and rim, without the live backdrop blur only composition has) under what it draws, `radius` its corners. It is
+/// loaded first, as a panel does when it opens.
+pub fn render_offscreen<C: PanelContent>(device: &GraphicsDevice, content: &mut C, look: ThemeStyle, radius: f32, scale: f32, path: &std::path::Path) -> WinResult<()> {
+    content.load();
+    let (w, h) = content.preferred();
+    let (factory, generation, write) = (device.d2d_factory(), device.generation(), device.write_factory());
+    let (mut geom_cache, mut paint_cache) = (GeometryCache::new(64), PaintCache::new(16, 8));
+    let (mut formats, mut glyphs) = (TextFormatCache::new(write), GlyphPathCache::new(64));
+    let (mut spots, presses) = (Vec::new(), HashMap::new());
+    let mut result = Ok(());
+    otb_gfx::render_offscreen_to_png(device, w.ceil() as u32, h.ceil() as u32, scale, path, |ctx| {
+        let mut dc = DrawCtx { ctx, factory, geom_cache: &mut geom_cache, paint_cache: &mut paint_cache, generation };
+        let shape = Rect::from_ltrb(0.0, 0.0, w, h);
+        let _ = draw_glass_plate(&mut dc, look, shape, CornerShape::g2(radius), true);
+        let mut p = Painter::new(dc, look, (w, h), write, &mut formats, &mut glyphs, &mut spots, &presses);
+        result = content.content(&mut p);
+    })?;
+    result
+}
+
 
 #[cfg(test)]
 mod tests {
