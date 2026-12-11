@@ -333,7 +333,7 @@ mod tests {
     fn boxes_sit_on_the_work_area_bottom_and_scale_with_dpi() {
         let inputs = DockInputs {
             screen_width: 1440.0,
-            vertical: false,
+            edge: Edge::Bottom,
             edge_gap: 12.0,
             start_gap: 12.0,
             search_button: true,
@@ -370,7 +370,7 @@ mod tests {
         let m3 = DockMetrics { edge: Edge::Top, ..m };
         assert_eq!(DockSurfaces::boxes(&layout, &m3, 1.0)[1].1.top, 12);
         // On a side: 12 from the edge (inside the work area), pieces down the height at the side layout's places.
-        let side = DockLayout::compute(&DockInputs { screen_width: 960.0, vertical: true, ..inputs }, |_, _| 0.0);
+        let side = DockLayout::compute(&DockInputs { screen_width: 960.0, edge: Edge::Left, ..inputs }, |_, _| 0.0);
         let work_left = RECT { left: 160, ..work };
         let left = DockSurfaces::boxes(&side, &DockMetrics { edge: Edge::Left, work: work_left, ..m }, 1.0);
         assert_eq!((left[1].1.left, left[1].1.right - left[1].1.left), (160 + 12, 44));

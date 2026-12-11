@@ -348,6 +348,17 @@ pub fn draw_start(dc: &mut DrawCtx<'_>, scene: &DockScene<'_>) -> WinResult<()> 
     Ok(())
 }
 
+/// A point on the apps pill by (along, across) the row: on a vertical dock the row runs down and the across axis is
+/// mirrored (`Dock::AppPoint`); icons themselves stay upright.
+fn at(layout: &DockLayout, along: f32, across: f32) -> Point {
+    if layout.vertical { Point::new(HEIGHT - across, along) } else { Point::new(along, across) }
+}
+
+/// A rectangle given along/across the row, on the pill (`Dock::AppRect`).
+fn span(layout: &DockLayout, r: D2D_RECT_F) -> D2D_RECT_F {
+    if layout.vertical { rect(HEIGHT - r.bottom, r.left, HEIGHT - r.top, r.right) } else { r }
+}
+
 /// The apps row on its plate (`Dock::DrawApps`; drag slides, badges, progress and attention come later). `scale` is the surface's DPI scale for icon decoding.
 pub fn draw_apps(dc: &mut DrawCtx<'_>, layout: &DockLayout, scene: &DockScene<'_>, icons: &mut DockIcons, scale: f32) -> WinResult<()> {
     let ctx = dc.ctx;
@@ -360,7 +371,7 @@ pub fn draw_apps(dc: &mut DrawCtx<'_>, layout: &DockLayout, scene: &DockScene<'_
     if layout.search_button {
         let (cell, fade, grow, lift) = key_motion(ItemHit::Search);
         let as_brush: ID2D1Brush = dc.paint_cache.brush(ctx, dc.generation, ink(dark, fade))?.cast()?;
-        in_glyph_space(dc.ctx, Point::new(SEARCH_X + SEARCH_WIDTH / 2.0, middle + lift * cell), 22.0 * cell * grow, || {
+        in_glyph_space(dc.ctx, at(layout, SEARCH_X + SEARCH_WIDTH / 2.0, middle + lift * cell), 22.0 * cell * grow, || {
             // SAFETY: strokes on the live context.
             unsafe {
                 ctx.DrawEllipse(&ellipse(10.3, 10.3, 6.8), &as_brush, 1.9, Some(&stroke));
@@ -377,7 +388,7 @@ pub fn draw_apps(dc: &mut DrawCtx<'_>, layout: &DockLayout, scene: &DockScene<'_
     if layout.desktops_button {
         let (cell, fade, grow, lift) = key_motion(ItemHit::Desktops);
         let as_brush: ID2D1Brush = dc.paint_cache.brush(ctx, dc.generation, ink(dark, fade))?.cast()?;
-        in_glyph_space(dc.ctx, Point::new(layout.desktops_x + SEARCH_WIDTH / 2.0, middle + lift * cell), 22.0 * cell * grow, || {
+        in_glyph_space(dc.ctx, at(layout, layout.desktops_x + SEARCH_WIDTH / 2.0, middle + lift * cell), 22.0 * cell * grow, || {
             // SAFETY: strokes on the live context.
             unsafe {
                 ctx.DrawRoundedRectangle(&rounded(rect(7.0, 3.0, 22.0, 21.0), 3.0), &as_brush, 1.8, None);
@@ -390,7 +401,7 @@ pub fn draw_apps(dc: &mut DrawCtx<'_>, layout: &DockLayout, scene: &DockScene<'_
     if pinned > 0 && pinned < shown.len() {
         let divider = layout.apps_first + APP_PITCH * pinned as f32 + DIVIDER_GAP;
         // SAFETY: fill on the live context.
-        unsafe { ctx.FillRoundedRectangle(&rounded(rect(divider, 10.0, divider + 1.0, 34.0), 0.5), &as_brush) };
+        unsafe { ctx.FillRoundedRectangle(&rounded(span(layout, rect(divider, 10.0, divider + 1.0, 34.0)), 0.5), &as_brush) };
     }
     let pixels = (ICON * HOVER_SCALE * scale + 0.5) as u32;
     for (i, item) in shown.iter().enumerate() {
@@ -403,7 +414,7 @@ pub fn draw_apps(dc: &mut DrawCtx<'_>, layout: &DockLayout, scene: &DockScene<'_
         let fade = if dragged { fade * 0.28 } else { fade };
         let size = ICON * cell * grow;
         let mid = 22.0 + (20.0 + lift - 22.0) * cell;
-        let place = rect(centre - size / 2.0, mid - size / 2.0, centre + size / 2.0, mid + size / 2.0);
+        let place = span(layout, rect(centre - size / 2.0, mid - size / 2.0, centre + size / 2.0, mid + size / 2.0));
         if let Some(bitmap) = icons.bitmap(dc, item, pixels) {
             // SAFETY: draw on the live context.
             unsafe { ctx.DrawBitmap(&bitmap, Some(&place), fade, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) };
@@ -420,7 +431,7 @@ pub fn draw_apps(dc: &mut DrawCtx<'_>, layout: &DockLayout, scene: &DockScene<'_
             let front = item.windows.contains(&scene.foreground);
             let (width, dot_y, half) = ((if front { 12.0 } else { 4.0 }) * cell, 22.0 + 17.0 * cell, 2.0 * cell);
             let dot = dc.paint_cache.brush(ctx, dc.generation, ink(dark, (if front { 1.0 } else { 0.55 }) * fade))?;
-            let r = rect(centre - width / 2.0, dot_y - half, centre + width / 2.0, dot_y + half);
+            let r = span(layout, rect(centre - width / 2.0, dot_y - half, centre + width / 2.0, dot_y + half));
             // SAFETY: fill on the live context.
             unsafe { ctx.FillRoundedRectangle(&rounded(r, half), &dot) };
         }
@@ -431,7 +442,9 @@ pub fn draw_apps(dc: &mut DrawCtx<'_>, layout: &DockLayout, scene: &DockScene<'_
         let dots = dc.paint_cache.brush(ctx, dc.generation, ink(dark, fade))?;
         for d in [-1.0f32, 0.0, 1.0] {
             // SAFETY: fill on the live context.
-            unsafe { ctx.FillEllipse(&ellipse(layout.more_x + APP_PITCH / 2.0 + d * 7.0 * k, middle, 1.5 * k), &dots) };
+            let p = at(layout, layout.more_x + APP_PITCH / 2.0 + d * 7.0 * k, middle);
+            // SAFETY: fill on the live context.
+            unsafe { ctx.FillEllipse(&ellipse(p.x, p.y, 1.5 * k), &dots) };
         }
     }
     Ok(())

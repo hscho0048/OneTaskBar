@@ -128,7 +128,7 @@ fn inputs_from(settings: &DockSettings, screen_width: f32) -> DockInputs {
     let (battery, _) = otb_widgets::battery_pill::system_battery_level();
     DockInputs {
         screen_width,
-        vertical: false,
+        edge: otb_dock::layout::Edge::Bottom,
         edge_gap: settings.edge_gap,
         start_gap: settings.start_gap,
         search_button: settings.search_button,

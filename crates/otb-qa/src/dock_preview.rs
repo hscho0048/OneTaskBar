@@ -64,7 +64,14 @@ fn sample_tray() -> Vec<otb_system::PinnedTrayItem> {
 pub fn run(args: &[String]) -> i32 {
     let self_test = args.iter().any(|a| a == "--self-test");
     let auto_hide = args.iter().any(|a| a == "--auto-hide");
-    let seconds: u64 = args.iter().find_map(|s| s.parse().ok()).unwrap_or(if self_test { 3 } else { 5 });
+    // `--edge N`: DockEdge 0 left, 1 top, 2 right, 3 bottom (default).
+    let edge = args.iter().position(|a| a == "--edge").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).map_or(otb_dock::layout::Edge::Bottom, otb_dock::layout::Edge::from_setting);
+    let seconds: u64 = args
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i == 0 || args[i - 1] != "--edge")
+        .find_map(|(_, s)| s.parse().ok())
+        .unwrap_or(if self_test { 3 } else { 5 });
     // The shipped app is per-monitor DPI aware through its manifest; this tool opts in at run time.
     // SAFETY: process-wide setting made before any window exists.
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
@@ -90,8 +97,8 @@ pub fn run(args: &[String]) -> i32 {
         (monitor, info, x as f32 / 96.0)
     };
     let inputs = DockInputs {
-        screen_width: (info.rcMonitor.right - info.rcMonitor.left) as f32 / scale,
-        vertical: false,
+        screen_width: if edge.vertical() { (info.rcMonitor.bottom - info.rcMonitor.top) as f32 } else { (info.rcMonitor.right - info.rcMonitor.left) as f32 } / scale,
+        edge,
         edge_gap: 12.0,
         start_gap: 12.0,
         search_button: true,
@@ -109,7 +116,7 @@ pub fn run(args: &[String]) -> i32 {
         desktop_strip: false,
         extras: 0,
     };
-    let metrics = DockMetrics { monitor: info.rcMonitor, work: info.rcWork, replace: false, edge: otb_dock::layout::Edge::Bottom, spacing: 12.0 };
+    let metrics = DockMetrics { monitor: info.rcMonitor, work: info.rcWork, replace: false, edge, spacing: 12.0 };
     let mut dock = match Dock::new(&comp, ThemeStyle::default(), monitor, metrics, inputs, MotionStyle::default()) {
         Ok(d) => d,
         Err(e) => {

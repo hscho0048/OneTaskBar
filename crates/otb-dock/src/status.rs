@@ -17,7 +17,7 @@ use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TE
 use windows::core::{Interface, Result as WinResult};
 
 use crate::input::DockMotion;
-use crate::layout::{ClockMode, DockLayout, HEIGHT, StatusHit, TRAY_WIDTH, TRAY_X};
+use crate::layout::{ClockMode, DockLayout, Edge, HEIGHT, StatusHit, TRAY_WIDTH, TRAY_X};
 use crate::paint::{DockIcons, ellipse, in_glyph_space, ink, rect, rounded};
 
 const SEMIBOLD: u32 = 600;
@@ -117,13 +117,14 @@ fn formats<'a>(icons: &'a mut DockIcons, write: &IDWriteFactory) -> &'a mut Text
     icons.formats.get_or_insert_with(|| TextFormatCache::new(write))
 }
 
-fn draw_wifi(dc: &mut DrawCtx<'_>, icons: &mut DockIcons, write: &IDWriteFactory, at: Point, dark: bool, connected: bool, mark: WifiMark) -> WinResult<()> {
+fn draw_wifi(dc: &mut DrawCtx<'_>, icons: &mut DockIcons, write: &IDWriteFactory, at: (Point, f32), dark: bool, connected: bool, mark: WifiMark) -> WinResult<()> {
+    let (at, size) = at;
     let base = if connected { 1.0 } else { 0.55 };
     let badge = connected && (4..=7).contains(&mark.generation);
     let traffic = if connected { mark.traffic } else { -1 };
     let bars = if connected { mark.bars } else { 0 };
     let ctx = dc.ctx;
-    in_glyph_space(ctx, at, 22.0, || -> WinResult<()> {
+    in_glyph_space(ctx, at, size, || -> WinResult<()> {
         // Without a badge or arrows the fan sits 1.5 to the right, centred in its 22 box.
         let shift = if !badge && traffic < 0 { 1.5 } else { 0.0 };
         in_glyph_space(ctx, Point::new(12.0 + shift, 12.0), 24.0, || -> WinResult<()> {
@@ -150,9 +151,9 @@ fn draw_wifi(dc: &mut DrawCtx<'_>, icons: &mut DockIcons, write: &IDWriteFactory
     })
 }
 
-fn draw_volume(dc: &mut DrawCtx<'_>, icons: &mut DockIcons, at: Point, dark: bool, volume: i32, muted: bool) -> WinResult<()> {
+fn draw_volume(dc: &mut DrawCtx<'_>, icons: &mut DockIcons, at: (Point, f32), dark: bool, volume: i32, muted: bool) -> WinResult<()> {
     let colour = ink(dark, 1.0);
-    in_glyph_space(dc.ctx, at, 19.0, || -> WinResult<()> {
+    in_glyph_space(dc.ctx, at.0, at.1, || -> WinResult<()> {
         path(dc, icons, SPEAKER, colour, 0.0)?;
         path(dc, icons, SPEAKER, colour, 0.6)?;
         if muted || volume <= 0 {
@@ -166,14 +167,13 @@ fn draw_volume(dc: &mut DrawCtx<'_>, icons: &mut DockIcons, at: Point, dark: boo
     })
 }
 
-/// Runs `body` scaled about `(cx, 22)` and faded by a pressed or hovered status button (`Motion.Button`).
-fn part(ctx: &ID2D1DeviceContext, press: Option<&ButtonPress>, cx: f32, body: impl FnOnce() -> WinResult<()>) -> WinResult<()> {
+/// Runs `body` scaled about `centre` and faded by a pressed or hovered status button (`Motion.Button`).
+fn part(ctx: &ID2D1DeviceContext, press: Option<&ButtonPress>, centre: Point, body: impl FnOnce() -> WinResult<()>) -> WinResult<()> {
     let Some(press) = press.filter(|p| !p.at_rest()) else {
         return body();
     };
     let s = press.scale.value;
-    let cy = HEIGHT / 2.0;
-    let about = Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: cx * (1.0 - s), M32: cy * (1.0 - s) };
+    let about = Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: centre.x * (1.0 - s), M32: centre.y * (1.0 - s) };
     let params = D2D1_LAYER_PARAMETERS1 {
         contentBounds: rect(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY),
         geometricMask: std::mem::ManuallyDrop::new(None),
@@ -207,11 +207,14 @@ pub fn draw_status(
     motion: &DockMotion,
 ) -> WinResult<()> {
     icons.bind(dc.generation);
+    if layout.vertical {
+        return draw_side_status(dc, write, layout, scene, dark, icons, motion);
+    }
     let ctx = dc.ctx;
     let middle = HEIGHT / 2.0;
     let tray_x = TRAY_X + layout.lead;
     let tray_cx = tray_x + TRAY_WIDTH / 2.0;
-    part(ctx, motion.status_press(StatusHit::Tray), tray_cx, || {
+    part(ctx, motion.status_press(StatusHit::Tray), Point::new(tray_cx, middle), || {
         in_glyph_space(ctx, Point::new(tray_cx, middle), 15.0, || path(dc, icons, UP, ink(dark, 1.0), 1.8))
     })?;
     // ponytail: pinned tray pictures (`PinnedTrayView::Draw`) join with the tray capture wiring.
@@ -219,11 +222,11 @@ pub fn draw_status(
     // Quick settings: Wi-Fi 22 (margin 2 | 10) and volume 19 side by side, centred in their column.
     let quick_width = layout.input_x - layout.quick_x;
     let left = layout.quick_x + (quick_width - (2.0 + 22.0 + 10.0 + 19.0)) / 2.0;
-    part(ctx, motion.status_press(StatusHit::Quick), layout.quick_x + quick_width / 2.0, || {
+    part(ctx, motion.status_press(StatusHit::Quick), Point::new(layout.quick_x + quick_width / 2.0, middle), || {
         if let Some((connected, mark)) = scene.wifi {
-            draw_wifi(dc, icons, write, Point::new(left + 13.0, middle), dark, connected, mark)?;
+            draw_wifi(dc, icons, write, (Point::new(left + 13.0, middle), 22.0), dark, connected, mark)?;
         }
-        draw_volume(dc, icons, Point::new(left + 2.0 + 22.0 + 10.0 + 9.5, middle), dark, scene.volume, scene.muted)
+        draw_volume(dc, icons, (Point::new(left + 2.0 + 22.0 + 10.0 + 9.5, middle), 19.0), dark, scene.volume, scene.muted)
     })?;
 
     if layout.power_width > 0.0 {
@@ -231,14 +234,14 @@ pub fn draw_status(
         let half = if scene.battery.is_none() { 35.0 } else { 26.0 };
         let at = Rect::from_ltrb(cx - half, middle - 11.5, cx + half, middle + 11.5);
         let formats = icons.formats.get_or_insert_with(|| TextFormatCache::new(write));
-        part(ctx, motion.status_press(StatusHit::Power), cx, || draw_battery_pill(dc, write, formats, at, scene.battery, scene.charger, !dark, None, None))?;
+        part(ctx, motion.status_press(StatusHit::Power), Point::new(cx, middle), || draw_battery_pill(dc, write, formats, at, scene.battery, scene.charger, !dark, None, None))?;
     }
 
     if layout.input_width > 0.0 && !scene.input_label.is_empty() {
         let size = if scene.input_label.chars().count() > 1 { 10.5 } else { 13.0 };
         let format = formats(icons, write).message(write, size, SEMIBOLD, TextAlign::Center, false)?;
         let at = Rect::from_ltrb(layout.input_x, 0.0, layout.input_x + layout.input_width, HEIGHT);
-        part(ctx, motion.status_press(StatusHit::Input), layout.input_x + layout.input_width / 2.0, || {
+        part(ctx, motion.status_press(StatusHit::Input), Point::new(layout.input_x + layout.input_width / 2.0, middle), || {
             draw_text(ctx, dc.paint_cache, dc.generation, &scene.input_label, &format, at, ink(dark, 1.0))
         })?;
     }
@@ -246,14 +249,14 @@ pub fn draw_status(
     if layout.strip_width > 0.0 {
         let x = layout.clock_x + layout.clock_width + 3.0;
         let faint = dc.paint_cache.brush(dc.ctx, dc.generation, ink(dark, 0.35))?;
-        part(ctx, motion.status_press(StatusHit::DesktopStrip), x, || {
+        part(ctx, motion.status_press(StatusHit::DesktopStrip), Point::new(x, middle), || {
             // SAFETY: fill on the live context.
             unsafe { ctx.FillRectangle(&rect(x, middle - 10.0, x + 1.0, middle + 10.0), &faint) };
             Ok(())
         })?;
     }
 
-    part(ctx, motion.status_press(StatusHit::Clock), layout.clock_x + layout.clock_width / 2.0, || draw_clock(dc, write, layout, scene, dark, icons))?;
+    part(ctx, motion.status_press(StatusHit::Clock), Point::new(layout.clock_x + layout.clock_width / 2.0, middle), || draw_clock(dc, write, layout, scene, dark, icons))?;
 
     if scene.notices > 0 {
         let wide = scene.notices > 9;
@@ -269,25 +272,96 @@ pub fn draw_status(
     Ok(())
 }
 
+/// The status column of a vertical dock (`Dock::DrawSideStatus`): tray key turned toward the screen, Wi-Fi and volume
+/// side by side, a 40x18 battery pill, the clock stacked in small type ("tt / h:mm / MM-dd") and the badge.
+fn draw_side_status(dc: &mut DrawCtx<'_>, write: &IDWriteFactory, layout: &DockLayout, scene: &StatusScene, dark: bool, icons: &mut DockIcons, motion: &DockMotion) -> WinResult<()> {
+    let ctx = dc.ctx;
+    let centre = HEIGHT / 2.0;
+    part(ctx, motion.status_press(StatusHit::Tray), Point::new(centre, 13.0), || {
+        // The arrow points into the screen: right from the left edge, left from the right edge.
+        let turn = if layout.edge == Edge::Left { 90.0f32 } else { -90.0 }.to_radians();
+        let (sin, cos) = turn.sin_cos();
+        let (cx, cy) = (centre, 13.0);
+        let rotate = Matrix3x2 { M11: cos, M12: sin, M21: -sin, M22: cos, M31: cx - cx * cos + cy * sin, M32: cy - cx * sin - cy * cos };
+        let mut before = Matrix3x2::identity();
+        // SAFETY: the transform is restored on the same context before returning.
+        unsafe {
+            ctx.GetTransform(&mut before);
+            ctx.SetTransform(&(rotate * before));
+        }
+        let out = in_glyph_space(ctx, Point::new(cx, cy), 14.0, || path(dc, icons, UP, ink(dark, 1.0), 1.8));
+        // SAFETY: restores the transform saved above.
+        unsafe { ctx.SetTransform(&before) };
+        out
+    })?;
+    let quick = 41.0 + layout.pinned_tray;
+    part(ctx, motion.status_press(StatusHit::Quick), Point::new(centre, quick), || {
+        if let Some((connected, mark)) = scene.wifi {
+            draw_wifi(dc, icons, write, (Point::new(12.0, quick), 18.0), dark, connected, mark)?;
+        }
+        draw_volume(dc, icons, (Point::new(32.0, quick), 16.0), dark, scene.volume, scene.muted)
+    })?;
+    if layout.power_width > 0.0 {
+        let at = Rect::from_ltrb(2.0, layout.power_x + 2.0, 42.0, layout.power_x + 20.0);
+        let formats = icons.formats.get_or_insert_with(|| TextFormatCache::new(write));
+        part(ctx, motion.status_press(StatusHit::Power), Point::new(centre, layout.power_x + 11.0), || {
+            draw_battery_pill(dc, write, formats, at, scene.battery, scene.charger, !dark, None, None)
+        })?;
+    }
+    part(ctx, motion.status_press(StatusHit::Clock), Point::new(centre, layout.clock_x + layout.clock_width / 2.0), || draw_clock(dc, write, layout, scene, dark, icons))?;
+    if scene.notices > 0 {
+        let badge = Rect::from_ltrb(29.0, layout.clock_x, 43.0, layout.clock_x + 14.0);
+        let red = dc.paint_cache.brush(dc.ctx, dc.generation, Color::from_rgba8(0xEF, 0x4C, 0x4C, 255))?;
+        // SAFETY: fill on the live context.
+        unsafe { dc.ctx.FillRoundedRectangle(&rounded(rect(badge.left, badge.top, badge.right, badge.bottom), 7.0), &red) };
+        let count = if scene.notices > 9 { "9+".to_owned() } else { scene.notices.to_string() };
+        let format = formats(icons, write).message(write, 8.0, BOLD, TextAlign::Center, false)?;
+        draw_text(dc.ctx, dc.paint_cache, dc.generation, &count, &format, badge, Color::WHITE)?;
+    }
+    Ok(())
+}
+
+/// The side clock's text from the bottom clock's ("tt h:mm[:ss]", "yyyy-MM-dd"): "tt\nh:mm[:ss]" and "MM-dd"
+/// (`DockSides.cpp:181-183`).
+pub fn side_clock_text(mode: ClockMode, time: &str, date: &str) -> String {
+    let time = time.replacen(' ', "\n", 1);
+    let date = date.get(date.len().saturating_sub(5)..).unwrap_or(date);
+    match mode {
+        ClockMode::TimeOnly => time,
+        ClockMode::DateOnly => date.to_owned(),
+        ClockMode::Both => format!("{time}\n{date}"),
+    }
+}
+
 /// The clock's text layout and what it was built from; rebuilt only when one of them changes.
 pub(crate) struct ClockLayout {
     time: String,
     date: String,
     mode: ClockMode,
     width: f32,
+    /// Built for the side column's stacked clock.
+    vertical: bool,
     layout: IDWriteTextLayout,
 }
 
 impl ClockLayout {
-    fn matches(&self, scene: &StatusScene, width: f32) -> bool {
-        self.mode == scene.clock_mode && self.width == width && self.time == scene.time && self.date == scene.date
+    fn matches(&self, scene: &StatusScene, width: f32, vertical: bool) -> bool {
+        self.mode == scene.clock_mode && self.width == width && self.vertical == vertical && self.time == scene.time && self.date == scene.date
     }
 }
 
 /// Time 12.5 semibold over the date 10.5 normal, centred together; or one of them alone (`DockClockMode`).
 fn draw_clock(dc: &mut DrawCtx<'_>, write: &IDWriteFactory, layout: &DockLayout, scene: &StatusScene, dark: bool, icons: &mut DockIcons) -> WinResult<()> {
     let width = layout.clock_width;
-    if !icons.clock.as_ref().is_some_and(|c| c.matches(scene, width)) {
+    let vertical = layout.vertical;
+    if vertical && !icons.clock.as_ref().is_some_and(|c| c.matches(scene, width, true)) {
+        let wide: Vec<u16> = side_clock_text(scene.clock_mode, &scene.time, &scene.date).encode_utf16().collect();
+        let format = formats(icons, write).message(write, 8.5, 400, TextAlign::Center, false)?;
+        // SAFETY: DirectWrite layout over a local buffer.
+        let built = unsafe { write.CreateTextLayout(&wide, &format, 42.0, width)? };
+        icons.clock = Some(ClockLayout { time: scene.time.clone(), date: scene.date.clone(), mode: scene.clock_mode, width, vertical, layout: built });
+    }
+    if !icons.clock.as_ref().is_some_and(|c| c.matches(scene, width, vertical)) {
         let text = match scene.clock_mode {
             ClockMode::TimeOnly => scene.time.clone(),
             ClockMode::DateOnly => scene.date.clone(),
@@ -306,14 +380,15 @@ fn draw_clock(dc: &mut DrawCtx<'_>, write: &IDWriteFactory, layout: &DockLayout,
             }
             built
         };
-        icons.clock = Some(ClockLayout { time: scene.time.clone(), date: scene.date.clone(), mode: scene.clock_mode, width, layout: built });
+        icons.clock = Some(ClockLayout { time: scene.time.clone(), date: scene.date.clone(), mode: scene.clock_mode, width, vertical, layout: built });
     }
     let Some(clock) = &icons.clock else {
         return Ok(());
     };
     let brush = dc.paint_cache.brush(dc.ctx, dc.generation, ink(dark, 1.0))?;
+    let origin = if vertical { windows_numerics::Vector2 { X: 1.0, Y: layout.clock_x } } else { windows_numerics::Vector2 { X: layout.clock_x, Y: 0.0 } };
     // SAFETY: draws the cached layout on the live context.
-    unsafe { dc.ctx.DrawTextLayout(windows_numerics::Vector2 { X: layout.clock_x, Y: 0.0 }, &clock.layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE) };
+    unsafe { dc.ctx.DrawTextLayout(origin, &clock.layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE) };
     Ok(())
 }
 
@@ -328,5 +403,8 @@ mod tests {
         assert!(time.contains(':'), "{time}");
         assert_eq!(date.len(), 10, "{date}");
         assert!(clock_text(true).0.matches(':').count() == 2);
+        assert_eq!(side_clock_text(ClockMode::Both, "오후 3:07", "2026-12-11"), "오후\n3:07\n12-11");
+        assert_eq!(side_clock_text(ClockMode::TimeOnly, "PM 3:07:09", "2026-12-11"), "PM\n3:07:09");
+        assert_eq!(side_clock_text(ClockMode::DateOnly, "PM 3:07", "2026-12-11"), "12-11");
     }
 }

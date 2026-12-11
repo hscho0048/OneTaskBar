@@ -271,7 +271,7 @@ impl Dock {
 
     fn lay_out(&mut self) {
         let tray = &mut self.tray;
-        let vertical = self.inputs.vertical;
+        let vertical = self.inputs.edge.vertical();
         self.layout = DockLayout::compute(&self.inputs, |at, available| tray.layout(at, available, vertical));
     }
 
@@ -1036,7 +1036,7 @@ mod tests {
     fn inputs() -> DockInputs {
         DockInputs {
             screen_width: 1440.0,
-            vertical: false,
+            edge: crate::layout::Edge::Bottom,
             edge_gap: 12.0,
             start_gap: 12.0,
             search_button: true,

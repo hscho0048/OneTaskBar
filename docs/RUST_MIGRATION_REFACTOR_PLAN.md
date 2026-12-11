@@ -598,6 +598,17 @@ Layer 0 (Zero-Win32 Pure Rust — 100% 단위 테스트 가능)
 
 ---
 
+### 9.1 C++와 의도적으로 다르게 한 동작
+
+C++를 퇴역시킬 때 동등성 차이로 오인하지 않도록, Rust에서 일부러 바꾼 동작을 여기에 모은다.
+
+| 영역 | C++ | Rust | 이유 |
+| --- | --- | --- | --- |
+| 세로 독 자동 숨김의 사용 중 판정 | `Dock::InUse`가 가로 식(status 위 −12 ~ +56)을 세로에도 씀 | start부터 status까지의 열 ±12 (`auto_hide::near`) | C++ 식이면 세로 독의 앱 위에 포인터가 있어도 900 ms 뒤 숨음(버그) |
+| `.exe` 고정 앱 실행 | 작업 폴더 없이 실행 | 프로그램 폴더를 작업 폴더로 지정 (`actions::program_folder`) | 작업 폴더에 의존하는 앱이 탐색기에서 실행한 것과 같게 동작 |
+| 고정 트레이 UIA 속성 감시 | 위치·이름 등 속성 변경 이벤트 | 힙 값이 없는 스칼라 속성(IsOffscreen)만 감시 | windows-rs 0.62 `#[implement]` shim의 VARIANT 이중 해제 (§6.2 FFI 규칙) |
+| 고정 트레이 스캔 | 보이는 동안 1초 `PrintWindow` 픽셀 폴링 | UIA 구조·속성 이벤트로만 다시 스캔 | 상시 아이들 폴링 제거 (§5.3) |
+
 ## 10. 검증 전략 및 완료 기준 (Verification & Done Criteria)
 
 1. **연속곡률(G2) 및 원형 보존 검증** (`continuous-corner-curvature-plan.md` §6 기준):

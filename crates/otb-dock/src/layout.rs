@@ -72,8 +72,8 @@ impl ClockMode {
 pub struct DockInputs {
     /// Length of the monitor along the dock: its width, or its height for a vertical dock.
     pub screen_width: f32,
-    /// Left or right edge (`DockEdge` 0/2): apps and status run down the side.
-    pub vertical: bool,
+    /// The edge the dock sits on; left and right run apps and status down the side.
+    pub edge: Edge,
     pub edge_gap: f32,
     pub start_gap: f32,
     pub search_button: bool,
@@ -124,6 +124,7 @@ pub struct DockLayout {
     pub search_button: bool,
     pub desktops_button: bool,
     pub vertical: bool,
+    pub edge: Edge,
 }
 
 /// Left edge of the apps pill at its narrowest: start piece, gap, and the media capsule's room.
@@ -135,7 +136,7 @@ pub fn minimum_apps(edge_gap: f32, start_gap: f32, media_space: f32, status_at: 
 impl DockLayout {
     /// `pinned_tray(at, available)` returns the width the pinned tray icons add to the status pill.
     pub fn compute(i: &DockInputs, pinned_tray: impl FnOnce(f32, f32) -> f32) -> Self {
-        if i.vertical {
+        if i.edge.vertical() {
             return Self::compute_side(i, pinned_tray);
         }
         let search = if i.search_button { SEARCH_WIDTH } else { 0.0 };
@@ -211,13 +212,14 @@ impl DockLayout {
             search_button: i.search_button,
             desktops_button: i.desktops_button,
             vertical: false,
+            edge: i.edge,
         }
     }
 
     /// The vertical dock (`Dock::LayoutSide`): status column of tray, quick, battery, extras and a stacked clock at
     /// the bottom, apps centred above it. Positions are along the monitor's height.
     fn compute_side(i: &DockInputs, pinned_tray: impl FnOnce(f32, f32) -> f32) -> Self {
-        let mut flat = DockInputs { vertical: false, ..i.clone() };
+        let mut flat = DockInputs { edge: Edge::Bottom, ..i.clone() };
         flat.power = PowerSlot::None;
         flat.duo_status = false;
         // A plain fn (not a closure): the same instance of `compute` either way, no endless generic recursion.
@@ -261,6 +263,7 @@ impl DockLayout {
         l.apps_x = min_apps.max(((i.screen_width - l.apps_width) / 2.0).min(l.status_x - l.apps_width - 12.0));
         l.start_x = l.apps_x - i.start_gap - START_SIZE;
         l.vertical = true;
+        l.edge = i.edge;
         l
     }
 
@@ -380,7 +383,7 @@ mod tests {
     fn inputs(apps: usize) -> DockInputs {
         DockInputs {
             screen_width: 1440.0,
-            vertical: false,
+            edge: Edge::Bottom,
             edge_gap: 12.0,
             start_gap: 12.0,
             search_button: true,
@@ -402,7 +405,7 @@ mod tests {
 
     #[test]
     fn a_vertical_dock_stacks_its_status_column_at_the_bottom_of_the_side() {
-        let side = DockInputs { screen_width: 1080.0, vertical: true, extras: 1, ..inputs(5) };
+        let side = DockInputs { screen_width: 1080.0, edge: Edge::Left, extras: 1, ..inputs(5) };
         let l = DockLayout::compute(&side, |at, available| {
             assert_eq!((at, available), (24.0, 240.0), "tray at 24, at most 240");
             24.0

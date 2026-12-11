@@ -598,6 +598,17 @@ Every phase keeps the existing `%LOCALAPPDATA%\OneTaskBar\Data\*.json` data 100%
 
 ---
 
+### 9.1 Behaviour deliberately changed from C++
+
+Kept in one place so these are not mistaken for parity gaps when the C++ build is retired.
+
+| Area | C++ | Rust | Why |
+| --- | --- | --- | --- |
+| Vertical dock auto-hide "in use" area | `Dock::InUse` reuses the horizontal formula (status top −12 to +56) | the start-to-status column ±12 (`auto_hide::near`) | with the C++ formula a vertical dock hides 900 ms after use even with the pointer over its apps (bug) |
+| Starting `.exe` pins | started without a working folder | the program's folder is the working folder (`actions::program_folder`) | apps that rely on it behave as when started from Explorer |
+| Pinned tray UIA property watch | property events such as bounds and name | only scalar properties with no heap value (IsOffscreen) | the windows-rs 0.62 `#[implement]` shim frees a VARIANT twice (§6.2 FFI rule) |
+| Pinned tray scans | 1 s `PrintWindow` pixel polling while visible | rescans on UIA structure and property events only | no idle polling (§5.3) |
+
 ## 10. Verification Strategy and Done Criteria
 
 1. **Verifying continuous curvature (G2) and circle preservation** (per §6 of `continuous-corner-curvature-plan.md`):
