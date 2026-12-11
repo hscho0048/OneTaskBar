@@ -285,6 +285,13 @@ impl NowBar {
         }
     }
 
+    /// How often the folded ring moves a pixel: the track's length over the ring's length in pixels, a second at
+    /// least.
+    fn ring_every(&self) -> Duration {
+        let pixels = std::f64::consts::TAU * 16.5 * f64::from(self.surface.scale());
+        Duration::from_secs_f64((self.media.duration / pixels).max(1.0))
+    }
+
     fn hide(&mut self) {
         self.set_expanded(false);
         self.shown = false;
@@ -340,7 +347,7 @@ impl NowBar {
         }
         self.retarget(if self.expanded { open } else { capsule });
         self.wave_due = self.card.next_frame(&self.media, self.expanded);
-        self.ring_due = (!self.expanded && self.media.playing && self.media.duration > 1.0).then(|| now + Duration::from_secs(1));
+        self.ring_due = (!self.expanded && self.media.playing && self.media.duration > 1.0).then(|| now + self.ring_every());
         self.last_frame.get_or_insert(now);
     }
 
@@ -429,7 +436,7 @@ impl NowBar {
             repaint = true;
         }
         if self.ring_due.is_some_and(|t| now >= t) {
-            self.ring_due = (!self.expanded && self.media.playing).then(|| now + Duration::from_secs(1));
+            self.ring_due = (!self.expanded && self.media.playing).then(|| now + self.ring_every());
             repaint = true;
         }
         if self.last_frame.is_some() {
