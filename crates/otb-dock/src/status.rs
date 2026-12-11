@@ -1,17 +1,23 @@
 //! The status pill at rest (`Dock::DrawStatus`, `native/src/dock/Dock.cpp:904-1023`): the tray key, Wi-Fi and
 //! volume, the battery pill, the input-language letter, the show-desktop strip, the clock and the notification
 //! badge. The values come from the caller; the services that feed them, the pinned tray pictures, the shortcut
-//! keys (`extras`), the duo status and press motion come in later slices.
+//! keys (`extras`) and the duo status come in later slices.
 
 use otb_core::{Color, Point, Rect};
 use otb_theme::{DrawCtx, WifiMark};
 use otb_widgets::battery_pill::draw_battery_pill;
 use otb_widgets::text::{TextAlign, TextFormatCache, draw_text};
-use windows::Win32::Graphics::Direct2D::{D2D1_DRAW_TEXT_OPTIONS_NONE, ID2D1Geometry};
+use otb_gfx::ButtonPress;
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+    ID2D1DeviceContext, ID2D1Geometry,
+};
+use windows_numerics::Matrix3x2;
 use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_RANGE, IDWriteFactory, IDWriteTextLayout};
 use windows::core::{Interface, Result as WinResult};
 
-use crate::layout::{ClockMode, DockLayout, HEIGHT, TRAY_WIDTH, TRAY_X};
+use crate::input::DockMotion;
+use crate::layout::{ClockMode, DockLayout, HEIGHT, StatusHit, TRAY_WIDTH, TRAY_X};
 use crate::paint::{DockIcons, ellipse, in_glyph_space, ink, rect, rounded};
 
 const SEMIBOLD: u32 = 600;
@@ -160,45 +166,94 @@ fn draw_volume(dc: &mut DrawCtx<'_>, icons: &mut DockIcons, at: Point, dark: boo
     })
 }
 
+/// Runs `body` scaled about `(cx, 22)` and faded by a pressed or hovered status button (`Motion.Button`).
+fn part(ctx: &ID2D1DeviceContext, press: Option<&ButtonPress>, cx: f32, body: impl FnOnce() -> WinResult<()>) -> WinResult<()> {
+    let Some(press) = press.filter(|p| !p.at_rest()) else {
+        return body();
+    };
+    let s = press.scale.value;
+    let cy = HEIGHT / 2.0;
+    let about = Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: cx * (1.0 - s), M32: cy * (1.0 - s) };
+    let params = D2D1_LAYER_PARAMETERS1 {
+        contentBounds: rect(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY),
+        geometricMask: std::mem::ManuallyDrop::new(None),
+        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        maskTransform: Matrix3x2::identity(),
+        opacity: press.opacity.value,
+        opacityBrush: std::mem::ManuallyDrop::new(None),
+        layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+    };
+    // SAFETY: the layer and transform are popped/restored on the same context before returning.
+    unsafe {
+        let mut before = Matrix3x2::identity();
+        ctx.GetTransform(&mut before);
+        ctx.SetTransform(&(about * before));
+        ctx.PushLayer(&params, None);
+        let out = body();
+        ctx.PopLayer();
+        ctx.SetTransform(&before);
+        out
+    }
+}
+
 /// The status pill's contents on its plate.
-pub fn draw_status(dc: &mut DrawCtx<'_>, write: &IDWriteFactory, layout: &DockLayout, scene: &StatusScene, dark: bool, icons: &mut DockIcons) -> WinResult<()> {
+pub fn draw_status(
+    dc: &mut DrawCtx<'_>,
+    write: &IDWriteFactory,
+    layout: &DockLayout,
+    scene: &StatusScene,
+    dark: bool,
+    icons: &mut DockIcons,
+    motion: &DockMotion,
+) -> WinResult<()> {
     icons.bind(dc.generation);
+    let ctx = dc.ctx;
     let middle = HEIGHT / 2.0;
     let tray_x = TRAY_X + layout.lead;
-    in_glyph_space(dc.ctx, Point::new(tray_x + TRAY_WIDTH / 2.0, middle), 15.0, || path(dc, icons, UP, ink(dark, 1.0), 1.8))?;
+    let tray_cx = tray_x + TRAY_WIDTH / 2.0;
+    part(ctx, motion.status_press(StatusHit::Tray), tray_cx, || {
+        in_glyph_space(ctx, Point::new(tray_cx, middle), 15.0, || path(dc, icons, UP, ink(dark, 1.0), 1.8))
+    })?;
     // ponytail: pinned tray pictures (`PinnedTrayView::Draw`) join with the tray capture wiring.
 
     // Quick settings: Wi-Fi 22 (margin 2 | 10) and volume 19 side by side, centred in their column.
     let quick_width = layout.input_x - layout.quick_x;
     let left = layout.quick_x + (quick_width - (2.0 + 22.0 + 10.0 + 19.0)) / 2.0;
-    if let Some((connected, mark)) = scene.wifi {
-        draw_wifi(dc, icons, write, Point::new(left + 13.0, middle), dark, connected, mark)?;
-    }
-    draw_volume(dc, icons, Point::new(left + 2.0 + 22.0 + 10.0 + 9.5, middle), dark, scene.volume, scene.muted)?;
+    part(ctx, motion.status_press(StatusHit::Quick), layout.quick_x + quick_width / 2.0, || {
+        if let Some((connected, mark)) = scene.wifi {
+            draw_wifi(dc, icons, write, Point::new(left + 13.0, middle), dark, connected, mark)?;
+        }
+        draw_volume(dc, icons, Point::new(left + 2.0 + 22.0 + 10.0 + 9.5, middle), dark, scene.volume, scene.muted)
+    })?;
 
     if layout.power_width > 0.0 {
         let cx = layout.power_x + layout.power_width / 2.0;
         let half = if scene.battery.is_none() { 35.0 } else { 26.0 };
         let at = Rect::from_ltrb(cx - half, middle - 11.5, cx + half, middle + 11.5);
         let formats = icons.formats.get_or_insert_with(|| TextFormatCache::new(write));
-        draw_battery_pill(dc, write, formats, at, scene.battery, scene.charger, !dark, None, None)?;
+        part(ctx, motion.status_press(StatusHit::Power), cx, || draw_battery_pill(dc, write, formats, at, scene.battery, scene.charger, !dark, None, None))?;
     }
 
     if layout.input_width > 0.0 && !scene.input_label.is_empty() {
         let size = if scene.input_label.chars().count() > 1 { 10.5 } else { 13.0 };
         let format = formats(icons, write).message(write, size, SEMIBOLD, TextAlign::Center, false)?;
         let at = Rect::from_ltrb(layout.input_x, 0.0, layout.input_x + layout.input_width, HEIGHT);
-        draw_text(dc.ctx, dc.paint_cache, dc.generation, &scene.input_label, &format, at, ink(dark, 1.0))?;
+        part(ctx, motion.status_press(StatusHit::Input), layout.input_x + layout.input_width / 2.0, || {
+            draw_text(ctx, dc.paint_cache, dc.generation, &scene.input_label, &format, at, ink(dark, 1.0))
+        })?;
     }
 
     if layout.strip_width > 0.0 {
         let x = layout.clock_x + layout.clock_width + 3.0;
         let faint = dc.paint_cache.brush(dc.ctx, dc.generation, ink(dark, 0.35))?;
-        // SAFETY: fill on the live context.
-        unsafe { dc.ctx.FillRectangle(&rect(x, middle - 10.0, x + 1.0, middle + 10.0), &faint) };
+        part(ctx, motion.status_press(StatusHit::DesktopStrip), x, || {
+            // SAFETY: fill on the live context.
+            unsafe { ctx.FillRectangle(&rect(x, middle - 10.0, x + 1.0, middle + 10.0), &faint) };
+            Ok(())
+        })?;
     }
 
-    draw_clock(dc, write, layout, scene, dark, icons)?;
+    part(ctx, motion.status_press(StatusHit::Clock), layout.clock_x + layout.clock_width / 2.0, || draw_clock(dc, write, layout, scene, dark, icons))?;
 
     if scene.notices > 0 {
         let wide = scene.notices > 9;

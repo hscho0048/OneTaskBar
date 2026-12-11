@@ -13,7 +13,7 @@ use otb_core::{Color, Point, Rect};
 use otb_gfx::DeviceGeneration;
 use otb_shell::{DecodedIcon, IconCache, IconKey, ShellIconDecoder};
 use parking_lot::Mutex;
-use otb_theme::{CornerShape, DrawCtx, GlyphPathCache, TransformGuard};
+use otb_theme::{CornerShape, DrawCtx, GlyphPathCache};
 use otb_widgets::text::TextFormatCache;
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT};
 use windows::Win32::Graphics::Direct2D::{
@@ -26,7 +26,10 @@ use windows::core::{Interface, Result as WinResult};
 use windows_numerics::Matrix3x2;
 
 use crate::layout::{APP_PITCH, DockLayout, HEIGHT, SEARCH_WIDTH, SEARCH_X, START_SIZE};
+use crate::input::{DockMotion, press_key};
+use crate::layout::ItemHit;
 use crate::state::DockItem;
+use otb_gfx::DockPress;
 
 const ICON: f32 = 30.0;
 const HOVER_SCALE: f32 = 1.08;
@@ -54,7 +57,27 @@ pub struct DockScene<'a> {
     pub start: StartGlyph,
     /// Dark ink per piece (start, apps, status) over a light backdrop (`DockAdaptiveInk`).
     pub dark_ink: [bool; 3],
-    pub status: crate::status::StatusScene,
+    pub status: &'a crate::status::StatusScene,
+    /// Hover and press motion of every button.
+    pub motion: &'a DockMotion,
+}
+
+/// A button's motion as numbers: cell scale, fade, icon scale, lift (`Dock::DrawApps`); at rest (1, 1, 1, 0).
+fn motion_of(press: Option<&DockPress>) -> (f32, f32, f32, f32) {
+    press.map_or((1.0, 1.0, 1.0, 0.0), |p| (p.cell.scale.value, p.cell.opacity.value, p.scale(), p.lift))
+}
+
+/// Runs `draw` with `local` applied before the current transform.
+fn with_transform<R>(ctx: &ID2D1DeviceContext, local: Matrix3x2, draw: impl FnOnce() -> R) -> R {
+    // SAFETY: valid context; the previous transform is restored right after.
+    unsafe {
+        let mut before = Matrix3x2::identity();
+        ctx.GetTransform(&mut before);
+        ctx.SetTransform(&(local * before));
+        let out = draw();
+        ctx.SetTransform(&before);
+        out
+    }
 }
 
 /// Decoded pixels handed from the worker: `None` marks a source that failed this time.
@@ -262,13 +285,15 @@ pub(crate) fn in_glyph_space<R>(ctx: &ID2D1DeviceContext, center: Point, size: f
 /// The start piece's glyph at 23 DIPs in its middle (`Dock::DrawStart`).
 pub fn draw_start(dc: &mut DrawCtx<'_>, scene: &DockScene<'_>) -> WinResult<()> {
     let glyph = scene.start;
+    // The whole button grows to 1.09 under the pointer; the glyph has its own press (the glass does not scale).
+    let (size, lift, fade) = scene.motion.start_glyph();
     let colour = match glyph {
-        StartGlyph::Apps => ink(scene.dark_ink[0], 1.0),
-        StartGlyph::Windows(c) => c,
+        StartGlyph::Apps => ink(scene.dark_ink[0], fade),
+        StartGlyph::Windows(c) => Color { a: c.a * fade, ..c },
     };
     let brush: ID2D1Brush = dc.paint_cache.brush(dc.ctx, dc.generation, colour)?.cast()?;
     let ctx = dc.ctx;
-    in_glyph_space(dc.ctx, Point::new(START_SIZE / 2.0, START_SIZE / 2.0), 23.0, || {
+    in_glyph_space(dc.ctx, Point::new(START_SIZE / 2.0, START_SIZE / 2.0 + lift), 23.0 * size, || {
         // SAFETY: fills on the live context inside `Surface::draw`.
         unsafe {
             match glyph {
@@ -288,17 +313,19 @@ pub fn draw_start(dc: &mut DrawCtx<'_>, scene: &DockScene<'_>) -> WinResult<()> 
     Ok(())
 }
 
-/// The apps row on its plate (`Dock::DrawApps`, at rest). `scale` is the surface's DPI scale for icon decoding.
+/// The apps row on its plate (`Dock::DrawApps`; drag slides, badges, progress and attention come later). `scale` is the surface's DPI scale for icon decoding.
 pub fn draw_apps(dc: &mut DrawCtx<'_>, layout: &DockLayout, scene: &DockScene<'_>, icons: &mut DockIcons, scale: f32) -> WinResult<()> {
     let ctx = dc.ctx;
-    let full = ink(scene.dark_ink[1], 1.0);
-    let brush = dc.paint_cache.brush(ctx, dc.generation, full)?;
-    let as_brush: ID2D1Brush = brush.cast()?;
+    let dark = scene.dark_ink[1];
+    let as_brush: ID2D1Brush = dc.paint_cache.brush(ctx, dc.generation, ink(dark, 1.0))?.cast()?;
     icons.bind(dc.generation);
     let stroke = icons.stroke(dc)?;
     let middle = HEIGHT / 2.0;
+    let key_motion = |hit: ItemHit| motion_of(press_key(hit, scene.items).and_then(|k| scene.motion.press(&k)));
     if layout.search_button {
-        in_glyph_space(dc.ctx, Point::new(SEARCH_X + SEARCH_WIDTH / 2.0, middle), 22.0, || {
+        let (cell, fade, grow, lift) = key_motion(ItemHit::Search);
+        let as_brush: ID2D1Brush = dc.paint_cache.brush(ctx, dc.generation, ink(dark, fade))?.cast()?;
+        in_glyph_space(dc.ctx, Point::new(SEARCH_X + SEARCH_WIDTH / 2.0, middle + lift * cell), 22.0 * cell * grow, || {
             // SAFETY: strokes on the live context.
             unsafe {
                 ctx.DrawEllipse(&ellipse(10.3, 10.3, 6.8), &as_brush, 1.9, Some(&stroke));
@@ -313,7 +340,9 @@ pub fn draw_apps(dc: &mut DrawCtx<'_>, layout: &DockLayout, scene: &DockScene<'_
         });
     }
     if layout.desktops_button {
-        in_glyph_space(dc.ctx, Point::new(layout.desktops_x + SEARCH_WIDTH / 2.0, middle), 22.0, || {
+        let (cell, fade, grow, lift) = key_motion(ItemHit::Desktops);
+        let as_brush: ID2D1Brush = dc.paint_cache.brush(ctx, dc.generation, ink(dark, fade))?.cast()?;
+        in_glyph_space(dc.ctx, Point::new(layout.desktops_x + SEARCH_WIDTH / 2.0, middle + lift * cell), 22.0 * cell * grow, || {
             // SAFETY: strokes on the live context.
             unsafe {
                 ctx.DrawRoundedRectangle(&rounded(rect(7.0, 3.0, 22.0, 21.0), 3.0), &as_brush, 1.8, None);
@@ -331,31 +360,40 @@ pub fn draw_apps(dc: &mut DrawCtx<'_>, layout: &DockLayout, scene: &DockScene<'_
     let pixels = (ICON * HOVER_SCALE * scale + 0.5) as u32;
     for (i, item) in shown.iter().enumerate() {
         let centre = layout.item_x(i) + APP_PITCH / 2.0;
-        let mid = 20.0;
-        let place = rect(centre - ICON / 2.0, mid - ICON / 2.0, centre + ICON / 2.0, mid + ICON / 2.0);
+        // The icon grows from its centre under the pointer and bounces on a click; the whole cell (icon and dot)
+        // also scales about (centre, 22) and fades.
+        let (cell, fade, grow, lift) = key_motion(ItemHit::App(i));
+        let size = ICON * cell * grow;
+        let mid = 22.0 + (20.0 + lift - 22.0) * cell;
+        let place = rect(centre - size / 2.0, mid - size / 2.0, centre + size / 2.0, mid + size / 2.0);
         if let Some(bitmap) = icons.bitmap(dc, &icon_path(item), pixels) {
             // SAFETY: draw on the live context.
-            unsafe { ctx.DrawBitmap(&bitmap, Some(&place), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) };
+            unsafe { ctx.DrawBitmap(&bitmap, Some(&place), fade, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) };
         } else {
-            let blank = dc.geom_cache.get_or_build(dc.factory, Rect::from_xywh(place.left, place.top, ICON, ICON), CornerShape::g2(9.0))?;
-            let faint = dc.paint_cache.brush(ctx, dc.generation, ink(scene.dark_ink[1], 0.3))?;
-            let _at = TransformGuard::translate(ctx, place.left, place.top);
+            // One cached 30-DIP shape, scaled to the animated size.
+            let blank = dc.geom_cache.get_or_build(dc.factory, Rect::from_xywh(0.0, 0.0, ICON, ICON), CornerShape::g2(9.0))?;
+            let faint = dc.paint_cache.brush(ctx, dc.generation, ink(dark, 0.3 * fade))?;
+            let k = size / ICON;
+            let local = Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: place.left, M32: place.top };
             // SAFETY: fill on the live context (the cached shape is origin-aligned).
-            unsafe { ctx.FillGeometry(&blank, &faint, None) };
+            with_transform(ctx, local, || unsafe { ctx.FillGeometry(&blank, &faint, None) });
         }
         if scene.running_dots && !item.windows.is_empty() {
             let front = item.windows.contains(&scene.foreground);
-            let (width, dot_y, half) = (if front { 12.0 } else { 4.0 }, 22.0 + 17.0, 2.0);
-            let dot = dc.paint_cache.brush(ctx, dc.generation, ink(scene.dark_ink[1], if front { 1.0 } else { 0.55 }))?;
+            let (width, dot_y, half) = ((if front { 12.0 } else { 4.0 }) * cell, 22.0 + 17.0 * cell, 2.0 * cell);
+            let dot = dc.paint_cache.brush(ctx, dc.generation, ink(dark, (if front { 1.0 } else { 0.55 }) * fade))?;
             let r = rect(centre - width / 2.0, dot_y - half, centre + width / 2.0, dot_y + half);
             // SAFETY: fill on the live context.
             unsafe { ctx.FillRoundedRectangle(&rounded(r, half), &dot) };
         }
     }
     if layout.hidden > 0 {
+        let (cell, fade, grow, _) = key_motion(ItemHit::More);
+        let k = 23.0 / 24.0 * cell * grow;
+        let dots = dc.paint_cache.brush(ctx, dc.generation, ink(dark, fade))?;
         for d in [-1.0f32, 0.0, 1.0] {
             // SAFETY: fill on the live context.
-            unsafe { ctx.FillEllipse(&ellipse(layout.more_x + APP_PITCH / 2.0 + d * 7.0 * (23.0 / 24.0), middle, 1.5 * 23.0 / 24.0), &as_brush) };
+            unsafe { ctx.FillEllipse(&ellipse(layout.more_x + APP_PITCH / 2.0 + d * 7.0 * k, middle, 1.5 * k), &dots) };
         }
     }
     Ok(())

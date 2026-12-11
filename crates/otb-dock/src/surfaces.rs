@@ -42,6 +42,16 @@ pub struct DockSurfaces {
     paint_cache: PaintCache,
     style: ThemeStyle,
     icons: DockIcons,
+    /// Each piece's size in DIPs as last placed, for repaints that do not move it.
+    bounds: [Rect; 3],
+}
+
+fn index(piece: Piece) -> usize {
+    match piece {
+        Piece::Start => 0,
+        Piece::Apps => 1,
+        Piece::Status => 2,
+    }
 }
 
 impl DockSurfaces {
@@ -59,6 +69,7 @@ impl DockSurfaces {
             paint_cache: PaintCache::new(16, 8),
             style,
             icons: DockIcons::default(),
+            bounds: [Rect::from_xywh(0.0, 0.0, 0.0, 0.0); 3],
         })
     }
 
@@ -109,13 +120,7 @@ impl DockSurfaces {
             let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
             let (w_dip, h_dip) = (w as f32 / scale, h as f32 / scale);
             let shape = if piece == Piece::Start { CornerShape::Circle } else { CornerShape::Pill };
-            let style = self.style;
-            let Self { start, apps, status, geom_cache, paint_cache, icons, .. } = self;
-            let surface = match piece {
-                Piece::Start => start,
-                Piece::Apps => apps,
-                Piece::Status => status,
-            };
+            let surface = self.surface_mut(piece);
             surface.place(comp, rect.left, rect.top, w, h)?;
             let bounds = Rect::from_xywh(0.0, 0.0, w_dip, h_dip);
             let contour = build_contour(bounds, shape);
@@ -125,24 +130,54 @@ impl DockSurfaces {
                 let _ = surface.set_glass_outline(comp, device, &geometry);
             }
             surface.set_input_area(bounds);
-            let (factory, generation, write) = (device.d2d_factory(), device.generation(), device.write_factory());
-            surface.draw(comp, |ctx| {
-                // SAFETY: valid device context scaled to DIPs by `Surface::draw`.
-                unsafe { ctx.Clear(Some(&to_d2d_color(Color::from_rgba8(0, 0, 0, 0)))) };
-                let mut dc = DrawCtx { ctx, factory, geom_cache, paint_cache, generation };
-                let _ = draw_glass_plate(&mut dc, style, bounds, shape, true);
-                // ponytail: a failed glyph/icon draw leaves the bare plate; nothing to recover per frame.
-                let _ = match piece {
-                    Piece::Start => draw_start(&mut dc, scene),
-                    Piece::Apps => draw_apps(&mut dc, layout, scene, icons, scale),
-                    Piece::Status => draw_status(&mut dc, write, layout, &scene.status, scene.dark_ink[2], icons),
-                };
-            })?;
+            self.bounds[index(piece)] = bounds;
+            self.repaint(comp, device, piece, layout, scene)?;
+            let surface = self.surface_mut(piece);
             surface.set_plate_opacity(1.0);
             surface.set_backdrop_opacity(1.0);
             surface.show(comp)?;
         }
         Ok(boxes)
+    }
+
+    fn surface_mut(&mut self, piece: Piece) -> &mut Surface {
+        match piece {
+            Piece::Start => &mut self.start,
+            Piece::Apps => &mut self.apps,
+            Piece::Status => &mut self.status,
+        }
+    }
+
+    /// Redraws one piece where it is (motion frames, new values, arrived icons).
+    pub fn repaint(&mut self, comp: &WinComp, device: &GraphicsDevice, piece: Piece, layout: &DockLayout, scene: &DockScene<'_>) -> WinResult<()> {
+        let bounds = self.bounds[index(piece)];
+        let shape = if piece == Piece::Start { CornerShape::Circle } else { CornerShape::Pill };
+        let style = self.style;
+        let scale = self.apps.scale();
+        let (factory, generation, write) = (device.d2d_factory(), device.generation(), device.write_factory());
+        let Self { start, apps, status, geom_cache, paint_cache, icons, .. } = self;
+        let surface = match piece {
+            Piece::Start => start,
+            Piece::Apps => apps,
+            Piece::Status => status,
+        };
+        surface.draw(comp, |ctx| {
+            // SAFETY: valid device context scaled to DIPs by `Surface::draw`.
+            unsafe { ctx.Clear(Some(&to_d2d_color(Color::from_rgba8(0, 0, 0, 0)))) };
+            let mut dc = DrawCtx { ctx, factory, geom_cache, paint_cache, generation };
+            let _ = draw_glass_plate(&mut dc, style, bounds, shape, true);
+            // ponytail: a failed glyph/icon draw leaves the bare plate; nothing to recover per frame.
+            let _ = match piece {
+                Piece::Start => draw_start(&mut dc, scene),
+                Piece::Apps => draw_apps(&mut dc, layout, scene, icons, scale),
+                Piece::Status => draw_status(&mut dc, write, layout, scene.status, scene.dark_ink[2], icons, scene.motion),
+            };
+        })
+    }
+
+    /// Routes a piece's window messages (pointer input) to `handler`.
+    pub fn set_message_handler(&mut self, piece: Piece, handler: Option<otb_gfx::surface::MessageHandler>) {
+        self.surface_mut(piece).set_message_handler(handler);
     }
 
     /// True once after the icon worker delivered a picture the apps row was missing; the owner paints again.
