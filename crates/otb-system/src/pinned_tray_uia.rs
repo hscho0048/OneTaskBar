@@ -639,6 +639,24 @@ mod diagnosis {
         println!("{}", diagnose_once(true));
     }
 
+    /// Parent and grandparent (control view) as `id/class > id/class`.
+    fn ancestry(automation: &IUIAutomation, element: &IUIAutomationElement) -> String {
+        // SAFETY: read-only tree walk on live elements.
+        unsafe {
+            let Ok(walker) = automation.ControlViewWalker() else { return String::new() };
+            let mut out = Vec::new();
+            let mut at = element.clone();
+            for _ in 0..2 {
+                let Ok(parent) = walker.GetParentElement(&at) else { break };
+                let id = parent.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default();
+                let class = parent.CurrentClassName().map(|b| b.to_string()).unwrap_or_default();
+                out.push(format!("{id}/{class}"));
+                at = parent;
+            }
+            out.join(" > ")
+        }
+    }
+
     /// One read of the live taskbar with the filter's verdicts; `verbose` lists each pinned tray candidate.
     fn diagnose_once(verbose: bool) -> String {
         // SAFETY: read-only UIA and window queries on live handles.
@@ -672,7 +690,7 @@ mod diagnosis {
                 let in_classic = classic.is_some_and(|c| rect_contains(&c, &bounds));
                 if !is_pinned_tray_peer(&id, &class, in_classic) {
                     if verbose {
-                        println!("  other id={id:?} class={class:?} bounds={bounds:?}");
+                        println!("  other id={id:?} class={class:?} name={:?} bounds={bounds:?} | {}", e.CurrentName().map(|b| b.to_string()).unwrap_or_default(), ancestry(&automation, &e));
                     }
                     not_peer += 1;
                     continue;
@@ -689,7 +707,7 @@ mod diagnosis {
                     "kept"
                 };
                 if verbose {
-                    println!("  peer class={class} offscreen={away} bounds={bounds:?} -> {reason}");
+                    println!("  peer class={class} offscreen={away} bounds={bounds:?} -> {reason} | {}", ancestry(&automation, &e));
                 }
             }
             format!("root_offscreen={root_offscreen} buttons={count} not_peer={not_peer} peers={peers} offscreen={offscreen} outside_root={outside} kept={kept}")
