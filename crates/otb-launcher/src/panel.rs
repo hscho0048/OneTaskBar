@@ -100,6 +100,14 @@ pub trait PanelContent {
     fn content(&mut self, p: &mut Painter<'_, '_>) -> WinResult<()>;
     /// A button was clicked.
     fn pressed(&mut self, id: i32);
+    /// While open: when what it shows changes by itself next (the calendar's midnight).
+    fn due(&self) -> Option<Instant> {
+        None
+    }
+    /// That time came, or the clock was set or the PC woke: true when it must be drawn again.
+    fn time_changed(&mut self) -> bool {
+        false
+    }
     /// Escape: true when the panel used it for something else than closing.
     fn back(&mut self) -> bool {
         false
@@ -256,6 +264,19 @@ impl<C: PanelContent> Panel<C> {
 
     pub fn animating(&self) -> bool {
         self.last_frame.is_some()
+    }
+
+    /// The owner's clock changed (`WM_TIMECHANGE`, waking from sleep).
+    pub fn time_changed(&mut self) {
+        if self.surface.visible() && self.content.time_changed() {
+            self.dirty = true;
+        }
+    }
+
+    /// Its own next wake while open (none while closed).
+    pub fn next_wake(&self) -> Option<std::time::Duration> {
+        let due = self.content.due().filter(|_| self.surface.visible())?;
+        Some(due.saturating_duration_since(Instant::now()))
     }
 
     /// The content changed outside a press (the owner's data): drawn again on the next frame.
@@ -578,6 +599,9 @@ impl<C: PanelContent> Panel<C> {
             }
         }
         let now = Instant::now();
+        if self.content.due().is_some_and(|due| now >= due) {
+            self.time_changed();
+        }
         if let Some(last) = self.last_frame {
             let dt = now.duration_since(last).as_secs_f64();
             let mut moving = self.step(dt, comp, device);

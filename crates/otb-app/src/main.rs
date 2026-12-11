@@ -429,6 +429,9 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             if let Some(bar) = &mut top_bar {
                 bar.time_changed();
             }
+            if let Some(panel) = &mut calendar {
+                panel.time_changed();
+            }
         }
         if events & control::SHELL_CHANGED != 0 {
             // Transparency effects or the colour mode may have changed (`ImmersiveColorSet`): plate and ink together.
@@ -607,7 +610,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             pacer.wait_frame();
             continue;
         }
-        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).min();
+        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).min();
         let mut wait = next.map_or(INFINITE, |w| w.min(Duration::from_secs(3600)).as_millis() as u32);
         if tray_pending.is_some() {
             // Waiting for the revealed taskbar's rescan.

@@ -3,6 +3,8 @@
 //! names and six weeks of days (today on #3478FD, the chosen day on the card face, Sundays red, other months faded),
 //! and "오늘" at the bottom.
 
+use std::time::{Duration, Instant};
+
 use otb_core::{Color, Point, Rect};
 use otb_widgets::text::TextAlign;
 use windows::Win32::Foundation::{RECT, SYSTEMTIME};
@@ -26,7 +28,8 @@ pub fn days_in(year: i32, month: i32) -> i32 {
     if month == 2 && leap { 29 } else { DAYS[(month - 1) as usize] }
 }
 
-/// Day of the week (0 Sunday), Sakamoto's form of Zeller's rule.
+/// Day of the week (0 Sunday), Sakamoto's form of Zeller's rule. The weeks always begin on Sunday, as in C++ (and
+/// C#), whatever the locale's `LOCALE_IFIRSTDAYOFWEEK` says.
 pub fn weekday(year: i32, month: i32, day: i32) -> i32 {
     const T: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
     let y = if month < 3 { year - 1 } else { year };
@@ -53,10 +56,13 @@ pub fn cell(year: i32, month: i32, i: i32) -> Day {
     (year, month, day)
 }
 
-fn local_today() -> Day {
+/// Today, and when the next local midnight comes.
+fn local_today() -> (Day, Instant) {
     // SAFETY: reads the local time.
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-    (i32::from(t.wYear), i32::from(t.wMonth), i32::from(t.wDay))
+    let past = (u64::from(t.wHour) * 3600 + u64::from(t.wMinute) * 60 + u64::from(t.wSecond)) * 1000 + u64::from(t.wMilliseconds);
+    let left = Duration::from_millis((86_400_000 - past.min(86_399_999)) + 50);
+    ((i32::from(t.wYear), i32::from(t.wMonth), i32::from(t.wDay)), Instant::now() + left)
 }
 
 #[derive(Default)]
@@ -66,6 +72,7 @@ pub struct Calendar {
     shown: (i32, i32),
     selected: Day,
     today: Day,
+    midnight: Option<Instant>,
 }
 
 impl Calendar {
@@ -76,9 +83,28 @@ impl Calendar {
 
 impl PanelContent for Calendar {
     fn load(&mut self) {
-        self.today = local_today();
+        let (today, at) = local_today();
+        (self.today, self.midnight) = (today, Some(at));
         self.selected = self.today;
         self.shown = (self.today.0, self.today.1);
+    }
+
+    fn due(&self) -> Option<Instant> {
+        self.midnight
+    }
+
+    /// Past midnight (or the clock moved): today's mark moves; a chosen today goes with it.
+    fn time_changed(&mut self) -> bool {
+        let (today, at) = local_today();
+        self.midnight = Some(at);
+        if today == self.today {
+            return false;
+        }
+        if self.selected == self.today {
+            self.selected = today;
+        }
+        self.today = today;
+        true
     }
 
     fn preferred(&self) -> (f32, f32) {
@@ -202,5 +228,12 @@ mod tests {
         c.shown = (2026, 12);
         c.pressed(DAYS);
         assert_eq!((c.selected, c.shown), ((2026, 11, 29), (2026, 11)), "a faded day brings its month");
+        // Midnight passed while it was open: today's mark moves, a chosen today with it.
+        c.today = (2000, 1, 1);
+        c.selected = c.today;
+        assert!(c.time_changed());
+        assert!(c.selected == c.today && c.today != (2000, 1, 1));
+        assert!(!c.time_changed(), "nothing more until the next midnight");
+        assert!(c.due().is_some_and(|at| at > Instant::now()));
     }
 }
