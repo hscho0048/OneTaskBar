@@ -242,6 +242,17 @@ impl Island {
 
     /// A new Windows notification in place of its popup for 7 s (`ShowNotice`); false while the island cannot take
     /// it (hidden, or its card open).
+    /// The brightness a key just set (`ShowBrightness`): false while a card shows or the island is hidden, and the
+    /// bar shows it instead.
+    pub fn show_brightness(&mut self, percent: i32) -> bool {
+        if !self.visible() {
+            return false;
+        }
+        let shown = self.state.show_brightness(percent, Instant::now());
+        self.wake();
+        shown
+    }
+
     pub fn show_notice(&mut self, item: otb_winrt::notification_feed::NotificationItem) -> bool {
         if !self.surface.visible() || !self.state.show_notice(Instant::now()) {
             return false;

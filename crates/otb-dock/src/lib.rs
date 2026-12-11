@@ -17,6 +17,7 @@ pub mod preview;
 pub mod state;
 pub mod status;
 pub mod surfaces;
+pub mod shell_gates;
 pub mod takeover;
 pub mod tip;
 pub mod topbar;

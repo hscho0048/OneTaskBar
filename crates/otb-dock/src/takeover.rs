@@ -286,7 +286,7 @@ impl Takeover {
             return true;
         }
         let me = std::process::id();
-        let entries = bars
+        let entries: Vec<WindowLeaseEntry> = bars
             .iter()
             .map(|window| {
                 let look = original_look(*window);
@@ -308,13 +308,16 @@ impl Takeover {
                 }
             })
             .collect();
+        let before = LeaseStore::new(&self.lease).load().ok().flatten();
+        // The other gates' windows (Windows' bar, its toasts) and the bands reserved by the bars share the lease.
+        let mut windows: Vec<WindowLeaseEntry> = before.as_ref().map(|r| r.windows.iter().filter(|w| w.kind != LeaseKind::Taskbar).cloned().collect()).unwrap_or_default();
+        windows.extend(entries);
         let registry = GuardLeaseRegistry {
             owner_pid: me,
             owner_start_time_100ns: query_process_info(me).map_or(0, |i| i.2),
             saved_taskbar_state: changes_state.then_some(original),
-            windows: entries,
-            // Bands reserved by the bars (the top bar's) share the lease; they stay as they are.
-            appbars: LeaseStore::new(&self.lease).load().ok().flatten().map(|r| r.appbars).unwrap_or_default(),
+            windows,
+            appbars: before.map(|r| r.appbars).unwrap_or_default(),
         };
         lease_thread();
         if let Err(error) = LeaseStore::new(&self.lease).save_atomic(&registry) {
@@ -393,8 +396,8 @@ impl Takeover {
             lease_thread();
             let store = LeaseStore::new(&self.lease);
             match store.load().ok().flatten() {
-                Some(mut registry) if !registry.appbars.is_empty() => {
-                    registry.windows.clear();
+                Some(mut registry) if !registry.appbars.is_empty() || registry.windows.iter().any(|w| w.kind != LeaseKind::Taskbar) => {
+                    registry.windows.retain(|w| w.kind != LeaseKind::Taskbar);
                     registry.saved_taskbar_state = None;
                     let _ = store.save_atomic(&registry);
                 }

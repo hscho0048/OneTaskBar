@@ -426,7 +426,22 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
         (Some(lease), Some(island), None) => otb_dock::topbar::TopBand::reserve_window(island.hwnd(), primary, island.scale(), lease),
         _ => None,
     };
+    let lease_path = replace.clone();
     let mut takeover = replace.map(|lease| otb_dock::takeover::Takeover::new(lease, live_tray));
+    // Replace mode: the volume and brightness bar in place of Windows' own (`Hud` with `OsdGate`), and Windows'
+    // notification popup kept out of sight while the popups here show (`ToastGate`, only while notifications can be
+    // read and the popups are on), as C++. Both record in the guard's lease before touching a window.
+    let control_wake = {
+        let target = control.hwnd().0 as isize;
+        let wake: otb_winrt::Waker = Arc::new(move || {
+            // SAFETY: a stale window only makes the post fail.
+            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(windows::Win32::Foundation::HWND(target as *mut _)), windows::Win32::UI::WindowsAndMessaging::WM_NULL, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0)) };
+        });
+        wake
+    };
+    let mut hud = lease_path.as_ref().map(|_| otb_launcher::hud::Hud::new(quick_services.audio.as_deref(), Arc::clone(&control_wake)));
+    let mut osd_gate = lease_path.clone().map(|lease| otb_dock::shell_gates::WindowGate::new(otb_dock::shell_gates::GateKind::Osd, lease, true));
+    let mut toast_gate = lease_path.clone().filter(|_| !popups_muted).map(|lease| otb_dock::shell_gates::WindowGate::new(otb_dock::shell_gates::GateKind::Toast, lease, false));
     if let Some(hold) = &mut takeover
         && !hold.take()
     {
@@ -665,6 +680,9 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
         if let Some(latest) = notice_sub.as_ref().and_then(|s| s.receiver().try_iter().last())
             && let Some(popups) = &mut banners
         {
+            if let Some(gate) = &mut toast_gate {
+                gate.set_active(latest.access == otb_winrt::notification_feed::NotificationAccess::Allowed);
+            }
             let mut samsung: Vec<otb_launcher::buds_popup::BudsInfo> = Vec::new();
             let shown = popups.observe(&mut comp, &device, dock_side(&settings), &latest, |item| {
                 // Samsung's Buds notice goes to the Buds card (`popups->buds`), then the island (`popups->island`).
@@ -732,6 +750,25 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                     }
                 }
             }
+        }
+        if let Some(gate) = &mut toast_gate {
+            gate.take_events();
+        }
+        if let Some(bar) = &mut hud {
+            let busy = quick.as_ref().is_some_and(|q| q.visible());
+            let island_on = island.is_some();
+            let mut light = |percent: i32| island.as_mut().is_some_and(|i| i.show_brightness(percent));
+            let mut world = otb_launcher::hud::HudWorld { busy, island: island_on, island_light: &mut light };
+            if let Some(gate) = &mut osd_gate {
+                for shown in gate.take_events() {
+                    // Windows' bar came up: this one shows instead (and Windows' is hidden), or Windows' stays.
+                    if let Some(level) = bar.replace(&mut world) {
+                        bar.show(&mut comp, &device, dock_side(&settings), &mut world, level);
+                        otb_dock::shell_gates::hide_window(shown);
+                    }
+                }
+            }
+            animating |= bar.frame(&mut comp, &device, dock_side(&settings), &mut world);
         }
         if let Some(popups) = &mut banners {
             animating |= popups.frame(&mut comp, &device, dock_side(&settings));
@@ -1133,7 +1170,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             pacer.wait_frame();
             continue;
         }
-        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(start_panel.as_ref().and_then(|p| p.next_wake())).chain(search_panel.as_ref().and_then(|p| p.next_wake())).chain(drawer.as_ref().and_then(|p| p.next_wake())).chain(detail.as_ref().and_then(|p| p.next_wake())).chain(overview.as_ref().and_then(|p| p.next_wake())).chain(switcher.as_ref().and_then(|p| p.next_wake())).chain(banners.as_ref().and_then(|b| b.next_wake())).chain(buds_popup.as_ref().and_then(|p| p.next_wake())).chain(now_bar.as_ref().and_then(|b| b.next_wake())).chain(chips.as_ref().and_then(|c| c.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
+        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(start_panel.as_ref().and_then(|p| p.next_wake())).chain(search_panel.as_ref().and_then(|p| p.next_wake())).chain(drawer.as_ref().and_then(|p| p.next_wake())).chain(detail.as_ref().and_then(|p| p.next_wake())).chain(overview.as_ref().and_then(|p| p.next_wake())).chain(switcher.as_ref().and_then(|p| p.next_wake())).chain(banners.as_ref().and_then(|b| b.next_wake())).chain(buds_popup.as_ref().and_then(|p| p.next_wake())).chain(hud.as_ref().and_then(|h| h.next_wake())).chain(now_bar.as_ref().and_then(|b| b.next_wake())).chain(chips.as_ref().and_then(|c| c.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
         let mut wait = next.map_or(INFINITE, |w| w.min(Duration::from_secs(3600)).as_millis() as u32);
         if tray_pending.is_some() {
             // Waiting for the revealed taskbar's rescan.
@@ -1172,6 +1209,10 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     drop(banners);
     drop(buds_popup);
     drop(buds_watcher);
+    // Windows' bar and popup come back before the taskbar.
+    drop(osd_gate);
+    drop(toast_gate);
+    drop(hud);
     drop(calendar);
     otb_launcher::panel::shutdown_hook();
     drop(top_bar);

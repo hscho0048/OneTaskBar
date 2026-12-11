@@ -78,12 +78,13 @@ fn model_picture(model: &str) -> Option<IWICBitmapSource> {
     let file = ["SAMSUNGELECTRONICSCO.LTD.SamsungSettings1.5_3c1yjt4zspk6g", "SAMSUNGELECTRONICSCO.LTD.SamsungSettings_3c1yjt4zspk6g"]
         .iter()
         .filter_map(|family| package_folder(family))
-        .map(|folder| format!(r"{folder}\EasyConnect2\Assets\Buds\{model}_IMG_Connect.png"))
-        .find(|path| std::path::Path::new(path).is_file())?;
+        // Inside the package's own folder only (no link or junction out of it), and at most 8 MB, as the media covers.
+        .filter_map(|folder| otb_winrt::notification_images::safe_within(std::path::Path::new(&folder), &format!(r"EasyConnect2\Assets\Buds\{model}_IMG_Connect.png")))
+        .find(|path| std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= 8 * 1024 * 1024))?;
     // SAFETY: WIC objects on this (COM) thread; every buffer is sized as WIC asks.
     unsafe {
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-        let decoder = wic.CreateDecoderFromFilename(&windows::core::HSTRING::from(file), None, windows::Win32::Foundation::GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
+        let decoder = wic.CreateDecoderFromFilename(&windows::core::HSTRING::from(file.as_os_str()), None, windows::Win32::Foundation::GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
         let frame = decoder.GetFrame(0).ok()?;
         let (mut w, mut h) = (0u32, 0u32);
         frame.GetSize(&mut w, &mut h).ok()?;

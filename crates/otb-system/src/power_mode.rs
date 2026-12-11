@@ -174,6 +174,55 @@ impl Drop for PowerWatch {
     }
 }
 
+/// The panel brightness Windows reports at each change of it (`GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS`), without
+/// asking the display: `report` runs on Windows' thread with the new level. Unregisters on drop.
+pub struct BrightnessWatch {
+    handle: Option<windows::Win32::System::Power::HPOWERNOTIFY>,
+    report: Box<Box<dyn Fn(u32) + Send + Sync>>,
+    params: Box<windows::Win32::System::Power::DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS>,
+}
+
+unsafe extern "system" fn brightness_changed(context: *const core::ffi::c_void, _kind: u32, setting: *const core::ffi::c_void) -> u32 {
+    use windows::Win32::System::Power::POWERBROADCAST_SETTING;
+    if setting.is_null() {
+        return 0;
+    }
+    // SAFETY: Windows passes the setting's block; its length is checked before the DWORD is read; the context is the
+    // watch's boxed callback, alive until the registration ends.
+    unsafe {
+        let block = &*(setting as *const POWERBROADCAST_SETTING);
+        if block.DataLength as usize >= size_of::<u32>() {
+            let level = std::ptr::read_unaligned(block.Data.as_ptr() as *const u32);
+            (*(context as *const Box<dyn Fn(u32) + Send + Sync>))(level);
+        }
+    }
+    0
+}
+
+/// Starts watching the panel brightness (see [`BrightnessWatch`]).
+pub fn watch_brightness(report: impl Fn(u32) + Send + Sync + 'static) -> BrightnessWatch {
+    use windows::Win32::System::Power::{DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, HPOWERNOTIFY, PowerSettingRegisterNotification};
+    use windows::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_CALLBACK;
+    const PANEL_BRIGHTNESS: GUID = GUID::from_u128(0x8ffee2c6_2d01_46be_adb9_398addc5b4ff);
+    let report: Box<Box<dyn Fn(u32) + Send + Sync>> = Box::new(Box::new(report));
+    let context = (&*report as *const Box<dyn Fn(u32) + Send + Sync>).cast::<core::ffi::c_void>();
+    let mut params = Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS { Callback: Some(brightness_changed), Context: context.cast_mut() });
+    let mut handle: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: the parameters and the context outlive the registration (ended in drop before they go).
+    let code = unsafe { PowerSettingRegisterNotification(&PANEL_BRIGHTNESS, DEVICE_NOTIFY_CALLBACK, windows::Win32::Foundation::HANDLE((&mut *params as *mut DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS).cast()), &mut handle) };
+    BrightnessWatch { handle: (code == ERROR_SUCCESS).then_some(HPOWERNOTIFY(handle as isize)), report, params }
+}
+
+impl Drop for BrightnessWatch {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            // SAFETY: ends the registration; Windows waits for a running callback, so the context goes after.
+            let _ = unsafe { windows::Win32::System::Power::PowerSettingUnregisterNotification(handle) };
+        }
+        let _ = (&self.report, &self.params);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
