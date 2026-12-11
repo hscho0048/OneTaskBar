@@ -40,6 +40,14 @@ use windows_numerics::Matrix3x2;
 
 /// A press outside the panel (posted by its hook thread with the point).
 const CLOSE: u32 = WM_APP + 52;
+/// The content's text field changed (typing, IME): noted by the window procedure, handled on the frame.
+const TEXT: u32 = WM_APP + 54;
+
+/// Milliseconds for the text field's caret (`GetTickCount64`).
+pub fn now_ms() -> u64 {
+    // SAFETY: a plain tick read.
+    unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
+}
 const APPEAR_SECONDS: f64 = 0.23;
 const LEAVE_SECONDS: f64 = 0.145;
 
@@ -193,6 +201,17 @@ pub trait PanelContent {
     fn wants_close(&mut self) -> bool {
         false
     }
+    /// A text field the window procedure feeds while it has the keyboard (typing and the IME are answered there and
+    /// then; the content hears of a change through [`PanelContent::text_changed`]).
+    fn text_field(&self) -> Option<std::rc::Rc<RefCell<otb_widgets::TextField>>> {
+        None
+    }
+    /// Its text field changed.
+    fn text_changed(&mut self) {}
+    /// A key the text field did not take (arrows, Enter): true when the content used it.
+    fn key(&mut self, _vk: u16) -> bool {
+        false
+    }
     /// Escape: true when the panel used it for something else than closing.
     fn back(&mut self) -> bool {
         false
@@ -249,7 +268,16 @@ impl<C: PanelContent> Panel<C> {
         let sink = Rc::clone(&queue);
         let hwnd = surface.hwnd();
         let mut tracking = false;
+        let field = content.text_field();
         surface.set_message_handler(Some(Box::new(move |msg, w: WPARAM, l: LPARAM| {
+            if let Some(field) = &field
+                && let Some(out) = otb_widgets::text_field_host::handle_message(&mut field.borrow_mut(), hwnd, msg, w.0, l.0, now_ms())
+            {
+                if out.changed {
+                    sink.borrow_mut().push((TEXT, 0, 0));
+                }
+                return Some(LRESULT(0));
+            }
             match msg {
                 WM_MOUSEMOVE if !tracking => {
                     let mut track = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
@@ -678,6 +706,15 @@ impl<C: PanelContent> Panel<C> {
                     }
                     self.dirty = true;
                 }
+                WM_KEYDOWN => {
+                    if self.content.key(w as u16) {
+                        self.dirty = true;
+                    }
+                }
+                TEXT => {
+                    self.content.text_changed();
+                    self.dirty = true;
+                }
                 _ if self.closing => {}
                 WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_CANCELMODE if (message != WM_MOUSEMOVE || self.direct || self.down.is_none()) && {
                     let used = self.content.pointer(message, at);
@@ -988,6 +1025,34 @@ impl Painter<'_, '_> {
             return body(self);
         }
         self.layer(Matrix3x2::identity(), opacity, body)
+    }
+
+    /// Device pixels per DIP (the drawing's own scale).
+    pub fn scale(&self) -> f32 {
+        let mut m = Matrix3x2::identity();
+        // SAFETY: reads the live context's transform.
+        unsafe { self.dc.ctx.GetTransform(&mut m) };
+        m.M11.abs().max(0.01)
+    }
+
+    /// A text field's words, placeholder, composition and caret in `rect`.
+    pub fn text_field(&mut self, field: &mut otb_widgets::TextField, rect: Rect, size: f32, ink: Color, placeholder: &str, placeholder_ink: Color) -> WinResult<()> {
+        field.draw(self.dc.ctx, self.write, self.formats, self.dc.paint_cache, self.dc.generation, rect, size, ink, placeholder, placeholder_ink, now_ms())
+    }
+
+    /// A picture filling `rect`.
+    pub fn bitmap(&mut self, bitmap: &windows::Win32::Graphics::Direct2D::ID2D1Bitmap, rect: Rect) {
+        // SAFETY: draws on the live context.
+        unsafe {
+            self.dc.ctx.DrawBitmap(
+                bitmap,
+                Some(&D2D_RECT_F { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom }),
+                1.0,
+                windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                None,
+                None,
+            )
+        };
     }
 
     /// The card face (`material::Card`).

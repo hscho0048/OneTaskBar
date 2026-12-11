@@ -185,6 +185,7 @@ fn secondary_displays(settings: &DockSettings, main: HMONITOR) -> Vec<otb_dock::
 enum PanelIntent {
     Quick,
     Notices,
+    Start,
     /// The calendar beside this window.
     Calendar(isize),
 }
@@ -336,6 +337,8 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     // The notification centre from the dock clock (`NoticePanel`); reads Windows' notifications while open, never
     // asks for access by itself.
     let mut notice_panel: Option<otb_launcher::Panel<otb_launcher::Notices>> = None;
+    // The Start menu (`StartMenu`), made at its first opening.
+    let mut start_panel: Option<otb_launcher::Panel<otb_launcher::start::Start>> = None;
     let quick_services = otb_launcher::QuickServices {
         audio: Some(Arc::new(AudioService::new_win32())),
         wifi: Some(Arc::new(WifiService::new_win32())),
@@ -669,7 +672,9 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
         let mut intents: Vec<PanelIntent> = Vec::new();
         for action in actions {
             match action {
-                DockAction::StartClick => otb_shell::start_key_hook::system_start(),
+                // The start piece (`SetStartAction`): Windows' own Start with NativeStartButton, else this app's.
+                DockAction::StartClick if settings.system_start => otb_shell::start_key_hook::system_start(),
+                DockAction::StartClick => intents.push(PanelIntent::Start),
                 DockAction::StatusClick(otb_dock::layout::StatusHit::Quick) => intents.push(PanelIntent::Quick),
                 // The clock: the notification centre (`ToggleNotifications`). As in C++ (`main.cpp`): the dock's clock opens
                 // the notification centre, the top bar's clock the calendar (`top->openCalendar`).
@@ -712,6 +717,18 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                 }
             }
         }
+        if let Some(panel) = &mut start_panel {
+            panel.frame(&mut comp, &device);
+            animating |= panel.animating();
+            for request in panel.content.take_requests() {
+                match request {
+                    // ponytail: the app drawer and the search window come with their panels; Windows' own meanwhile.
+                    otb_launcher::start::StartRequest::AllApps => otb_shell::start_key_hook::system_start(),
+                    otb_launcher::start::StartRequest::Search(_) => otb_shell::start_key_hook::system_chord(u32::from(b'S')),
+                    other => tracing::debug!(?other, "start request"),
+                }
+            }
+        }
         if let Some(panel) = &mut notice_panel {
             panel.frame(&mut comp, &device);
             animating |= panel.animating();
@@ -751,6 +768,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                         if !panel.visible() {
                             notice_panel.iter_mut().for_each(|n| n.hide_now());
                             calendar.iter_mut().for_each(|d| d.hide_now());
+                            start_panel.iter_mut().for_each(|p| p.hide_now());
                         }
                         panel.set_look(style, motion);
                         panel.set_owned(vec![status]);
@@ -771,11 +789,31 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                         if !panel.visible() {
                             quick.iter_mut().for_each(|q| q.hide_now());
                             calendar.iter_mut().for_each(|d| d.hide_now());
+                            start_panel.iter_mut().for_each(|p| p.hide_now());
                         }
                         panel.set_look(style, motion);
                         panel.set_owned(vec![status]);
                         if let Err(e) = panel.toggle(&mut comp, &device, dock_side(&settings)) {
                             tracing::warn!(%e, "notification centre not shown");
+                        }
+                    }
+                }
+                PanelIntent::Start => {
+                    if start_panel.is_none() {
+                        start_panel = otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} start", otb_launcher::start::RADIUS, otb_launcher::PanelStyle::Launcher, otb_launcher::start::Start::new(DataStore::from_env()))
+                            .inspect_err(|e| tracing::warn!(%e, "start menu"))
+                            .ok();
+                    }
+                    if let Some(panel) = &mut start_panel {
+                        if !panel.visible() {
+                            quick.iter_mut().for_each(|q| q.hide_now());
+                            notice_panel.iter_mut().for_each(|n| n.hide_now());
+                            calendar.iter_mut().for_each(|d| d.hide_now());
+                        }
+                        panel.set_look(style, motion);
+                        panel.set_owned(vec![dock.hwnd(otb_dock::surfaces::Piece::Start)]);
+                        if let Err(e) = panel.toggle(&mut comp, &device, dock_side(&settings)) {
+                            tracing::warn!(%e, "start menu not shown");
                         }
                     }
                 }
@@ -805,7 +843,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             pacer.wait_frame();
             continue;
         }
-        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(now_bar.as_ref().and_then(|b| b.next_wake())).chain(chips.as_ref().and_then(|c| c.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
+        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(start_panel.as_ref().and_then(|p| p.next_wake())).chain(now_bar.as_ref().and_then(|b| b.next_wake())).chain(chips.as_ref().and_then(|c| c.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
         let mut wait = next.map_or(INFINITE, |w| w.min(Duration::from_secs(3600)).as_millis() as u32);
         if tray_pending.is_some() {
             // Waiting for the revealed taskbar's rescan.
@@ -835,6 +873,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     drop(now_bar);
     drop(quick);
     drop(notice_panel);
+    drop(start_panel);
     drop(calendar);
     otb_launcher::panel::shutdown_hook();
     drop(top_bar);

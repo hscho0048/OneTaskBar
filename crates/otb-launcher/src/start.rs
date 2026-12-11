@@ -1,0 +1,415 @@
+//! The Start menu (`native/src/launcher/StartMenu.cpp`, the C# StartWindow): a glass panel above the dock with the
+//! search field (what is typed is handed to the search window), the pinned apps (six columns, eighteen to a page,
+//! folders that open in place), "모든 앱  ›", the recent items heading, and a footer (the user's folder, documents,
+//! the phone, settings, power). It opens with the Launcher motion.
+//!
+//! ponytail: the recent items themselves (shortcut targets of Windows' Recent folder), the Phone Link pane, the
+//! tile menu, dragging tiles and folder renaming come in the next slices.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Instant;
+
+use otb_core::{Color, Point, Rect};
+use otb_storage::{DataStore, StartNode};
+use otb_widgets::TextField;
+use otb_widgets::text::TextAlign;
+use windows::Win32::Foundation::HWND;
+use windows::core::Result as WinResult;
+
+use crate::panel::{Painter, PanelContent, now_ms};
+
+const WIDTH: f32 = 940.0;
+const PHONE_WIDTH: f32 = 278.0;
+const MIN_HEIGHT: f32 = 620.0;
+pub const RADIUS: f32 = 32.0;
+const LEFT: f32 = 24.0;
+const TOP: f32 = 23.0;
+const BOTTOM_MARGIN: f32 = 16.0;
+const SEARCH_HEIGHT: f32 = 44.0;
+const SEARCH_GAP: f32 = 22.0;
+const FOOTER_HEIGHT: f32 = 52.0;
+const FOOTER_GAP: f32 = 14.0;
+const HEADING: f32 = 34.0;
+const GRID_GAP: f32 = 7.0;
+const TILE_HEIGHT: f32 = 91.0;
+const RECENT_HEADING_TOP: f32 = 14.0;
+const RECENT_HEADING_GAP: f32 = 9.0;
+const PAGINATION: f32 = 28.0;
+const COLUMNS: usize = 6;
+const PER_PAGE: usize = 18;
+
+const SEARCH: i32 = 1;
+const ALL_APPS: i32 = 2;
+const FOLDER_BACK: i32 = 3;
+const USER: i32 = 10;
+const TOOLS: i32 = 11;
+const TILES: i32 = 100;
+
+/// What the Start menu asks of its owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartRequest {
+    /// "모든 앱  ›".
+    AllApps,
+    /// The search window, with what was typed (empty: a press on the field).
+    Search(String),
+    /// One TaskBar's settings.
+    Settings,
+    /// The power menu.
+    Power,
+}
+
+/// The file the shell starts for a tile: `shell:AppsFolder\<AUMID>` for a packaged app, else its target or program.
+pub fn tile_file(node: &StartNode) -> String {
+    if let Some(id) = node.app_id.as_deref().filter(|id| !id.is_empty() && !id.contains('\\')) {
+        return format!("shell:AppsFolder\\{id}");
+    }
+    node.target.clone().filter(|t| !t.is_empty()).or_else(|| node.executable.clone()).or_else(|| node.app_id.clone()).unwrap_or_default()
+}
+
+fn known_folder(id: &windows::core::GUID) -> Option<String> {
+    use windows::Win32::UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    // SAFETY: the returned string is read once and freed.
+    unsafe {
+        let path = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let text = path.to_string().ok();
+        windows::Win32::System::Com::CoTaskMemFree(Some(path.0 as *const _));
+        text
+    }
+}
+
+fn open(target: &str) {
+    if target.is_empty() {
+        return;
+    }
+    let target = windows::core::HSTRING::from(target);
+    // SAFETY: opens a folder or page with the shell.
+    unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, windows::core::w!("open"), &target, None, None, windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL) };
+}
+
+pub struct Start {
+    store: DataStore,
+    window: isize,
+    tiles: Vec<StartNode>,
+    /// The catalog's names (`apps.json`) by app id, shown in place of a stored one that differs.
+    names: std::collections::HashMap<String, String>,
+    /// The folder open in place (its key), if any.
+    folder: Option<String>,
+    page: usize,
+    field: Rc<RefCell<TextField>>,
+    icons: otb_dock::paint::DockIcons,
+    requests: Vec<StartRequest>,
+    close: bool,
+    blink_at: Option<Instant>,
+}
+
+impl Start {
+    pub fn new(store: DataStore) -> Self {
+        Self {
+            store,
+            window: 0,
+            tiles: Vec::new(),
+            names: std::collections::HashMap::new(),
+            folder: None,
+            page: 0,
+            field: Rc::new(RefCell::new(TextField::new(120))),
+            icons: otb_dock::paint::DockIcons::with_capacity(160),
+            requests: Vec::new(),
+            close: false,
+            blink_at: None,
+        }
+    }
+
+    pub fn take_requests(&mut self) -> Vec<StartRequest> {
+        std::mem::take(&mut self.requests)
+    }
+
+    /// How many tiles it shows at the top level (previews).
+    pub fn count(&self) -> usize {
+        self.tiles.len()
+    }
+
+    /// The tiles shown now: the open folder's, else the top level.
+    fn current(&self) -> &[StartNode] {
+        if let Some(key) = &self.folder
+            && let Some(folder) = self.tiles.iter().find(|t| &t.key == key)
+        {
+            return folder.children.as_deref().unwrap_or_default();
+        }
+        &self.tiles
+    }
+
+    fn name_of(&self, node: &StartNode) -> String {
+        if node.is_folder() {
+            return node.name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| otb_i18n::t("폴더"));
+        }
+        node.app_id.as_ref().and_then(|id| self.names.get(id)).cloned().or_else(|| node.name.clone()).unwrap_or_default()
+    }
+
+    fn icon(&mut self, p: &mut Painter<'_, '_>, node: &StartNode, rect: Rect) {
+        let pixels = (rect.width() * p.scale()).round() as u32;
+        let file = tile_file(node);
+        if let Some(bitmap) = self.icons.bitmap_for(&p.dc, &node.key, || file.clone(), pixels) {
+            p.bitmap(&bitmap, rect);
+        }
+    }
+
+    /// A folder's face (`DrawFolderIcon`): a faint squircle with its first four apps (nine for a category).
+    fn folder_icon(&mut self, p: &mut Painter<'_, '_>, node: &StartNode, rect: Rect) -> WinResult<()> {
+        p.fill(rect, rect.width() * 0.3, otb_theme::wash_color(p.look, 0x32 as f32 / 255.0))?;
+        let category = node.key.starts_with("folder:auto:");
+        let columns = if category { 3 } else { 2 };
+        let size = rect.width();
+        let inner = size * if category { 0.84 } else { 0.8 };
+        let cell = inner / columns as f32;
+        let small = size * if category { 0.25 } else { 0.325 };
+        let (left, top) = (rect.left + (size - inner) / 2.0, rect.top + (size - inner) / 2.0);
+        let children: Vec<StartNode> = node.children.iter().flatten().take(columns * columns).cloned().collect();
+        for (i, child) in children.iter().enumerate() {
+            let cx = left + (i % columns) as f32 * cell + cell / 2.0;
+            let cy = top + (i / columns) as f32 * cell + cell / 2.0;
+            self.icon(p, child, Rect::from_ltrb(cx - small / 2.0, cy - small / 2.0, cx + small / 2.0, cy + small / 2.0));
+        }
+        Ok(())
+    }
+
+    /// The search field (`LauncherField`): a 44-high pill with the search glyph and the field's words.
+    fn draw_field(&mut self, p: &mut Painter<'_, '_>, field: Rect) -> WinResult<()> {
+        let focused = self.field.borrow().focused();
+        p.fill(field, 22.0, otb_theme::wash_color(p.look, 0x20 as f32 / 255.0))?;
+        let line = if focused { Color::new(0x8D as f32 / 255.0, 0xB7 as f32 / 255.0, 1.0, 1.0) } else { Color::new(0x7F as f32 / 255.0, 0x8B as f32 / 255.0, 0x9B as f32 / 255.0, 0x50 as f32 / 255.0) };
+        p.outline(Rect::from_ltrb(field.left + 0.5, field.top + 0.5, field.right - 0.5, field.bottom - 0.5), 21.5, 1.0, line)?;
+        let ink = p.ink();
+        p.named("search", Point::new(field.left + 27.0, (field.top + field.bottom) / 2.0), 18.0, ink, None)?;
+        let words = Rect::from_ltrb(field.left + 46.0, field.top, field.right - 40.0, field.bottom);
+        let muted = p.muted();
+        p.text_field(&mut self.field.borrow_mut(), words, 14.0, ink, &otb_i18n::t("앱, 설정 및 파일 검색"), muted)?;
+        p.spot(SEARCH, field);
+        Ok(())
+    }
+
+    fn draw_tile(&mut self, p: &mut Painter<'_, '_>, node: &StartNode, button: Rect) -> WinResult<()> {
+        let cx = (button.left + button.right) / 2.0;
+        let icon = Rect::from_ltrb(cx - 20.0, button.top + 7.0, cx + 20.0, button.top + 47.0);
+        if node.is_folder() {
+            self.folder_icon(p, node, icon)?;
+        } else {
+            self.icon(p, node, icon);
+        }
+        let ink = p.ink();
+        p.paragraph(&self.name_of(node), 11.0, 400, TextAlign::Center, Rect::from_ltrb(button.left + 4.0, icon.bottom + 7.0, button.right - 4.0, icon.bottom + 37.0), ink)
+    }
+}
+
+impl PanelContent for Start {
+    fn bind(&mut self, window: HWND) {
+        self.window = window.0 as isize;
+        self.icons.set_wake(window);
+    }
+
+    fn text_field(&self) -> Option<Rc<RefCell<TextField>>> {
+        Some(Rc::clone(&self.field))
+    }
+
+    /// What is typed goes to the search window (as soon as it is no longer being composed).
+    fn text_changed(&mut self) {
+        let mut field = self.field.borrow_mut();
+        if !field.composing() && !field.committed().is_empty() {
+            let text = field.committed().to_owned();
+            field.clear(now_ms());
+            drop(field);
+            self.requests.push(StartRequest::Search(text));
+            self.close = true;
+        }
+    }
+
+    fn load(&mut self) {
+        self.tiles = self.store.load_typed::<Vec<StartNode>>("start-pins.json").ok().flatten().unwrap_or_default();
+        let catalog: Vec<otb_storage::CatalogApp> = self.store.load_typed("apps.json").ok().flatten().unwrap_or_default();
+        self.names = catalog.into_iter().map(|a| (a.app_id, a.name)).collect();
+        (self.folder, self.page, self.close) = (None, 0, false);
+        let window = HWND(self.window as *mut _);
+        otb_widgets::text_field_host::set_focus(&mut self.field.borrow_mut(), window, true, now_ms());
+        self.field.borrow_mut().clear(now_ms());
+        self.blink_at = Some(Instant::now() + std::time::Duration::from_millis(u64::from(TextField::blink_milliseconds())));
+    }
+
+    fn left(&mut self) {
+        let window = HWND(self.window as *mut _);
+        otb_widgets::text_field_host::set_focus(&mut self.field.borrow_mut(), window, false, now_ms());
+        self.blink_at = None;
+    }
+
+    fn released(&mut self) {
+        self.icons = otb_dock::paint::DockIcons::with_capacity(160);
+        self.icons.set_wake(HWND(self.window as *mut _));
+    }
+
+    fn poll(&mut self) -> bool {
+        self.icons.take_arrived()
+    }
+
+    fn preferred(&self) -> (f32, f32) {
+        // `PreferredHomeHeight`: the content's height with room for four rows of recent items (an open folder keeps
+        // the home's).
+        let list = &self.tiles;
+        let shown = list.len().min(PER_PAGE);
+        let rows = shown.div_ceil(COLUMNS) as f32;
+        let mut body = HEADING + GRID_GAP + rows * TILE_HEIGHT + if list.len() > PER_PAGE { PAGINATION } else { 0.0 };
+        body += RECENT_HEADING_TOP + HEADING + RECENT_HEADING_GAP + 4.0 * (56.0 + 3.0) + 3.0;
+        let height = MIN_HEIGHT.max((TOP + SEARCH_HEIGHT + SEARCH_GAP + body + FOOTER_GAP + FOOTER_HEIGHT + BOTTOM_MARGIN).ceil());
+        (WIDTH - PHONE_WIDTH, height)
+    }
+
+    /// The caret's blink.
+    fn due(&self) -> Option<Instant> {
+        self.blink_at
+    }
+
+    fn time_changed(&mut self) -> bool {
+        self.blink_at = self.blink_at.map(|_| Instant::now() + std::time::Duration::from_millis(u64::from(TextField::blink_milliseconds())));
+        true
+    }
+
+    fn content(&mut self, p: &mut Painter<'_, '_>) -> WinResult<()> {
+        let right = p.width - LEFT;
+        let (ink, soft) = (p.ink(), p.muted());
+        self.draw_field(p, Rect::from_ltrb(LEFT, TOP, right, TOP + SEARCH_HEIGHT))?;
+        let mut y = TOP + SEARCH_HEIGHT + SEARCH_GAP;
+        if let Some(key) = self.folder.clone() {
+            let back = Rect::from_ltrb(LEFT, y, LEFT + 40.0, y + 40.0);
+            p.press(FOLDER_BACK, back, |p| p.named("back", Point::new(LEFT + 20.0, y + 20.0), 20.0, ink, None))?;
+            let name = self.tiles.iter().find(|t| t.key == key).map(|t| self.name_of(t)).unwrap_or_default();
+            p.label(&name, 16.0, 600, TextAlign::Leading, Rect::from_ltrb(LEFT + 46.0, y, right, y + 40.0), ink)?;
+            y += 40.0;
+        } else {
+            p.label(&otb_i18n::t("고정됨"), 16.0, 600, TextAlign::Leading, Rect::from_ltrb(LEFT + 8.0, y, right - 8.0, y + HEADING), ink)?;
+            let all = format!("{}  ›", otb_i18n::t("모든 앱"));
+            let pill = p.text_width(&all, 13.0, 400) + 24.0;
+            let action = Rect::from_ltrb(right - 8.0 - pill, y + 1.5, right - 8.0, y + 32.5);
+            p.press(ALL_APPS, action, |p| {
+                p.card(action, 15.5)?;
+                p.label(&all, 13.0, 400, TextAlign::Center, action, ink)
+            })?;
+            y += HEADING;
+        }
+        y += GRID_GAP;
+        let cell = (right - LEFT) / COLUMNS as f32;
+        let list: Vec<StartNode> = self.current().to_vec();
+        let first = self.page * PER_PAGE;
+        for (i, node) in list.iter().enumerate().skip(first).take(PER_PAGE) {
+            let slot = i - first;
+            let x = LEFT + (slot % COLUMNS) as f32 * cell;
+            let top = y + (slot / COLUMNS) as f32 * TILE_HEIGHT;
+            let button = Rect::from_ltrb(x + 1.0, top + 1.0, x + cell - 1.0, top + TILE_HEIGHT - 1.0);
+            p.press(TILES + i as i32, button, |p| self.draw_tile(p, node, button))?;
+        }
+        if list.is_empty() {
+            p.paragraph(&otb_i18n::t("앱을 우클릭해 시작 화면에 고정해 보세요."), 12.0, 400, TextAlign::Leading, Rect::from_ltrb(LEFT, y, right, y + 40.0), soft)?;
+        }
+        let shown = list.len().saturating_sub(first).min(PER_PAGE);
+        y += shown.div_ceil(COLUMNS) as f32 * TILE_HEIGHT;
+        if list.len() > PER_PAGE {
+            let pages = list.len().div_ceil(PER_PAGE);
+            p.label(&format!("{} / {pages}", self.page + 1), 11.0, 400, TextAlign::Center, Rect::from_ltrb(LEFT, y, right, y + PAGINATION), soft)?;
+            y += PAGINATION;
+        }
+        if self.folder.is_none() {
+            y += RECENT_HEADING_TOP;
+            p.label(&otb_i18n::t("최근 항목"), 16.0, 600, TextAlign::Leading, Rect::from_ltrb(LEFT + 8.0, y, right - 8.0, y + HEADING), ink)?;
+            y += HEADING + RECENT_HEADING_GAP;
+            p.paragraph(&otb_i18n::t("Windows에서 기록한 최근 항목이 여기에 표시됩니다."), 12.0, 400, TextAlign::Leading, Rect::from_ltrb(LEFT + 9.0, y + 12.0, right - 9.0, y + 40.0), soft)?;
+        }
+        let footer = p.height - BOTTOM_MARGIN - FOOTER_HEIGHT;
+        let user = Rect::from_ltrb(LEFT, footer, LEFT + 44.0, footer + FOOTER_HEIGHT);
+        p.press(USER, user, |p| p.named("user", Point::new(LEFT + 22.0, footer + FOOTER_HEIGHT / 2.0), 20.0, ink, None))?;
+        for (i, glyph) in ["folder", "phone", "home", "power"].into_iter().enumerate() {
+            let x = right - 160.0 + i as f32 * 40.0;
+            let tool = Rect::from_ltrb(x, footer + 6.0, x + 40.0, footer + 46.0);
+            p.press(TOOLS + i as i32, tool, |p| p.named(glyph, Point::new(x + 20.0, footer + FOOTER_HEIGHT / 2.0), 20.0, ink, None))?;
+        }
+        Ok(())
+    }
+
+    fn wheel(&mut self, delta: i16, _at: Point) -> bool {
+        let pages = self.current().len().div_ceil(PER_PAGE).max(1);
+        let next = if delta < 0 { (self.page + 1).min(pages - 1) } else { self.page.saturating_sub(1) };
+        let moved = next != self.page;
+        self.page = next;
+        moved
+    }
+
+    fn back(&mut self) -> bool {
+        if self.folder.take().is_some() {
+            self.page = 0;
+            return true;
+        }
+        false
+    }
+
+    fn pressed(&mut self, id: i32) {
+        match id {
+            SEARCH => {
+                self.requests.push(StartRequest::Search(String::new()));
+                self.close = true;
+            }
+            ALL_APPS => {
+                self.requests.push(StartRequest::AllApps);
+                self.close = true;
+            }
+            FOLDER_BACK => {
+                self.folder = None;
+                self.page = 0;
+            }
+            USER | TOOLS => {
+                let folder = if id == USER { windows::Win32::UI::Shell::FOLDERID_Profile } else { windows::Win32::UI::Shell::FOLDERID_Documents };
+                open(&known_folder(&folder).unwrap_or_default());
+                self.close = true;
+            }
+            _ if id == TOOLS + 1 => {
+                open("ms-settings:mobile-devices-addphone-direct");
+                self.close = true;
+            }
+            _ if id == TOOLS + 2 => {
+                self.requests.push(StartRequest::Settings);
+                self.close = true;
+            }
+            _ if id == TOOLS + 3 => self.requests.push(StartRequest::Power),
+            TILES.. => {
+                let Some(node) = self.current().get((id - TILES) as usize).cloned() else { return };
+                if node.is_folder() {
+                    (self.folder, self.page) = (Some(node.key.clone()), 0);
+                    return;
+                }
+                otb_dock::actions::launch(tile_file(&node), false);
+                self.close = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn wants_close(&mut self) -> bool {
+        std::mem::take(&mut self.close)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiles_start_their_app_and_folders_name_themselves() {
+        let packaged = StartNode { key: "a".into(), app_id: Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into()), ..Default::default() };
+        assert_eq!(tile_file(&packaged), "shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App");
+        let program = StartNode { key: "b".into(), app_id: Some("C:\\x\\y.exe".into()), target: Some("C:\\link.lnk".into()), ..Default::default() };
+        assert_eq!(tile_file(&program), "C:\\link.lnk", "a path-like id starts its target");
+        let mut start = Start::new(DataStore::from_env());
+        let folder = StartNode { key: "folder:1".into(), children: Some(vec![packaged.clone()]), ..Default::default() };
+        assert_eq!(start.name_of(&folder), otb_i18n::t("폴더"));
+        start.tiles = vec![folder, packaged];
+        start.pressed(TILES);
+        assert_eq!(start.folder.as_deref(), Some("folder:1"), "a folder opens in place");
+        assert_eq!(start.current().len(), 1);
+        assert!(start.back() && start.folder.is_none(), "Escape goes back out of it first");
+    }
+}

@@ -224,6 +224,11 @@ pub fn run(args: &[String]) -> i32 {
     // into its card at 4 s.
     let mut chips = args.iter().any(|a| a == "--chips").then(|| otb_launcher::activity_chips::ActivityChips::new(&comp).ok()).flatten();
     let mut chips_step = 0u8;
+    // `--start`: the Start menu at 1 s with the data folder's pinned apps; its first folder opens at 3.5 s.
+    let mut start_panel = args.iter().any(|a| a == "--start").then(|| {
+        otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} start", otb_launcher::start::RADIUS, otb_launcher::PanelStyle::Launcher, otb_launcher::start::Start::new(otb_storage::DataStore::from_env())).ok()
+    }).flatten();
+    let mut start_step = 0u8;
     let mut quick_rest = 0u64;
     let mut calendar_rest = 0u64;
     // `--topbar`: the top status bar along the top as well.
@@ -467,6 +472,20 @@ pub fn run(args: &[String]) -> i32 {
             row.set_line(Some(otb_launcher::now_bar::NowBarDock { monitor, start }), now_bar.as_ref().and_then(|b| b.capsule_right()));
             row.frame(&mut comp, &device);
         }
+        if let Some(panel) = &mut start_panel {
+            let at = started.elapsed();
+            if start_step == 0 && at >= Duration::from_secs(1) {
+                start_step = 1;
+                if let Err(e) = panel.open(&mut comp, &device, dock_side) {
+                    eprintln!("start failed: {e}");
+                }
+                println!("start open: {}, pinned: {}", panel.visible(), panel.content.count());
+            }
+            panel.frame(&mut comp, &device);
+            for request in panel.content.take_requests() {
+                println!("start: {request:?}");
+            }
+        }
         if let Some(panel) = &mut notice_panel {
             if notice_step == 0 && started.elapsed() >= Duration::from_secs(1) {
                 notice_step = 1;
@@ -629,7 +648,7 @@ pub fn run(args: &[String]) -> i32 {
             actions.push(action);
         }
         // The island moves in step with the display, as in the app's loop.
-        if animating || island.as_ref().is_some_and(|i| i.animating()) || calendar.as_ref().is_some_and(|c| c.animating()) || quick.as_ref().is_some_and(|q| q.animating()) || notice_panel.as_ref().is_some_and(|n| n.animating()) || now_bar.as_ref().is_some_and(|b| b.animating()) {
+        if animating || island.as_ref().is_some_and(|i| i.animating()) || calendar.as_ref().is_some_and(|c| c.animating()) || quick.as_ref().is_some_and(|q| q.animating()) || notice_panel.as_ref().is_some_and(|n| n.animating()) || now_bar.as_ref().is_some_and(|b| b.animating()) || start_panel.as_ref().is_some_and(|s| s.animating()) {
             frames += 1;
             pacer.wait_frame();
             continue;
@@ -665,6 +684,12 @@ pub fn run(args: &[String]) -> i32 {
             wait = wait.min(w);
         }
         if chips.is_some() && chips_step < 2 {
+            wait = wait.min(Duration::from_millis(50));
+        }
+        if let Some(w) = start_panel.as_ref().and_then(|s| s.next_wake()) {
+            wait = wait.min(w);
+        }
+        if start_panel.is_some() && start_step < 1 {
             wait = wait.min(Duration::from_millis(50));
         }
         if now_bar.is_some() && now_step < 3 {
