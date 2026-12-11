@@ -92,8 +92,8 @@ pub struct DockLayout {
     pub apps_x: f32,
     pub start_x: f32,
     unpinned: Vec<bool>,
-    search_button: bool,
-    desktops_button: bool,
+    pub search_button: bool,
+    pub desktops_button: bool,
 }
 
 /// Left edge of the apps pill at its narrowest: start piece, gap, and the media capsule's room.

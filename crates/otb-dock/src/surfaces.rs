@@ -1,6 +1,6 @@
 //! The dock's three glass pieces (start, apps, status) as composition surfaces: placement from a [`DockLayout`],
 //! glass outline and plate drawing (`native/src/dock/Dock.cpp:279-386`, `Dock::DrawStart/DrawApps/DrawStatus` plates).
-//! Icons, text and motion are drawn on top of these plates by later slices.
+//! The start glyph and apps row are painted on them by [`crate::paint`]; status contents and motion come later.
 
 use otb_core::{Color, Rect};
 use otb_gfx::{GraphicsDevice, Surface, WinComp};
@@ -13,6 +13,7 @@ use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::core::{Interface, Result as WinResult};
 
 use crate::layout::{DockLayout, HEIGHT, START_SIZE};
+use crate::paint::{DockIcons, DockScene, draw_apps, draw_start};
 
 /// Where the dock sits on its monitor (pixels) and the user's vertical spacing (DIPs).
 #[derive(Debug, Clone, Copy)]
@@ -39,6 +40,7 @@ pub struct DockSurfaces {
     geom_cache: GeometryCache,
     paint_cache: PaintCache,
     style: ThemeStyle,
+    icons: DockIcons,
 }
 
 impl DockSurfaces {
@@ -55,6 +57,7 @@ impl DockSurfaces {
             geom_cache: GeometryCache::new(16),
             paint_cache: PaintCache::new(16, 8),
             style,
+            icons: DockIcons::default(),
         })
     }
 
@@ -94,6 +97,7 @@ impl DockSurfaces {
         monitor: HMONITOR,
         metrics: &DockMetrics,
         layout: &DockLayout,
+        scene: &DockScene<'_>,
     ) -> WinResult<[(Piece, RECT); 3]> {
         for piece in [&mut self.start, &mut self.apps, &mut self.status] {
             piece.use_monitor_dpi(monitor);
@@ -105,7 +109,7 @@ impl DockSurfaces {
             let (w_dip, h_dip) = (w as f32 / scale, h as f32 / scale);
             let shape = if piece == Piece::Start { CornerShape::Circle } else { CornerShape::Pill };
             let style = self.style;
-            let Self { start, apps, status, geom_cache, paint_cache, .. } = self;
+            let Self { start, apps, status, geom_cache, paint_cache, icons, .. } = self;
             let surface = match piece {
                 Piece::Start => start,
                 Piece::Apps => apps,
@@ -126,6 +130,12 @@ impl DockSurfaces {
                 unsafe { ctx.Clear(Some(&to_d2d_color(Color::from_rgba8(0, 0, 0, 0)))) };
                 let mut dc = DrawCtx { ctx, factory, geom_cache, paint_cache, generation };
                 let _ = draw_glass_plate(&mut dc, style, bounds, shape, true);
+                // ponytail: a failed glyph/icon draw leaves the bare plate; nothing to recover per frame.
+                let _ = match piece {
+                    Piece::Start => draw_start(&mut dc, scene),
+                    Piece::Apps => draw_apps(&mut dc, layout, scene, icons, scale),
+                    Piece::Status => Ok(()),
+                };
             })?;
             surface.set_plate_opacity(1.0);
             surface.set_backdrop_opacity(1.0);

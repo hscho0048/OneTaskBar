@@ -25,7 +25,7 @@ pub struct AppWindow {
     pub started: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DockItem {
     pub pin: Pin,
     pub windows: Vec<usize>,

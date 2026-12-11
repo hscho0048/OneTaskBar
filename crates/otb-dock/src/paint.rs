@@ -1,0 +1,274 @@
+//! What sits on the dock's glass plates at rest: the start glyph and the apps row (search and desktops keys, app
+//! icons with their running dots, the pinned/unpinned divider, the "more" dots) — `Dock::DrawStart/DrawApps`
+//! (`native/src/dock/Dock.cpp:583-820`). Hover/press motion, drag slides, badges, progress and attention glow come
+//! with the input slice.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use otb_core::{Color, Point, Rect};
+use otb_gfx::DeviceGeneration;
+use otb_shell::{IconCache, IconKey, ShellIconDecoder};
+use otb_theme::{CornerShape, DrawCtx, TransformGuard};
+use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID, D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+    D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1, D2D1_STROKE_TRANSFORM_TYPE_NORMAL, ID2D1Bitmap,
+    ID2D1Brush, ID2D1StrokeStyle,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::core::{Interface, Result as WinResult};
+use windows_numerics::Matrix3x2;
+
+use crate::layout::{APP_PITCH, DockLayout, HEIGHT, SEARCH_WIDTH, SEARCH_X, START_SIZE};
+use crate::state::DockItem;
+
+const ICON: f32 = 30.0;
+const HOVER_SCALE: f32 = 1.08;
+const DIVIDER_GAP: f32 = 6.0;
+
+/// The ink of one piece: white, or `Paint.OnLight` rgb(25,34,30) over a light backdrop (`Dock.cpp:91-95`).
+pub fn ink(dark: bool, alpha: f32) -> Color {
+    if dark { Color::new(25.0 / 255.0, 34.0 / 255.0, 30.0 / 255.0, alpha) } else { Color::new(1.0, 1.0, 1.0, alpha) }
+}
+
+/// The start piece's glyph: the 3x3 dots, or the Windows logo in a given colour (system start blue, or the custom
+/// `StartIconWindows` in the dock's opposite ink).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StartGlyph {
+    Apps,
+    Windows(Color),
+}
+
+/// Everything the pieces show that does not come from the layout.
+pub struct DockScene<'a> {
+    pub items: &'a [DockItem],
+    /// The foreground window (raw HWND), for the wide running dot.
+    pub foreground: usize,
+    pub running_dots: bool,
+    pub start: StartGlyph,
+    /// Dark ink per piece (start, apps, status) over a light backdrop (`DockAdaptiveInk`).
+    pub dark_ink: [bool; 3],
+}
+
+/// Device bitmaps of the app icons, decoded once per source and size and dropped with the device.
+// ponytail: decodes on the drawing thread; the C++ prefetch thread comes back if first paint stalls.
+pub struct DockIcons {
+    decoded: IconCache,
+    bitmaps: HashMap<IconKey, ID2D1Bitmap>,
+    generation: DeviceGeneration,
+}
+
+impl Default for DockIcons {
+    fn default() -> Self {
+        Self { decoded: IconCache::with_capacity(96, otb_shell::FAILED_ICON_RETRY_TTL), bitmaps: HashMap::new(), generation: DeviceGeneration::default() }
+    }
+}
+
+impl DockIcons {
+    fn bitmap(&mut self, dc: &DrawCtx<'_>, source: &str, pixels: u32) -> Option<ID2D1Bitmap> {
+        if self.generation != dc.generation {
+            self.bitmaps.clear();
+            self.generation = dc.generation;
+        }
+        let key = IconKey { source: source.to_owned(), requested_pixels: pixels, theme: String::new(), badged: false };
+        if let Some(found) = self.bitmaps.get(&key) {
+            return Some(found.clone());
+        }
+        let icon: Arc<_> = self.decoded.get_or_load(key.clone(), Instant::now(), &ShellIconDecoder)?;
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            ..Default::default()
+        };
+        // SAFETY: the pixel buffer holds width*height premultiplied BGRA pixels with a stride of width*4.
+        let bitmap = unsafe {
+            dc.ctx.CreateBitmap(
+                D2D_SIZE_U { width: icon.width, height: icon.height },
+                Some(icon.bgra.as_ptr().cast()),
+                icon.width * 4,
+                &props,
+            )
+        }
+        .ok()?
+        .cast::<ID2D1Bitmap>()
+        .ok()?;
+        if self.bitmaps.len() >= 96 {
+            self.bitmaps.clear();
+        }
+        self.bitmaps.insert(key, bitmap.clone());
+        Some(bitmap)
+    }
+}
+
+/// Where the dock asks the shell for a pin's picture (`DockIconSource`, `Dock.cpp:137-141`).
+fn icon_path(item: &DockItem) -> String {
+    let pin = &item.pin;
+    if !pin.app_id.is_empty() && !pin.app_id.contains('\\') {
+        return format!("shell:AppsFolder\\{}", pin.app_id);
+    }
+    if !pin.target.is_empty() { pin.target.clone() } else { pin.executable.clone() }
+}
+
+fn round_stroke(dc: &DrawCtx<'_>) -> WinResult<ID2D1StrokeStyle> {
+    let props = D2D1_STROKE_STYLE_PROPERTIES1 {
+        transformType: D2D1_STROKE_TRANSFORM_TYPE_NORMAL,
+        startCap: D2D1_CAP_STYLE_ROUND,
+        endCap: D2D1_CAP_STYLE_ROUND,
+        dashCap: D2D1_CAP_STYLE_ROUND,
+        lineJoin: D2D1_LINE_JOIN_ROUND,
+        miterLimit: 10.0,
+        dashStyle: D2D1_DASH_STYLE_SOLID,
+        dashOffset: 0.0,
+    };
+    // SAFETY: plain stroke-style creation on the live factory.
+    unsafe { dc.factory.CreateStrokeStyle(&props, None)? }.cast()
+}
+
+fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
+    D2D_RECT_F { left, top, right, bottom }
+}
+
+fn rounded(r: D2D_RECT_F, radius: f32) -> D2D1_ROUNDED_RECT {
+    D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }
+}
+
+fn ellipse(x: f32, y: f32, r: f32) -> D2D1_ELLIPSE {
+    D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: x, Y: y }, radiusX: r, radiusY: r }
+}
+
+/// Runs `draw` in the 24-unit glyph space scaled to `size` and centred on `center` (`glyphs::Draw`).
+fn in_glyph_space(dc: &DrawCtx<'_>, center: Point, size: f32, draw: impl FnOnce()) {
+    let k = size / 24.0;
+    let to_glyph = Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: center.x - size / 2.0, M32: center.y - size / 2.0 };
+    // SAFETY: valid context; the previous transform is restored right after.
+    unsafe {
+        let mut before = Matrix3x2::identity();
+        dc.ctx.GetTransform(&mut before);
+        dc.ctx.SetTransform(&(to_glyph * before));
+        draw();
+        dc.ctx.SetTransform(&before);
+    }
+}
+
+/// The start piece's glyph at 23 DIPs in its middle (`Dock::DrawStart`).
+pub fn draw_start(dc: &mut DrawCtx<'_>, scene: &DockScene<'_>) -> WinResult<()> {
+    let glyph = scene.start;
+    let colour = match glyph {
+        StartGlyph::Apps => ink(scene.dark_ink[0], 1.0),
+        StartGlyph::Windows(c) => c,
+    };
+    let brush: ID2D1Brush = dc.paint_cache.brush(dc.ctx, dc.generation, colour)?.cast()?;
+    let ctx = dc.ctx;
+    in_glyph_space(dc, Point::new(START_SIZE / 2.0, START_SIZE / 2.0), 23.0, || {
+        // SAFETY: fills on the live context inside `Surface::draw`.
+        unsafe {
+            match glyph {
+                StartGlyph::Apps => {
+                    for i in 0..9 {
+                        ctx.FillEllipse(&ellipse(5.0 + (i % 3) as f32 * 7.0, 5.0 + (i / 3) as f32 * 7.0, 1.5), &brush);
+                    }
+                }
+                StartGlyph::Windows(_) => {
+                    for (x, y) in [(2.0, 2.0), (13.0, 2.0), (2.0, 13.0), (13.0, 13.0)] {
+                        ctx.FillRoundedRectangle(&rounded(rect(x, y, x + 9.0, y + 9.0), 0.5), &brush);
+                    }
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
+/// The apps row on its plate (`Dock::DrawApps`, at rest). `scale` is the surface's DPI scale for icon decoding.
+pub fn draw_apps(dc: &mut DrawCtx<'_>, layout: &DockLayout, scene: &DockScene<'_>, icons: &mut DockIcons, scale: f32) -> WinResult<()> {
+    let ctx = dc.ctx;
+    let full = ink(scene.dark_ink[1], 1.0);
+    let brush = dc.paint_cache.brush(ctx, dc.generation, full)?;
+    let as_brush: ID2D1Brush = brush.cast()?;
+    let stroke = round_stroke(dc)?;
+    let middle = HEIGHT / 2.0;
+    if layout.search_button {
+        in_glyph_space(dc, Point::new(SEARCH_X + SEARCH_WIDTH / 2.0, middle), 22.0, || {
+            // SAFETY: strokes on the live context.
+            unsafe {
+                ctx.DrawEllipse(&ellipse(10.3, 10.3, 6.8), &as_brush, 1.9, Some(&stroke));
+                ctx.DrawLine(
+                    windows_numerics::Vector2 { X: 15.3, Y: 15.3 },
+                    windows_numerics::Vector2 { X: 21.0, Y: 21.0 },
+                    &as_brush,
+                    1.9,
+                    Some(&stroke),
+                );
+            }
+        });
+    }
+    if layout.desktops_button {
+        in_glyph_space(dc, Point::new(layout.desktops_x + SEARCH_WIDTH / 2.0, middle), 22.0, || {
+            // SAFETY: strokes on the live context.
+            unsafe {
+                ctx.DrawRoundedRectangle(&rounded(rect(7.0, 3.0, 22.0, 21.0), 3.0), &as_brush, 1.8, None);
+                ctx.DrawRoundedRectangle(&rounded(rect(2.0, 6.0, 4.0, 18.0), 1.0), &as_brush, 1.8, None);
+            }
+        });
+    }
+    let shown = &scene.items[..layout.visible.min(scene.items.len())];
+    let pinned = shown.iter().filter(|i| i.pinned).count();
+    if pinned > 0 && pinned < shown.len() {
+        let divider = layout.apps_first + APP_PITCH * pinned as f32 + DIVIDER_GAP;
+        // SAFETY: fill on the live context.
+        unsafe { ctx.FillRoundedRectangle(&rounded(rect(divider, 10.0, divider + 1.0, 34.0), 0.5), &as_brush) };
+    }
+    let pixels = (ICON * HOVER_SCALE * scale + 0.5) as u32;
+    for (i, item) in shown.iter().enumerate() {
+        let centre = layout.item_x(i) + APP_PITCH / 2.0;
+        let mid = 20.0;
+        let place = rect(centre - ICON / 2.0, mid - ICON / 2.0, centre + ICON / 2.0, mid + ICON / 2.0);
+        if let Some(bitmap) = icons.bitmap(dc, &icon_path(item), pixels) {
+            // SAFETY: draw on the live context.
+            unsafe { ctx.DrawBitmap(&bitmap, Some(&place), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) };
+        } else {
+            let blank = dc.geom_cache.get_or_build(dc.factory, Rect::from_xywh(place.left, place.top, ICON, ICON), CornerShape::g2(9.0))?;
+            let faint = dc.paint_cache.brush(ctx, dc.generation, ink(scene.dark_ink[1], 0.3))?;
+            let _at = TransformGuard::translate(ctx, place.left, place.top);
+            // SAFETY: fill on the live context (the cached shape is origin-aligned).
+            unsafe { ctx.FillGeometry(&blank, &faint, None) };
+        }
+        if scene.running_dots && !item.windows.is_empty() {
+            let front = item.windows.contains(&scene.foreground);
+            let (width, dot_y, half) = (if front { 12.0 } else { 4.0 }, 22.0 + 17.0, 2.0);
+            let dot = dc.paint_cache.brush(ctx, dc.generation, ink(scene.dark_ink[1], if front { 1.0 } else { 0.55 }))?;
+            let r = rect(centre - width / 2.0, dot_y - half, centre + width / 2.0, dot_y + half);
+            // SAFETY: fill on the live context.
+            unsafe { ctx.FillRoundedRectangle(&rounded(r, half), &dot) };
+        }
+    }
+    if layout.hidden > 0 {
+        for d in [-1.0f32, 0.0, 1.0] {
+            // SAFETY: fill on the live context.
+            unsafe { ctx.FillEllipse(&ellipse(layout.more_x + APP_PITCH / 2.0 + d * 7.0 * (23.0 / 24.0), middle, 1.5 * 23.0 / 24.0), &as_brush) };
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::Pin;
+
+    #[test]
+    fn icon_paths_follow_the_pin_kind() {
+        let mut item = DockItem { pin: Pin { app_id: "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".into(), ..Default::default() }, ..Default::default() };
+        assert_eq!(icon_path(&item), "shell:AppsFolder\\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App");
+        item.pin.app_id = r"C:\Tools\a.exe".into();
+        item.pin.target = r"C:\Links\a.lnk".into();
+        assert_eq!(icon_path(&item), r"C:\Links\a.lnk");
+        item.pin.target.clear();
+        item.pin.executable = r"C:\Tools\a.exe".into();
+        assert_eq!(icon_path(&item), r"C:\Tools\a.exe");
+        assert_eq!(ink(true, 0.5).a, 0.5);
+    }
+}

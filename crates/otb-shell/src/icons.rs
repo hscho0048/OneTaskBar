@@ -248,3 +248,72 @@ mod tests {
         assert!(probe_shell_icon_readonly(Path::new(r"C:\Windows\explorer.exe")));
     }
 }
+
+/// Shell icon decoder: `IShellItemImageFactory::GetImage` (icon only, bigger size allowed) converted to premultiplied
+/// BGRA through WIC (`Icons.cpp:69-77`). Needs COM on the calling thread.
+// ponytail: no UWP TaskbarLogo, PrivateExtractIcons fallback or TrimIconPadding yet; add with the launcher's icon port.
+pub struct ShellIconDecoder;
+
+impl IconDecoder for ShellIconDecoder {
+    fn decode(&self, key: &IconKey) -> Option<DecodedIcon> {
+        use windows::Win32::Foundation::SIZE;
+        use windows::Win32::Graphics::Gdi::DeleteObject;
+        use windows::Win32::UI::Shell::{
+            IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+        };
+        let px = key.requested_pixels.clamp(1, 256) as i32;
+        let source = windows::core::HSTRING::from(key.source.as_str());
+        // SAFETY: COM calls on owned interfaces; the HBITMAP is deleted after its pixels are copied.
+        unsafe {
+            let factory: IShellItemImageFactory = SHCreateItemFromParsingName(&source, None).ok()?;
+            let bitmap = factory.GetImage(SIZE { cx: px, cy: px }, SIIGBF_BIGGERSIZEOK | SIIGBF_ICONONLY).ok()?;
+            let pixels = hbitmap_pixels(bitmap);
+            let _ = DeleteObject(bitmap.into());
+            pixels
+        }
+    }
+}
+
+/// Premultiplied BGRA copy of a 32-bit `HBITMAP` with alpha (WIC `WICBitmapUseAlpha`).
+fn hbitmap_pixels(bitmap: windows::Win32::Graphics::Gdi::HBITMAP) -> Option<DecodedIcon> {
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapDitherTypeNone,
+        WICBitmapPaletteTypeCustom, WICBitmapUseAlpha,
+    };
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    // SAFETY: WIC factory and converter on the caller's COM apartment; the buffer is sized to stride * height.
+    unsafe {
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let source = wic.CreateBitmapFromHBITMAP(bitmap, Default::default(), WICBitmapUseAlpha).ok()?;
+        let converter = wic.CreateFormatConverter().ok()?;
+        converter
+            .Initialize(&source, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)
+            .ok()?;
+        let (mut width, mut height) = (0u32, 0u32);
+        converter.GetSize(&mut width, &mut height).ok()?;
+        if width == 0 || height == 0 || width > 1024 || height > 1024 {
+            return None;
+        }
+        let mut bgra = vec![0u8; (width * height * 4) as usize];
+        converter.CopyPixels(std::ptr::null(), width * 4, &mut bgra).ok()?;
+        Some(DecodedIcon { width, height, bgra })
+    }
+}
+
+#[cfg(test)]
+mod shell_decoder_tests {
+    use super::*;
+
+    #[test]
+    fn decodes_a_system_executable_icon() {
+        // SAFETY: STA for the shell call on this test thread.
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
+        let key = IconKey { source: r"C:\Windows\explorer.exe".into(), requested_pixels: 32, theme: String::new(), badged: false };
+        let icon = ShellIconDecoder.decode(&key).expect("explorer icon");
+        assert!(icon.width >= 32 && icon.height >= 32);
+        assert_eq!(icon.bgra.len(), (icon.width * icon.height * 4) as usize);
+        assert!(icon.bgra.chunks(4).any(|p| p[3] > 0), "icon has visible pixels");
+        let missing = IconKey { source: r"C:\definitely\not\here.exe".into(), ..key };
+        assert!(ShellIconDecoder.decode(&missing).is_none());
+    }
+}

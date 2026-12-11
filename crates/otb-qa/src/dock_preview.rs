@@ -3,16 +3,23 @@
 use std::time::{Duration, Instant};
 
 use otb_dock::layout::{ClockMode, DockInputs, DockLayout, PowerSlot};
+use otb_dock::paint::{DockScene, StartGlyph};
+use otb_dock::state::{DockItem, Pin};
 use otb_dock::surfaces::{DockMetrics, DockSurfaces};
 use otb_gfx::{ComApartment, GraphicsDevice, WinComp};
 use otb_theme::ThemeStyle;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint};
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
+};
 use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage};
 
 pub fn run(args: &[String]) -> i32 {
     let seconds: u64 = args.first().and_then(|s| s.parse().ok()).unwrap_or(3);
+    // The shipped app is per-monitor DPI aware through its manifest; this tool opts in at run time.
+    // SAFETY: process-wide setting made before any window exists.
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let Ok(_com) = ComApartment::sta() else {
         eprintln!("COM init failed");
         return 1;
@@ -41,7 +48,7 @@ pub fn run(args: &[String]) -> i32 {
         search_button: true,
         desktops_button: true,
         apps_left: false,
-        unpinned: vec![false, false, false, false, true, true],
+        unpinned: vec![false, false, false, false, true],
         forced_capacity: None,
         media_space: 0.0,
         media_inside: 0.0,
@@ -62,7 +69,22 @@ pub fn run(args: &[String]) -> i32 {
             return 1;
         }
     };
-    match dock.show(&mut comp, &device, monitor, &metrics, &layout) {
+    // Four pinned system programs (one running and in front, one running behind), one unpinned and a missing one.
+    let app = |exe: &str, pinned: bool, windows: Vec<usize>| DockItem {
+        pin: Pin { key: exe.to_lowercase(), executable: exe.into(), ..Default::default() },
+        windows,
+        pinned,
+        started: 0,
+    };
+    let items = [
+        app(r"C:\Windows\explorer.exe", true, vec![1]),
+        app(r"C:\Windows\System32\notepad.exe", true, vec![2]),
+        app(r"C:\Windows\System32\cmd.exe", true, vec![]),
+        app(r"C:\Windows\System32\mspaint.exe", true, vec![]),
+        app(r"C:\Windows\System32\Taskmgr.exe", false, vec![3]),
+    ];
+    let scene = DockScene { items: &items, foreground: 1, running_dots: true, start: StartGlyph::Apps, dark_ink: [false; 3] };
+    match dock.show(&mut comp, &device, monitor, &metrics, &layout, &scene) {
         Ok(boxes) => {
             for (piece, r) in boxes {
                 println!("{piece:?}: {},{} {}x{}", r.left, r.top, r.right - r.left, r.bottom - r.top);

@@ -17,7 +17,7 @@ pub use admin_pipe::{
     verify_connected_client,
 };
 pub use icons::{
-    DEFAULT_ICON_CACHE_CAP, DecodedIcon, FAILED_ICON_RETRY_TTL, IconCache, IconDecoder, IconKey,
+    DEFAULT_ICON_CACHE_CAP, DecodedIcon, FAILED_ICON_RETRY_TTL, IconCache, IconDecoder, IconKey, ShellIconDecoder,
     compute_decode_dimensions,
 };
 pub use package_logo::{
