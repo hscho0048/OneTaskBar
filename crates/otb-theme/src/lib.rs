@@ -7,6 +7,7 @@ pub mod icon_shape;
 pub mod lru;
 pub mod material;
 pub mod paint_cache;
+pub mod windows_look;
 
 pub use fluid_look::{
     GLOW_FALLBACK_RGB, GLOW_PRESETS_RGB, GLOW_SILVER_RGB, GrooveEdge, MembraneSheet,
@@ -20,6 +21,7 @@ pub use geometry::{
 pub use glyphs::{GlyphPathCache, SvgCommand, SvgFigure, WifiMark, figures_to_d2d_geometry, lookup_svg_glyph, parse_svg_path};
 pub use icon_shape::{ICON_SUPERELLIPSE_EXPONENT, IconSquircleCache, build_icon_squircle_contour};
 pub use lru::LruCache;
+pub use windows_look::WindowsLook;
 pub use material::{
     DrawCtx, ThemeStyle, TransformGuard, card_edge_stops, card_film_stops, draw_card, draw_film,
     draw_dock_plate, draw_glass_plate, draw_rim, fill_shape, glass_plate_fill, lens_rim_stops, light_dock_stops,

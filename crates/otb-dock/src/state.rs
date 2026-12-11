@@ -1,6 +1,7 @@
 //! Pure dock model: settings from `settings.json` and the app row built from pins and running windows
 //! (`native/src/dock/Dock.cpp:200-262` `Dock::Refresh`, `Dock.cpp:1866-1909` `ReadSettings`).
 
+use otb_theme::{ThemeStyle, WindowsLook};
 use serde_json::Value;
 
 /// One pinned app (`shell/Pins.h`).
@@ -172,6 +173,12 @@ pub struct DockSettings {
     pub edge: crate::layout::Edge,
     /// The Dex bar (`DexDesktop` with UI 9.5 or later, `style::dexStyle`).
     pub dex: bool,
+    /// What the dock's material style is made from (`style::Reload`): UI version, `UITheme` (0 follow Windows, 1
+    /// light, 2 dark), `SeparateDockTheme` with `DockTheme`, `DockOutline`.
+    pub ui_version: i32,
+    pub ui_theme: i32,
+    pub dock_theme: Option<i32>,
+    pub dock_outline: bool,
 }
 
 impl Default for DockSettings {
@@ -181,6 +188,38 @@ impl Default for DockSettings {
 }
 
 impl DockSettings {
+    /// The dock's material style. The dock stays the pale frosted glass in dark mode too; it turns dark only when
+    /// chosen on its own (`SeparateDockTheme` with `DockTheme` 2, or 0 following a dark Windows). C++ followed the
+    /// app's mode (plan §9.1, the user's choice).
+    pub fn theme_style(&self, windows: WindowsLook) -> ThemeStyle {
+        let follow = |mode: i32| mode == 2 || (mode != 1 && windows.apps_dark);
+        ThemeStyle {
+            version: self.ui_version,
+            fluid: self.ui_version >= 100,
+            dark: follow(self.ui_theme),
+            dock_dark: self.dock_theme.is_some_and(follow),
+            dock_outline: self.dock_outline,
+            ..ThemeStyle::default()
+        }
+    }
+
+    /// Dark words on the dock (`Glass95.DockForeground`, then `Dock::UseInk`'s threshold). With Windows'
+    /// transparency effects off the plate sits on an opaque fill, dark or light with the shell's mode, so the screen
+    /// there is known without sampling: 30 % of the plate's tint over it.
+    pub fn dark_ink(style: ThemeStyle, windows: WindowsLook) -> bool {
+        if style.fluid {
+            return style.day;
+        }
+        if windows.transparency {
+            return !style.dock_dark;
+        }
+        // ponytail: the opaque fill's brightness is taken as black or near white with the shell's mode; sample it if
+        // a Windows build turns out to use a mid grey.
+        let behind = if windows.system_dark { 0.0 } else { 0.9 };
+        let own = if style.dock_dark { 0.1 } else { 0.9 };
+        0.7 * behind + 0.3 * own >= 0.55
+    }
+
     pub fn from_json(settings: &Value) -> Self {
         let flag = |key: &str, default: bool| settings.get(key).and_then(Value::as_bool).unwrap_or(default);
         let number = |key: &str, default: i64, lo: i64, hi: i64| {
@@ -221,6 +260,10 @@ impl DockSettings {
             replace_live_tray: flag("DockReplaceLiveTray", false),
             edge: crate::layout::Edge::from_setting(core.as_ref().map_or(3, |s| s.effective_dock_edge(true))),
             dex: core.as_ref().is_some_and(|s| s.effective_ui_version(true) >= 95 && s.dex_desktop),
+            ui_version: core.as_ref().map_or(95, |s| s.effective_ui_version(true)),
+            ui_theme: core.as_ref().map_or(0, |s| s.ui_theme),
+            dock_theme: core.as_ref().filter(|s| s.separate_dock_theme).map(|s| s.dock_theme),
+            dock_outline: core.as_ref().is_some_and(|s| s.dock_outline),
         }
     }
 }
@@ -297,5 +340,22 @@ mod tests {
         let dex = DockSettings::from_json(&json!({"DockEdge": 2, "UIVersion": 100, "DexDesktop": true}));
         assert_eq!((dex.edge, dex.dex), (Edge::Bottom, true), "Dex");
         assert!(!s.dex && !DockSettings::from_json(&json!({"UIVersion": 90, "DexDesktop": true})).dex, "Dex needs UI 9.5");
+    }
+
+    #[test]
+    fn the_dock_stays_pale_in_dark_mode_and_its_ink_reads_on_the_fill() {
+        let dark = WindowsLook { apps_dark: true, system_dark: true, transparency: true };
+        let pale = DockSettings::default().theme_style(dark);
+        assert!(pale.dark && !pale.dock_dark, "dark app, pale dock");
+        let chosen = DockSettings::from_json(&json!({"SeparateDockTheme": true, "DockTheme": 0, "DockOutline": true})).theme_style(dark);
+        assert!(chosen.dock_dark && chosen.dock_outline, "a dock theme of its own follows Windows");
+        assert!(!DockSettings::from_json(&json!({"DockTheme": 2})).theme_style(dark).dock_dark, "DockTheme alone is ignored");
+        // Blurred desktop: words dark on the pale dock. Transparency off on a dark shell: the plate sits on black.
+        assert!(DockSettings::dark_ink(pale, dark));
+        assert!(!DockSettings::dark_ink(pale, WindowsLook { transparency: false, ..dark }));
+        assert!(DockSettings::dark_ink(pale, WindowsLook { transparency: false, ..WindowsLook::default() }));
+        let darker = DockSettings::from_json(&json!({"SeparateDockTheme": true, "DockTheme": 2})).theme_style(WindowsLook::default());
+        assert!(DockSettings::dark_ink(darker, WindowsLook { transparency: false, ..WindowsLook::default() }), "a 30 % dark plate on a light fill still reads light");
+        assert!(!DockSettings::dark_ink(darker, WindowsLook { transparency: false, ..dark }), "and on black, dark");
     }
 }

@@ -294,6 +294,14 @@ impl Dock {
     }
 
     /// With the taskbar hidden (auto-hide, masked), tray clicks need it revealed first: they are handed to the owner.
+    /// Dark or white words on all three pieces; repaints only on a change.
+    pub fn set_dark_ink(&mut self, dark: bool) {
+        if self.dark_ink != [dark; 3] {
+            self.dark_ink = [dark; 3];
+            self.dirty = [true; 3];
+        }
+    }
+
     pub fn set_tray_reveal(&mut self, needed: bool) {
         self.tray.set_defer(needed);
     }
