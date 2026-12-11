@@ -1,5 +1,7 @@
 //! Always-on Dock (4-side + Dex), TopBar, PinnedTrayView, TrayPanel, WindowDrop, WindowPreview
 
+pub mod actions;
+pub mod dock;
 pub mod input;
 pub mod layout;
 pub mod paint;

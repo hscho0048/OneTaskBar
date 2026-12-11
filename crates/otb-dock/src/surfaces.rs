@@ -61,7 +61,7 @@ impl DockSurfaces {
             s.set_dock_glass(true);
             Ok(s)
         };
-        Ok(Self {
+        let dock = Self {
             start: make("One TaskBar \u{b7} start")?,
             apps: make("One TaskBar \u{b7} apps")?,
             status: make("One TaskBar \u{b7} status")?,
@@ -70,7 +70,9 @@ impl DockSurfaces {
             style,
             icons: DockIcons::default(),
             bounds: [Rect::from_xywh(0.0, 0.0, 0.0, 0.0); 3],
-        })
+        };
+        dock.icons.set_wake(dock.apps.hwnd());
+        Ok(dock)
     }
 
     pub fn surface(&self, piece: Piece) -> &Surface {
@@ -181,6 +183,10 @@ impl DockSurfaces {
     }
 
     /// True once after the icon worker delivered a picture the apps row was missing; the owner paints again.
+    pub fn forget_icon(&mut self, key: &str) {
+        self.icons.forget(key);
+    }
+
     pub fn icons_arrived(&self) -> bool {
         self.icons.take_arrived()
     }

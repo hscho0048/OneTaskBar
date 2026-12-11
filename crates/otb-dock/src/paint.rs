@@ -4,7 +4,7 @@
 //! with the input slice.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -21,7 +21,9 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1, D2D1_STROKE_TRANSFORM_TYPE_NORMAL, ID2D1Bitmap,
     ID2D1Brush, ID2D1DeviceContext, ID2D1StrokeStyle,
 };
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_NULL};
 use windows::core::{Interface, Result as WinResult};
 use windows_numerics::Matrix3x2;
 
@@ -99,6 +101,8 @@ pub struct DockIcons {
     failed: HashMap<String, Instant>,
     arrivals: Arrivals,
     arrived: Arc<AtomicBool>,
+    /// The window posted `WM_NULL` when a picture arrives, so a loop asleep in its message wait wakes to paint it.
+    wake: Arc<AtomicIsize>,
     requests: Option<mpsc::Sender<IconKey>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -108,7 +112,8 @@ impl Default for DockIcons {
         let arrivals: Arrivals = Arc::default();
         let arrived = Arc::new(AtomicBool::new(false));
         let (requests, queue) = mpsc::channel::<IconKey>();
-        let (out, flag) = (Arc::clone(&arrivals), Arc::clone(&arrived));
+        let wake = Arc::new(AtomicIsize::new(0));
+        let (out, flag, waker) = (Arc::clone(&arrivals), Arc::clone(&arrived), Arc::clone(&wake));
         let worker = std::thread::Builder::new()
             .name("otb-dock-icons".into())
             .spawn(move || {
@@ -122,6 +127,11 @@ impl Default for DockIcons {
                     out.lock().insert(key, icon);
                     if found {
                         flag.store(true, Ordering::Release);
+                        let window = waker.load(Ordering::Acquire);
+                        if window != 0 {
+                            // SAFETY: a stale window only makes the post fail.
+                            let _ = unsafe { PostMessageW(Some(HWND(window as *mut _)), WM_NULL, WPARAM(0), LPARAM(0)) };
+                        }
                     }
                 }
             })
@@ -137,6 +147,7 @@ impl Default for DockIcons {
             failed: HashMap::new(),
             arrivals,
             arrived,
+            wake,
             requests: worker.is_some().then_some(requests),
             worker,
         }
@@ -153,6 +164,17 @@ impl Drop for DockIcons {
 }
 
 impl DockIcons {
+    /// The window to wake (`WM_NULL`) when a picture arrives.
+    pub fn set_wake(&self, window: HWND) {
+        self.wake.store(window.0 as isize, Ordering::Release);
+    }
+
+    /// Drops what is kept for `key` (its picture source changed), so the next paint asks again.
+    pub fn forget(&mut self, key: &str) {
+        self.bitmaps.remove(key);
+        self.failed.remove(key);
+    }
+
     /// True once since the worker finished a picture the last paint was missing (the owner then repaints the apps).
     pub fn take_arrived(&self) -> bool {
         self.arrived.swap(false, Ordering::AcqRel)
@@ -234,13 +256,9 @@ impl DockIcons {
     }
 }
 
-/// Where the dock asks the shell for a pin's picture (`DockIconSource`, `Dock.cpp:137-141`).
+/// Where the dock asks the shell for a pin's picture: the same file a click starts (`DockIconSource`).
 fn icon_path(item: &DockItem) -> String {
-    let pin = &item.pin;
-    if !pin.app_id.is_empty() && !pin.app_id.contains('\\') {
-        return format!("shell:AppsFolder\\{}", pin.app_id);
-    }
-    if !pin.target.is_empty() { pin.target.clone() } else { pin.executable.clone() }
+    crate::actions::launch_file(item)
 }
 
 fn round_stroke(dc: &DrawCtx<'_>) -> WinResult<ID2D1StrokeStyle> {
