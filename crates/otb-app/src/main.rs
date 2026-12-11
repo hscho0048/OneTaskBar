@@ -186,6 +186,7 @@ enum PanelIntent {
     Quick,
     Notices,
     Start,
+    Drawer,
     /// The search window with this question typed.
     Search(String),
     /// The calendar beside this window.
@@ -343,6 +344,8 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     let mut start_panel: Option<otb_launcher::Panel<otb_launcher::start::Start>> = None;
     // The search window (`SearchPanel`): from Start's field, made at its first opening.
     let mut search_panel: Option<otb_launcher::Panel<otb_launcher::search::Search>> = None;
+    // All apps (`AppDrawer`): from Start's "모든 앱" and the search window's "앱 화면".
+    let mut drawer: Option<otb_launcher::Panel<otb_launcher::drawer::Drawer>> = None;
     let quick_services = otb_launcher::QuickServices {
         audio: Some(Arc::new(AudioService::new_win32())),
         wifi: Some(Arc::new(WifiService::new_win32())),
@@ -727,9 +730,18 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             for request in panel.content.take_requests() {
                 match request {
                     // ponytail: the app drawer and the search window come with their panels; Windows' own meanwhile.
-                    otb_launcher::start::StartRequest::AllApps => otb_shell::start_key_hook::system_start(),
+                    otb_launcher::start::StartRequest::AllApps => intents.push(PanelIntent::Drawer),
                     otb_launcher::start::StartRequest::Search(text) => intents.push(PanelIntent::Search(text)),
                     other => tracing::debug!(?other, "start request"),
+                }
+            }
+        }
+        if let Some(panel) = &mut drawer {
+            panel.frame(&mut comp, &device);
+            animating |= panel.animating();
+            for request in panel.content.take_requests() {
+                match request {
+                    otb_launcher::drawer::DrawerRequest::Search(text) => intents.push(PanelIntent::Search(text)),
                 }
             }
         }
@@ -739,7 +751,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             for request in panel.content.take_requests() {
                 match request {
                     // ponytail: the app drawer comes next; Windows' Start meanwhile.
-                    otb_launcher::search::SearchRequest::AppScreen => otb_shell::start_key_hook::system_start(),
+                    otb_launcher::search::SearchRequest::AppScreen => intents.push(PanelIntent::Drawer),
                     other => tracing::debug!(?other, "search request"),
                 }
             }
@@ -847,8 +859,27 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                         if let Err(e) = panel.open(&mut comp, &device, dock_side(&settings)) {
                             tracing::warn!(%e, "search not shown");
                         }
+                        drawer.iter_mut().for_each(|d| d.hide_now());
                         panel.content.set_query(&text);
                         panel.repaint();
+                    }
+                }
+                PanelIntent::Drawer => {
+                    if drawer.is_none() {
+                        drawer = otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} apps", otb_launcher::drawer::RADIUS, otb_launcher::PanelStyle::Launcher, otb_launcher::drawer::Drawer::new(DataStore::from_env()))
+                            .inspect_err(|e| tracing::warn!(%e, "all apps"))
+                            .ok();
+                    }
+                    if let Some(panel) = &mut drawer {
+                        start_panel.iter_mut().for_each(|p| p.hide_now());
+                        search_panel.iter_mut().for_each(|p| p.hide_now());
+                        quick.iter_mut().for_each(|q| q.hide_now());
+                        notice_panel.iter_mut().for_each(|n| n.hide_now());
+                        panel.set_look(style, motion);
+                        panel.set_owned(vec![dock.hwnd(otb_dock::surfaces::Piece::Start)]);
+                        if let Err(e) = panel.toggle(&mut comp, &device, dock_side(&settings)) {
+                            tracing::warn!(%e, "all apps not shown");
+                        }
                     }
                 }
                 PanelIntent::Calendar(beside) => {
@@ -877,7 +908,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             pacer.wait_frame();
             continue;
         }
-        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(start_panel.as_ref().and_then(|p| p.next_wake())).chain(search_panel.as_ref().and_then(|p| p.next_wake())).chain(now_bar.as_ref().and_then(|b| b.next_wake())).chain(chips.as_ref().and_then(|c| c.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
+        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(start_panel.as_ref().and_then(|p| p.next_wake())).chain(search_panel.as_ref().and_then(|p| p.next_wake())).chain(drawer.as_ref().and_then(|p| p.next_wake())).chain(now_bar.as_ref().and_then(|b| b.next_wake())).chain(chips.as_ref().and_then(|c| c.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
         let mut wait = next.map_or(INFINITE, |w| w.min(Duration::from_secs(3600)).as_millis() as u32);
         if tray_pending.is_some() {
             // Waiting for the revealed taskbar's rescan.
@@ -909,6 +940,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     drop(notice_panel);
     drop(start_panel);
     drop(search_panel);
+    drop(drawer);
     drop(calendar);
     otb_launcher::panel::shutdown_hook();
     drop(top_bar);

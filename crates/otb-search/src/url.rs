@@ -94,6 +94,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn typed_questions_are_encoded_and_only_web_sites_open_as_sites() {
+        // Search: every reserved byte and every non-ASCII one percent-encoded, so the question changes no parameter.
+        assert_eq!(web_address("C# & .NET"), "https://www.google.com/search?q=C%23%20%26%20.NET");
+        assert_eq!(web_address("a&b=c?d+e"), "https://www.google.com/search?q=a%26b%3Dc%3Fd%2Be");
+        assert_eq!(web_address("한글"), "https://www.google.com/search?q=%ED%95%9C%EA%B8%80");
+        // Only http/https (or none, given https://) opens as a site; any other scheme goes to the web search.
+        for other in ["file:///C:/Windows/notepad.exe", "ms-settings:privacy", "shell:startup", "javascript:alert(1)", "mailto:a@b.co", "ftp://example.com"] {
+            assert!(!looks_like_site(other), "{other}");
+            assert!(web_address(other).starts_with("https://www.google.com/search?q="), "{other}");
+        }
+        assert_eq!(web_address("example.com/x"), "https://example.com/x");
+    }
+
+    #[test]
     fn linear_url_classifier_handles_sites_edge_cases_and_searches() {
         assert!(looks_like_site("example.com"));
         assert!(looks_like_site("HTTPS://Sub.Domain-1.co.kr:8443/path?a=1&b=2"));
