@@ -42,6 +42,24 @@ pub fn keep_previous(root_offscreen: bool, found: usize) -> bool {
     root_offscreen && found == 0
 }
 
+/// The button a click on `old_key` (at `old_index` in the list the dock showed) means in a fresh scan's `keys`
+/// (`runtime id|name`): the same key; else the one button of the same name; else, of several with that name, the
+/// one at the same place; else none (the click is refused). Names are compared between two reads of the same process
+/// and locale, never as a condition of their own.
+pub fn rematch(old_key: &str, old_index: usize, keys: &[&str]) -> Option<usize> {
+    if let Some(exact) = keys.iter().position(|k| *k == old_key) {
+        return Some(exact);
+    }
+    let name = |key: &str| key.split_once('|').map_or("", |(_, n)| n).to_owned();
+    let wanted = name(old_key);
+    let same: Vec<usize> = keys.iter().enumerate().filter(|(_, k)| name(k) == wanted).map(|(i, _)| i).collect();
+    match same.as_slice() {
+        [only] => Some(*only),
+        [] => None,
+        many => many.contains(&old_index).then_some(old_index),
+    }
+}
+
 /// Most buttons one scan keeps (`PinnedTrayRead.cpp:81`).
 pub const MAX_TRAY_BUTTONS: usize = 512;
 
@@ -173,6 +191,17 @@ mod tests {
 
     fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT {
         RECT { left: l, top: t, right: r, bottom: b }
+    }
+
+    #[test]
+    fn a_click_finds_its_button_after_the_taskbar_rebuilt_it() {
+        let fresh = ["9|Discord", "8|OneNote", "7|Bluetooth"];
+        assert_eq!(rematch("8|OneNote", 0, &fresh), Some(1), "same key");
+        assert_eq!(rematch("2|Discord", 0, &fresh), Some(0), "new runtime id, one button of that name");
+        let twins = ["5|Steam", "6|Steam", "7|Zoom"];
+        assert_eq!(rematch("1|Steam", 1, &twins), Some(1), "two of that name: the same place");
+        assert_eq!(rematch("1|Steam", 2, &twins), None, "two of that name, the place does not say");
+        assert_eq!(rematch("1|Teams", 0, &fresh), None, "gone");
     }
 
     #[test]

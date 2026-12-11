@@ -38,7 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Interface, Ref, Result as WinResult, implement, w};
 use windows::Win32::System::Com::SAFEARRAY;
 
-use crate::pinned_tray::{keep_previous, MAX_TRAY_BUTTONS, TrayMonitor, accept_tray_button, rect_contains, sort_by_taskbar_axis};
+use crate::pinned_tray::{keep_previous, rematch, MAX_TRAY_BUTTONS, TrayMonitor, accept_tray_button, rect_contains, sort_by_taskbar_axis};
 use crate::tray_pixels::{FrameCapture, TrayIconImage};
 
 /// Posted to every subscribed window when the item list changed (`PinnedTraySource::kChanged`).
@@ -529,10 +529,11 @@ fn worker(shared: &Arc<Shared>) {
         }
 
         for (key, context) in commands {
-            let acted = entries
-                .iter()
-                .find(|e| e.item.key == key)
-                .is_some_and(|e| activate(&automation, e, source, context));
+            // The key as the dock saw it; a taskbar that was hidden rebuilds its buttons with new runtime ids, so the
+            // click is matched again by name and place in the published list (not yet replaced at this point).
+            let old_index = shared.state.lock().items.iter().position(|i| i.key == key).unwrap_or(usize::MAX);
+            let keys: Vec<&str> = entries.iter().map(|e| e.item.key.as_str()).collect();
+            let acted = rematch(&key, old_index, &keys).is_some_and(|i| activate(&automation, &entries[i], source, context));
             let mut st = shared.state.lock();
             if acted {
                 st.counts.actions += 1;
