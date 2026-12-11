@@ -102,6 +102,14 @@ impl RevealEdge {
         }
     }
 
+    /// Where the strip is (pixels).
+    pub fn rect(&self) -> RECT {
+        let mut rect = RECT::default();
+        // SAFETY: reads this object's own window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(self.window, &mut rect) };
+        rect
+    }
+
     pub fn hide(&self) {
         // SAFETY: hides this object's own window.
         let _ = unsafe { ShowWindow(self.window, SW_HIDE) };

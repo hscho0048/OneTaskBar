@@ -755,6 +755,14 @@ impl Dock {
         self.metrics = metrics;
         self.inputs.screen_width = screen_length;
         self.relayout = true;
+        // What hangs off the old place goes with it: popups close (they open at the new place next time), and an
+        // away dock's reveal strip moves now, or the dock could not be called back.
+        self.close_popups();
+        if self.away
+            && let Some(edge) = &self.edge
+        {
+            edge.show(&self.metrics.monitor, self.metrics.edge);
+        }
     }
 
     /// Keep to the apps open on this dock's screen (a secondary dock with `SecondaryDockOpenWindowsOnly`).
@@ -1416,6 +1424,12 @@ mod tests {
         // The strip's notice brings it back with everything running again.
         dock.present(&comp, true);
         assert!(!dock.away && dock.feeds.is_some() && dock.next_wake().is_some());
+        // Away again and the monitor changes: the strip moves to the new monitor's edge at once.
+        dock.away = true;
+        let monitor = RECT { left: 0, top: 0, right: 1600, bottom: 900 };
+        dock.set_place(DockMetrics { monitor, work: monitor, ..metrics }, 1600.0);
+        let strip = dock.edge.as_ref().expect("strip").rect();
+        assert_eq!((strip.left, strip.top, strip.right, strip.bottom), (0, 898, 1600, 900));
     }
 
     #[test]
