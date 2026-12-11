@@ -215,7 +215,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     let _fullscreen_watch = control::FullscreenWatch::start(control.hwnd());
     let mut concealed = false;
     if control::fullscreen_now() {
-        dock.hide();
+        dock.conceal(&mut comp, &device, true)?;
         concealed = true;
         tracing::info!("full screen at start: dock concealed");
     }
@@ -237,11 +237,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             && fullscreen != concealed
         {
             concealed = fullscreen;
-            if fullscreen {
-                dock.hide();
-            } else {
-                dock.show(&mut comp, &device)?;
-            }
+            dock.conceal(&mut comp, &device, fullscreen)?;
             tracing::info!(fullscreen, "dock concealed for a full-screen app");
         }
         let events = control::take_events();

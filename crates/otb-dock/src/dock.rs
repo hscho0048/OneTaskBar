@@ -184,6 +184,8 @@ pub struct Dock {
     edge: Option<crate::auto_hide::RevealEdge>,
     /// The reveal strip was touched: come back on the next frame.
     reveal_pending: bool,
+    /// Away when a full-screen app concealed the dock (it returns the same way).
+    was_away: bool,
 }
 
 /// A drag in progress: the app, where it would land and the previewed row's pinned count.
@@ -255,6 +257,7 @@ impl Dock {
             hide_at: None,
             edge: None,
             reveal_pending: false,
+            was_away: false,
         })
     }
 
@@ -488,6 +491,40 @@ impl Dock {
         self.feeds = None;
         self.tray.detach();
         self.clock_due = None;
+    }
+
+    /// A full-screen app came or went (`Dock::Conceal`): hidden while it is in front; afterwards back as it was —
+    /// slid away (only the reveal strip) if auto-hide had it away, so a video ending does not pop the dock up.
+    pub fn conceal(&mut self, comp: &mut WinComp, device: &GraphicsDevice, concealed: bool) -> WinResult<()> {
+        if concealed {
+            if self.visible {
+                self.was_away = self.away;
+                self.hide();
+            }
+            return Ok(());
+        }
+        if self.visible {
+            return Ok(());
+        }
+        let away = std::mem::take(&mut self.was_away) && self.auto_hide;
+        if away {
+            // Back where it was: placed, not shown, nothing running, only the strip.
+            self.away = true;
+        }
+        self.show(comp, device)?;
+        if away {
+            self.stop_feeds();
+            // Faded out, so the next reveal slides in as usual.
+            self.presence = Tween { from: 0.0, to: 0.0, value: 0.0, ..Tween::default() };
+            if let Some(boxes) = &self.boxes {
+                self.surfaces.apply_presence(boxes, 0.0, self.metrics.at_top);
+                self.surfaces.set_backdrop_presence(0.0);
+            }
+            if let Some(edge) = &self.edge {
+                edge.show(&self.metrics.monitor, self.metrics.at_top);
+            }
+        }
+        Ok(())
     }
 
     /// The dock's own auto-hide (`Dock::SetAutoHide`): on with the Windows taskbar set to hide.
@@ -1057,6 +1094,26 @@ mod tests {
         // The strip's notice brings it back with everything running again.
         dock.present(&comp, true);
         assert!(!dock.away && dock.feeds.is_some() && dock.next_wake().is_some());
+    }
+
+    #[test]
+    fn a_full_screen_app_ending_brings_the_dock_back_as_it_was() {
+        let _com = ComApartment::sta().expect("STA");
+        let device = GraphicsDevice::new().expect("device");
+        let mut comp = WinComp::new(&device).expect("comp");
+        let metrics = DockMetrics { monitor: Default::default(), work: Default::default(), replace: false, at_top: false, spacing: 12.0 };
+        let mut dock = Dock::new(&comp, ThemeStyle::default(), HMONITOR::default(), metrics, inputs(), MotionStyle::default()).expect("dock");
+        dock.set_auto_hide(&comp, true);
+        // Away (slid out) when a full-screen app comes.
+        dock.visible = true;
+        dock.away = true;
+        dock.conceal(&mut comp, &device, true).expect("conceal");
+        assert!(!dock.visible && !dock.away, "hidden while it is in front");
+        // It goes: back to away, nothing running, not popped up.
+        dock.conceal(&mut comp, &device, false).expect("unconceal");
+        assert!(dock.visible && dock.away);
+        assert!(dock.feeds.is_none() && dock.next_wake().is_none());
+        assert_eq!(dock.presence.value, 0.0, "the next reveal fades in");
     }
 
     /// Presses app `from` and drags it well past the drag distance onto slot `to` (not released).
