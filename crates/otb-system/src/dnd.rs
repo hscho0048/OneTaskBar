@@ -77,7 +77,8 @@ mod quiet {
         fn GetActive(&self, profile: *mut PWSTR) -> HRESULT;
     }
 
-    /// Only called through the pointer `GetMoments` returns (never queried for), so its IID is not used.
+    /// Only called through the pointer `GetMoments` returns: never cast or queried for (its IID here is a placeholder;
+    /// a query would fail or reach the wrong interface).
     #[windows_core::interface("00000000-0000-0000-0000-000000000000")]
     pub unsafe trait IQuietMomentsManager: windows_core::IUnknown {
         fn GetAll(&self, count: *mut u32, modes: *mut *mut c_void) -> HRESULT;
@@ -98,14 +99,21 @@ mod quiet {
         }
     }
 
-    /// (active, off, selected) profile names.
+    /// A profile name as the shell gives them ("Microsoft.QuietHoursProfile.…").
+    pub fn is_profile(name: &str) -> bool {
+        const PREFIX: &str = "microsoft.quiethoursprofile.";
+        name.len() > PREFIX.len() && name.is_char_boundary(PREFIX.len()) && name[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+    }
+
+    /// (active, off, selected) profile names; `None` when any of them is not a profile name (an undocumented
+    /// interface whose methods moved in this Windows build: nothing is written through it then).
     pub fn profiles(settings: &IQuietHoursSettings) -> Option<(String, String, Option<String>)> {
         // SAFETY: plain out-string calls on the live interface.
-        unsafe {
-            let off = take(|p| settings.GetOff(p))?;
-            let active = take(|p| settings.GetActive(p))?;
-            Some((active, off, take(|p| settings.GetSelected(p))))
+        let (off, active, selected) = unsafe { (take(|p| settings.GetOff(p))?, take(|p| settings.GetActive(p))?, take(|p| settings.GetSelected(p))) };
+        if !is_profile(&off) || !is_profile(&active) || selected.as_deref().is_some_and(|s| !is_profile(s)) {
+            return None;
         }
+        Some((active, off, selected))
     }
 
     pub fn select(settings: &IQuietHoursSettings, profile: &str) {
@@ -133,11 +141,14 @@ mod quiet {
 /// rule still holds it, ending the current moment.
 pub struct QuietHoursDndBackend {
     on_profile: String,
+    /// The interface answered with something that is not a profile name once: it reads as unavailable and is never
+    /// written to again in this process.
+    broken: bool,
 }
 
 impl Default for QuietHoursDndBackend {
     fn default() -> Self {
-        Self { on_profile: PRIORITY_ONLY_PROFILE.to_owned() }
+        Self { on_profile: PRIORITY_ONLY_PROFILE.to_owned(), broken: false }
     }
 }
 
@@ -152,14 +163,27 @@ impl QuietHoursDndBackend {
 
 impl DndBackend for QuietHoursDndBackend {
     fn read_state(&mut self) -> DndState {
+        if self.broken {
+            return DndState::default();
+        }
         let Some(settings) = Self::settings() else { return DndState::default() };
-        let Some((active, off, selected)) = quiet::profiles(&settings) else { return DndState::default() };
+        let Some((active, off, selected)) = quiet::profiles(&settings) else {
+            self.broken = true;
+            tracing::warn!("quiet hours settings answered unexpectedly: do-not-disturb left alone");
+            return DndState::default();
+        };
         evaluate_quiet_hours_profiles(&active, &off, selected.as_deref())
     }
 
     fn set_enabled(&mut self, enabled: bool) {
+        if self.broken {
+            return;
+        }
         let Some(settings) = Self::settings() else { return };
-        let Some((active, off, selected)) = quiet::profiles(&settings) else { return };
+        let Some((active, off, selected)) = quiet::profiles(&settings) else {
+            self.broken = true;
+            return;
+        };
         let now = evaluate_quiet_hours_profiles(&active, &off, selected.as_deref());
         if now.enabled {
             self.on_profile = active;
@@ -286,6 +310,15 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn only_profile_names_pass_the_guard() {
+        assert!(quiet::is_profile("Microsoft.QuietHoursProfile.PriorityOnly"));
+        assert!(quiet::is_profile("microsoft.quiethoursprofile.Unrestricted"));
+        assert!(!quiet::is_profile("Microsoft.QuietHoursProfile."));
+        assert!(!quiet::is_profile("C:\\Windows"));
+        assert!(!quiet::is_profile("가나다라마바사아자차카타파하가나다라마바사"));
+    }
 
     #[test]
     fn evaluates_automatic_quiet_hours_and_toggles_cleanly() {
