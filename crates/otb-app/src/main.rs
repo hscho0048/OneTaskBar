@@ -165,8 +165,10 @@ fn windows_dark() -> bool {
     read.is_ok() && value == 0
 }
 
-/// The dock's material style from `settings.json` (`style::Reload`): UI version, Fluid, the app and dock colour modes
-/// (`UITheme`, `SeparateDockTheme`/`DockTheme`: 0 follow Windows, 1 light, 2 dark) and `DockOutline`.
+/// The dock's material style from `settings.json` (`style::Reload`): UI version, Fluid, the app colour mode
+/// (`UITheme`: 0 follow Windows, 1 light, 2 dark) and `DockOutline`. The dock stays the pale frosted glass in dark
+/// mode too; it turns dark only when chosen on its own (`SeparateDockTheme` with `DockTheme` 2, or 0 following a
+/// dark Windows). C++ followed the app's mode (plan §9.1).
 fn theme_style(store: &DataStore) -> ThemeStyle {
     let value = store.load_value("settings.json").ok().flatten().filter(|v| v.is_object()).unwrap_or_else(|| serde_json::json!({}));
     let Ok(s) = serde_json::from_value::<otb_core::Settings>(value) else { return ThemeStyle::default() };
@@ -177,7 +179,7 @@ fn theme_style(store: &DataStore) -> ThemeStyle {
         version,
         fluid: version >= 100,
         dark,
-        dock_dark: if s.separate_dock_theme { follow(s.dock_theme) } else { dark },
+        dock_dark: s.separate_dock_theme && follow(s.dock_theme),
         dock_outline: s.dock_outline,
         ..ThemeStyle::default()
     }

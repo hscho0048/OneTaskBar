@@ -224,7 +224,9 @@ impl Dock {
             scratch: Vec::new(),
             hwnds,
             start: StartGlyph::Apps,
-            dark_ink: [false; 3],
+            // `Glass95.DockForeground` until the backdrop is read (`ReadSettings`): dark words on the pale dock,
+            // white on the dark one; Fluid by day or night.
+            dark_ink: [if style.fluid { style.day } else { !style.dock_dark }; 3],
             running_dots: true,
             foreground: 0,
             seconds: false,
