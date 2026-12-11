@@ -111,6 +111,8 @@ pub struct DockIcons {
     pub(crate) glyphs: GlyphPathCache,
     pub(crate) formats: Option<TextFormatCache>,
     pub(crate) clock: Option<crate::status::ClockLayout>,
+    /// The Dex finder label in the UI language (`draw::Label` translates); remade only when the language changes.
+    finder: Option<(otb_i18n::Language, String)>,
     pending: HashSet<IconKey>,
     /// Sources that failed, and when; not asked again before `FAILED_ICON_RETRY_TTL`.
     failed: HashMap<String, Instant>,
@@ -158,6 +160,7 @@ impl Default for DockIcons {
             glyphs: GlyphPathCache::new(24),
             formats: None,
             clock: None,
+            finder: None,
             pending: HashSet::new(),
             failed: HashMap::new(),
             arrivals,
@@ -384,6 +387,11 @@ fn draw_dex_bar(dc: &mut DrawCtx<'_>, write: &IDWriteFactory, layout: &DockLayou
     let white = dc.paint_cache.brush(ctx, dc.generation, Color::from_rgba8(0xFF, 0xFF, 0xFF, 0x59))?;
     let blue: ID2D1Brush = dc.paint_cache.brush(ctx, dc.generation, Color::from_rgba8(0x2F, 0x7F, 0xE0, 0xFF))?.cast()?;
     let label = icons.formats.get_or_insert_with(|| TextFormatCache::new(write)).message(write, 12.0, 400, otb_widgets::text::TextAlign::Leading, false)?;
+    let language = otb_i18n::current_language();
+    if icons.finder.as_ref().is_none_or(|(l, _)| *l != language) {
+        icons.finder = Some((language, otb_i18n::t("파인더")));
+    }
+    let finder = icons.finder.as_ref().map_or("", |(_, text)| text.as_str());
     with_transform(ctx, about, || -> WinResult<()> {
         // SAFETY: fill on the live context.
         unsafe { ctx.FillRoundedRectangle(&rounded(pill, DEX_PILL_HEIGHT / 2.0), &white) };
@@ -395,7 +403,7 @@ fn draw_dex_bar(dc: &mut DrawCtx<'_>, write: &IDWriteFactory, layout: &DockLayou
             }
         });
         let text = Rect::from_ltrb(left + 33.0, pill.top, pill.right - 8.0, pill.bottom);
-        otb_widgets::text::draw_text(ctx, dc.paint_cache, dc.generation, "파인더", &label, text, Color::from_rgba8(0x4E, 0x5A, 0x66, 0xFF))
+        otb_widgets::text::draw_text(ctx, dc.paint_cache, dc.generation, finder, &label, text, Color::from_rgba8(0x4E, 0x5A, 0x66, 0xFF))
     })?;
     // The keys scale and fade with the dock's button motion.
     let show = layout.dex_show_x();
