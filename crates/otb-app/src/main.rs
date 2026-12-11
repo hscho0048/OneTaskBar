@@ -606,11 +606,12 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             panel.frame(&mut comp, &device);
             animating |= panel.animating();
         }
+        let hook_due = otb_launcher::panel::release_hook(std::time::Instant::now());
         if animating {
             pacer.wait_frame();
             continue;
         }
-        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).min();
+        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
         let mut wait = next.map_or(INFINITE, |w| w.min(Duration::from_secs(3600)).as_millis() as u32);
         if tray_pending.is_some() {
             // Waiting for the revealed taskbar's rescan.

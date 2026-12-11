@@ -186,8 +186,10 @@ pub fn run(args: &[String]) -> i32 {
     let mut island_rest = 0u64;
     let mut island_resizes = 0u64;
     // `--calendar`: the calendar panel opens at 1 s (under the top bar's clock with `--topbar`), steps a month at
-    // 2.5 s; its paints at rest are counted from 4 s.
-    let calendar_on = args.iter().any(|a| a == "--calendar");
+    // 2.5 s; its paints at rest are counted from 4 s. With `--calendar-release` it closes at 4 s and the process's
+    // memory is read at 5 s (hidden, surfaces kept) and after the release (`RELEASE_AFTER` later).
+    let release_check = args.iter().any(|a| a == "--calendar-release");
+    let calendar_on = release_check || args.iter().any(|a| a == "--calendar");
     let mut calendar = calendar_on.then(|| otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} calendar", 30.0, otb_launcher::PanelStyle::Rise, otb_launcher::Calendar::default()).ok()).flatten();
     let dock_side = otb_launcher::DockSide { monitor, edge: 3, band: 44.0 + 2.0 * 12.0 };
     let mut calendar_step = 0u8;
@@ -376,6 +378,9 @@ pub fn run(args: &[String]) -> i32 {
             let at = started.elapsed();
             if calendar_step == 0 && at >= Duration::from_secs(1) {
                 calendar_step = 1;
+                if release_check {
+                    println!("before the calendar: {}", memory(&device));
+                }
                 if topbar.is_some() {
                     panel.from_top(1);
                 }
@@ -393,8 +398,22 @@ pub fn run(args: &[String]) -> i32 {
                 calendar_step = 3;
                 calendar_rest = panel.painted();
                 println!("calendar at 4 s: animating {}", panel.animating());
+                if release_check {
+                    panel.close();
+                }
+            } else if release_check && calendar_step == 3 && at >= Duration::from_secs(5) {
+                calendar_step = 4;
+                println!("hidden, surfaces kept ({}): {}", panel.holds_surfaces(), memory(&device));
+            } else if release_check && calendar_step == 4 && at >= Duration::from_secs(6) + otb_launcher::panel::RELEASE_AFTER {
+                calendar_step = 5;
+                let hook = otb_launcher::panel::release_hook(Instant::now());
+                println!("released ({}), hook kept {}: {}", !panel.holds_surfaces(), hook.is_some(), memory(&device));
             }
             panel.frame(&mut comp, &device);
+        }
+        if release_check && calendar_step == 5 && calendar.is_some() && started.elapsed() >= Duration::from_secs(8) + otb_launcher::panel::RELEASE_AFTER {
+            calendar = None;
+            println!("panel dropped: {}", memory(&device));
         }
         if auto_hide && !away_reported && started.elapsed() >= Duration::from_secs(3) {
             away_reported = true;
@@ -496,7 +515,7 @@ pub fn run(args: &[String]) -> i32 {
                 wait = wait.min(Duration::from_millis(16));
             }
         }
-        if calendar.is_some() && calendar_step < 3 {
+        if calendar.is_some() && (calendar_step < 3 || (release_check && (calendar_step < 5 || calendar.is_some()))) {
             wait = wait.min(Duration::from_millis(50));
         }
         if (auto_hide && !revealed_reported) || (more && !more_reported) || (tip && tip_state < 3) || (previews && preview_state < 3) {
@@ -536,4 +555,25 @@ pub fn run(args: &[String]) -> i32 {
         return if ok { 0 } else { 1 };
     }
     0
+}
+
+/// The process's private working set and commit, and the video memory it uses (`QueryVideoMemoryInfo`), in MiB.
+fn memory(device: &otb_gfx::GraphicsDevice) -> String {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2};
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX2 { cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32, ..Default::default() };
+    // SAFETY: fills the local counters for this process.
+    let _ = unsafe { GetProcessMemoryInfo(windows::Win32::System::Threading::GetCurrentProcess(), (&mut counters as *mut PROCESS_MEMORY_COUNTERS_EX2).cast::<PROCESS_MEMORY_COUNTERS>(), counters.cb) };
+    let vram = (|| -> windows::core::Result<u64> {
+        use windows::core::Interface;
+        // SAFETY: plain adapter queries on the live device.
+        unsafe {
+            let adapter: windows::Win32::Graphics::Dxgi::IDXGIAdapter3 = device.dxgi().GetAdapter()?.cast()?;
+            let mut info = windows::Win32::Graphics::Dxgi::DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            adapter.QueryVideoMemoryInfo(0, windows::Win32::Graphics::Dxgi::DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)?;
+            Ok(info.CurrentUsage)
+        }
+    })()
+    .unwrap_or(0);
+    let mib = |b: u64| b as f64 / 1048576.0;
+    format!("private WS {:.1} MiB, commit {:.1} MiB, VRAM {:.1} MiB", mib(counters.PrivateWorkingSetSize as u64), mib(counters.PrivateUsage as u64), mib(vram))
 }

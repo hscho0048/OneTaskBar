@@ -45,6 +45,55 @@ const LEAVE_SECONDS: f64 = 0.145;
 
 type Queue = Rc<RefCell<Vec<(u32, usize, isize)>>>;
 
+/// How long a hidden panel keeps its drawing surfaces (and the hook thread rests) before they are let go.
+pub const RELEASE_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+
+thread_local! {
+    /// One outside-press hook for the panels, which open one at a time: switching panels hands it over instead of
+    /// installing another (`LauncherPanel::OutsideHook`). With no panel open it rests, and goes after
+    /// [`RELEASE_AFTER`] ([`release_hook`]).
+    static HOOK: RefCell<(Option<otb_widgets::OutsidePress>, Option<Instant>)> = const { RefCell::new((None, None)) };
+}
+
+fn watch_outside(target: HWND, area: RECT) {
+    HOOK.with(|h| {
+        let mut h = h.borrow_mut();
+        h.1 = None;
+        match &h.0 {
+            Some(press) => press.retarget(target, area),
+            None => h.0 = Some(otb_widgets::OutsidePress::start(target, CLOSE, area)),
+        }
+    });
+}
+
+fn unwatch_outside(target: HWND) {
+    HOOK.with(|h| {
+        let mut h = h.borrow_mut();
+        let ours = h.0.as_ref().is_some_and(|p| p.watching()) && HOOK_TARGET.with(|t| t.get()) == target.0 as isize;
+        if ours && let Some(press) = &h.0 {
+            press.retarget(HWND::default(), RECT::default());
+            h.1 = Some(Instant::now());
+        }
+    });
+}
+
+thread_local! {
+    static HOOK_TARGET: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+}
+
+/// The resting hook goes once no panel used it for [`RELEASE_AFTER`]; returns when to look again.
+pub fn release_hook(now: Instant) -> Option<Instant> {
+    HOOK.with(|h| {
+        let mut h = h.borrow_mut();
+        let since = h.1?;
+        if now.saturating_duration_since(since) >= RELEASE_AFTER {
+            *h = (None, None);
+            return None;
+        }
+        Some(since + RELEASE_AFTER)
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PanelStyle {
     Launcher,
@@ -140,13 +189,14 @@ pub struct Panel<C: PanelContent> {
     spots: Vec<(Rect, i32)>,
     hover: Option<i32>,
     down: Option<i32>,
-    outside: Option<otb_widgets::OutsidePress>,
     /// Windows whose presses do not count as outside (the dock piece or top bar that opened it).
     owned: Vec<HWND>,
     /// The next opening hangs under the top bar: 1 at its left end, 2 at its right.
     top_next: u8,
     top_side: u8,
     dirty: bool,
+    /// Hidden since: the surfaces and caches go after [`RELEASE_AFTER`].
+    hidden_at: Option<Instant>,
     geom_cache: GeometryCache,
     paint_cache: PaintCache,
     glyphs: GlyphPathCache,
@@ -211,11 +261,11 @@ impl<C: PanelContent> Panel<C> {
             spots: Vec::new(),
             hover: None,
             down: None,
-            outside: None,
             owned: Vec::new(),
             top_next: 0,
             top_side: 0,
             dirty: false,
+            hidden_at: None,
             geom_cache: GeometryCache::new(32),
             paint_cache: PaintCache::new(16, 8),
             glyphs: GlyphPathCache::new(16),
@@ -273,10 +323,30 @@ impl<C: PanelContent> Panel<C> {
         }
     }
 
-    /// Its own next wake while open (none while closed).
+    /// Its own next wake: the content's while open, the release while hidden with its surfaces kept.
     pub fn next_wake(&self) -> Option<std::time::Duration> {
-        let due = self.content.due().filter(|_| self.surface.visible())?;
-        Some(due.saturating_duration_since(Instant::now()))
+        let due = if self.surface.visible() { self.content.due() } else { self.hidden_at.map(|at| at + RELEASE_AFTER) };
+        Some(due?.saturating_duration_since(Instant::now()))
+    }
+
+    /// Hidden for [`RELEASE_AFTER`]: the drawing surfaces and caches are let go (made again at the next opening).
+    fn release_idle(&mut self, now: Instant) {
+        let Some(at) = self.hidden_at else { return };
+        if now.saturating_duration_since(at) < RELEASE_AFTER || self.surface.visible() {
+            return;
+        }
+        self.hidden_at = None;
+        self.surface.release_backing();
+        self.geom_cache.clear();
+        self.paint_cache.clear();
+        self.glyphs.clear();
+        self.formats = None;
+        tracing::debug!(title = %self.title(), "panel surfaces released");
+    }
+
+    /// Whether it holds drawing surfaces now.
+    pub fn holds_surfaces(&self) -> bool {
+        self.surface.backing_allocated()
     }
 
     /// The content changed outside a press (the owner's data): drawn again on the next frame.
@@ -336,7 +406,9 @@ impl<C: PanelContent> Panel<C> {
         self.surface.show(comp)?;
         // SAFETY: brings the panel's own window forward so it takes Escape and notices losing activation.
         let _ = unsafe { SetForegroundWindow(self.surface.hwnd()) };
-        self.outside = Some(otb_widgets::OutsidePress::start(self.surface.hwnd(), CLOSE, self.window_rect()));
+        HOOK_TARGET.with(|t| t.set(self.surface.hwnd().0 as isize));
+        watch_outside(self.surface.hwnd(), self.window_rect());
+        self.hidden_at = None;
         self.last_frame = Some(now);
         tracing::debug!(title = %self.title(), "panel open");
         Ok(())
@@ -353,7 +425,7 @@ impl<C: PanelContent> Panel<C> {
         if !self.visible() {
             return;
         }
-        self.outside = None;
+        unwatch_outside(self.surface.hwnd());
         if !self.animations {
             self.hide_now();
             return;
@@ -380,7 +452,10 @@ impl<C: PanelContent> Panel<C> {
 
     /// Gone at once, without the closing motion (another panel takes its place).
     pub fn hide_now(&mut self) {
-        self.outside = None;
+        unwatch_outside(self.surface.hwnd());
+        if self.surface.visible() {
+            self.hidden_at = Some(Instant::now());
+        }
         self.closing = false;
         self.leave = -1.0;
         self.appear = 1.0;
@@ -599,6 +674,7 @@ impl<C: PanelContent> Panel<C> {
             }
         }
         let now = Instant::now();
+        self.release_idle(now);
         if self.content.due().is_some_and(|due| now >= due) {
             self.time_changed();
         }
@@ -654,7 +730,7 @@ impl<C: PanelContent> Panel<C> {
 
 impl<C: PanelContent> Drop for Panel<C> {
     fn drop(&mut self) {
-        self.outside = None;
+        unwatch_outside(self.surface.hwnd());
     }
 }
 

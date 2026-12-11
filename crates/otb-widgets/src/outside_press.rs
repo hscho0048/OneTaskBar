@@ -34,7 +34,7 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
         let pt = unsafe { (*(lparam.0 as *const MSLLHOOKSTRUCT)).pt };
         // SAFETY: the calling (hook) thread's id.
         let me = unsafe { GetCurrentThreadId() };
-        if let Some(watch) = WATCHES.lock().iter().find(|w| w.thread == me) {
+        if let Some(watch) = WATCHES.lock().iter().find(|w| w.thread == me && w.target != 0) {
             let r = watch.area;
             if !(pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom) {
                 // The point goes with it (as a mouse message's lParam), for an owner that keeps some places its own.
@@ -80,6 +80,19 @@ impl OutsidePress {
             })
             .ok();
         Self { id: key, thread, worker }
+    }
+
+    /// Another popup takes the watch (or none, `HWND::default()`: it rests and posts nothing), so one hook thread
+    /// serves popups that open one at a time.
+    pub fn retarget(&self, target: HWND, area: RECT) {
+        if let Some(watch) = WATCHES.lock().iter_mut().find(|w| w.id == self.id) {
+            (watch.target, watch.area) = (target.0 as isize, area);
+        }
+    }
+
+    /// Whether it watches for a popup now.
+    pub fn watching(&self) -> bool {
+        WATCHES.lock().iter().any(|w| w.id == self.id && w.target != 0)
     }
 
     /// The popup moved or changed size.
