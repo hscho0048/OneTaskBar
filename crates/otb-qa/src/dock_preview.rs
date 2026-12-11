@@ -570,6 +570,7 @@ pub fn run(args: &[String]) -> i32 {
             let _ = MsgWaitForMultipleObjectsEx(None, wait.as_millis() as u32, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         }
     }
+    otb_launcher::panel::shutdown_hook();
     dock.hide();
     // (With the card the pill plays on afterwards, its bars moving: not a resting island.)
     if let Some(island) = &island

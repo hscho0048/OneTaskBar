@@ -81,6 +81,11 @@ thread_local! {
     static HOOK_TARGET: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
 }
 
+/// Ends the panels' hook now (the owner, before it leaves: never left to a thread-local's drop at process exit).
+pub fn shutdown_hook() {
+    HOOK.with(|h| *h.borrow_mut() = (None, None));
+}
+
 /// The resting hook goes once no panel used it for [`RELEASE_AFTER`]; returns when to look again.
 pub fn release_hook(now: Instant) -> Option<Instant> {
     HOOK.with(|h| {

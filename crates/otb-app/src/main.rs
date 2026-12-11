@@ -692,6 +692,9 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     drop(hook);
     drop(notice_sub);
     drop(island);
+    drop(quick);
+    drop(calendar);
+    otb_launcher::panel::shutdown_hook();
     drop(top_bar);
     drop(others);
     drop(dock);
