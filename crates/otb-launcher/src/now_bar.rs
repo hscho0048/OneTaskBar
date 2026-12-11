@@ -254,6 +254,26 @@ impl NowBar {
         }
     }
 
+    /// The app whose track plays (its AppUserModelID, or an older player's executable), empty when nothing plays.
+    pub fn playing_app(&self) -> &str {
+        if self.media.active { &self.media.app_id } else { "" }
+    }
+
+    /// The capsule on `monitor` in screen pixels while it shows there: where a minimising media window flies to.
+    pub fn flight_target(&self, monitor: HMONITOR) -> Option<RECT> {
+        let dock = self.dock?;
+        if !self.shown || dock.monitor != monitor {
+            return None;
+        }
+        let (capsule, _) = self.boxes()?;
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // SAFETY: an initialised info block.
+        let _ = unsafe { GetMonitorInfoW(dock.monitor, &mut info) };
+        let (s, m) = (self.surface.scale(), info.rcMonitor);
+        let px = |v: f32| (v * s).round() as i32;
+        Some(RECT { left: m.left + px(capsule.x), top: m.top + px(capsule.y), right: m.left + px(capsule.x + capsule.w), bottom: m.top + px(capsule.y + capsule.h) })
+    }
+
     pub fn capsule_right(&self) -> Option<f32> {
         let (capsule, _) = self.boxes()?;
         self.shown.then_some(capsule.x + capsule.w)

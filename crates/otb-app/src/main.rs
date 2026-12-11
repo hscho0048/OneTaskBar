@@ -206,6 +206,32 @@ enum PanelIntent {
     Fullscreen,
 }
 
+/// What the media window flight asks of the app: something plays (the Now Bar's track), the option and motion are on;
+/// a window is the playing app's when its AppUserModelID or executable is the session's; the capsule is the Now Bar's.
+struct FlightFeed<'a> {
+    bar: Option<&'a otb_launcher::now_bar::NowBar>,
+    on: bool,
+}
+
+impl otb_desktop::flight::FlightHooks for FlightFeed<'_> {
+    fn enabled(&self) -> bool {
+        self.on && self.bar.is_some_and(|b| !b.playing_app().is_empty())
+    }
+
+    fn media(&self, window: windows::Win32::Foundation::HWND) -> bool {
+        let Some(app) = self.bar.map(|b| b.playing_app().to_lowercase()).filter(|a| !a.is_empty()) else { return false };
+        otb_dock::app_windows::list_app_windows(false).iter().any(|w| {
+            let exe = std::path::Path::new(&w.executable).file_name().map(|f| f.to_string_lossy().to_lowercase()).unwrap_or_default();
+            w.handle == window.0 as usize && (w.app_id.to_lowercase() == app || exe == app)
+        })
+    }
+
+    fn target(&self, monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> Option<(windows::Win32::Foundation::RECT, windows::Win32::Foundation::HWND)> {
+        let bar = self.bar?;
+        bar.flight_target(monitor).map(|r| (r, bar.hwnd()))
+    }
+}
+
 /// Windows' own "animation effects" (`SPI_GETCLIENTAREAANIMATION`); motion runs only with them.
 fn system_animations() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW};
@@ -473,6 +499,15 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     let mut gallery: Option<otb_launcher::Panel<otb_launcher::gallery::Gallery>> = None;
     // The full-screen media sheet (`FullscreenMedia`): made on first use, everything large let go as it hides.
     let mut fullscreen: Option<otb_launcher::Panel<otb_launcher::fullscreen::Fullscreen>> = None;
+    // The playing app's window folding into the Now Bar's capsule (`MediaFlight`): only with the guard's lease (which
+    // gives Windows' minimise animation back after a crash) and the option on.
+    let flight_on = settings.animations && system_animations() && settings.theme_style(otb_theme::WindowsLook::read()).glass95();
+    let mut flight = lease_path
+        .clone()
+        .filter(|_| DataStore::from_env().load_settings().is_ok_and(|s| s.media_window_animation) && now_bar.is_some())
+        .map(|lease| otb_desktop::flight::MediaFlight::new(Some(lease)));
+    let mut flight_last = std::time::Instant::now();
+    let mut flight_app = String::new();
     // The power menus act only in the real app (not under an isolated data folder).
     if std::env::var_os("ONETASKBAR_DATA_FOLDER").is_none() {
         otb_launcher::system_actions::allow();
@@ -1014,6 +1049,25 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             panel.frame(&mut comp, &device);
             animating |= panel.animating();
         }
+        if let Some(flying) = &mut flight {
+            let feed = FlightFeed { bar: now_bar.as_ref(), on: flight_on };
+            let app = now_bar.as_ref().map_or(String::new(), |b| b.playing_app().to_owned());
+            if app != flight_app {
+                flight_app = app;
+                flying.refresh(&comp, &feed);
+            }
+            flying.pump(&comp, &feed);
+            let now = std::time::Instant::now();
+            if flying.flying() {
+                flying.step(&comp, now.duration_since(flight_last).as_secs_f64());
+                animating = true;
+            }
+            flight_last = now;
+            if flying.take_landed() {
+                device.trim();
+                comp.trim();
+            }
+        }
         if let Some(panel) = &mut fullscreen {
             panel.frame(&mut comp, &device);
             animating |= panel.animating();
@@ -1332,7 +1386,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             pacer.wait_frame();
             continue;
         }
-        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(start_panel.as_ref().and_then(|p| p.next_wake())).chain(search_panel.as_ref().and_then(|p| p.next_wake())).chain(drawer.as_ref().and_then(|p| p.next_wake())).chain(detail.as_ref().and_then(|p| p.next_wake())).chain(overview.as_ref().and_then(|p| p.next_wake())).chain(gallery.as_ref().and_then(|p| p.next_wake())).chain(fullscreen.as_ref().and_then(|p| p.next_wake())).chain(switcher.as_ref().and_then(|p| p.next_wake())).chain(banners.as_ref().and_then(|b| b.next_wake())).chain(buds_popup.as_ref().and_then(|p| p.next_wake())).chain(hud.as_ref().and_then(|h| h.next_wake())).chain(now_bar.as_ref().and_then(|b| b.next_wake())).chain(chips.as_ref().and_then(|c| c.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
+        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(start_panel.as_ref().and_then(|p| p.next_wake())).chain(search_panel.as_ref().and_then(|p| p.next_wake())).chain(drawer.as_ref().and_then(|p| p.next_wake())).chain(detail.as_ref().and_then(|p| p.next_wake())).chain(overview.as_ref().and_then(|p| p.next_wake())).chain(gallery.as_ref().and_then(|p| p.next_wake())).chain(fullscreen.as_ref().and_then(|p| p.next_wake())).chain(flight.as_ref().and_then(|f| f.next_wake())).chain(switcher.as_ref().and_then(|p| p.next_wake())).chain(banners.as_ref().and_then(|b| b.next_wake())).chain(buds_popup.as_ref().and_then(|p| p.next_wake())).chain(hud.as_ref().and_then(|h| h.next_wake())).chain(now_bar.as_ref().and_then(|b| b.next_wake())).chain(chips.as_ref().and_then(|c| c.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
         let mut wait = next.map_or(INFINITE, |w| w.min(Duration::from_secs(3600)).as_millis() as u32);
         if tray_pending.is_some() {
             // Waiting for the revealed taskbar's rescan.
@@ -1369,6 +1423,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     drop(overview);
     drop(gallery);
     drop(fullscreen);
+    drop(flight);
     drop(switcher);
     drop(banners);
     drop(buds_popup);
