@@ -45,6 +45,8 @@ pub struct MediaState {
     pub artist: String,
     pub app_id: String,
     pub has_cover: bool,
+    /// The track's cover, decoded once per track.
+    pub cover: Option<crate::media_cover::CoverImage>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -88,6 +90,7 @@ pub struct WinRtMediaBackend {
     cached_artist: String,
     cached_app: String,
     cached_has_cover: bool,
+    cached_cover: Option<crate::media_cover::CoverImage>,
 }
 
 impl WinRtMediaBackend {
@@ -101,6 +104,7 @@ impl WinRtMediaBackend {
             cached_artist: String::new(),
             cached_app: String::new(),
             cached_has_cover: false,
+            cached_cover: None,
         }
     }
 
@@ -112,11 +116,19 @@ impl WinRtMediaBackend {
         if let Ok(op) = session.TryGetMediaPropertiesAsync()
             && let Ok(props) = op.join()
         {
-            self.cached_title = props.Title().map(|h| h.to_string_lossy()).unwrap_or_default();
-            self.cached_artist = props.Artist().map(|h| h.to_string_lossy()).unwrap_or_default();
-            self.cached_has_cover = props.Thumbnail().is_ok();
+            let title = props.Title().map(|h| h.to_string_lossy()).unwrap_or_default();
+            let artist = props.Artist().map(|h| h.to_string_lossy()).unwrap_or_default();
+            let thumbnail = props.Thumbnail().ok();
+            // The cover is read once per track (the properties come again with every timeline change).
+            if title != self.cached_title || artist != self.cached_artist || self.cached_has_cover != thumbnail.is_some() {
+                self.cached_cover = thumbnail.as_ref().and_then(crate::media_cover::read_cover);
+            }
+            self.cached_title = title;
+            self.cached_artist = artist;
+            self.cached_has_cover = thumbnail.is_some();
         } else {
             self.cached_has_cover = false;
+            self.cached_cover = None;
         }
     }
 
@@ -251,6 +263,7 @@ impl MediaBackend for WinRtMediaBackend {
             artist: self.cached_artist.clone(),
             app_id: self.cached_app.clone(),
             has_cover: self.cached_has_cover,
+            cover: self.cached_cover.clone(),
             ..MediaState::default()
         };
 

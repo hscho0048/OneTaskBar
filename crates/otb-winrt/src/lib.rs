@@ -1,6 +1,7 @@
 //! Singleton WinRT services (MediaSession, NotificationFeed, Activation, Images, Radios, WallpaperPreset, Geolocator).
 
 pub mod geolocator;
+pub mod media_cover;
 pub mod media_session;
 pub mod notification_activation;
 pub mod notification_feed;

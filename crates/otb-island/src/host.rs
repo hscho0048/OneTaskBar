@@ -16,6 +16,7 @@ use otb_gfx::{GraphicsDevice, Surface, WinComp};
 use otb_system::audio::{AudioCommand, AudioState, AudioWorkerDriver};
 use otb_theme::{CornerShape, DrawCtx, GeometryCache, GlyphPathCache, PaintCache, fill_shape, stroke_shape, to_d2d_color};
 use otb_winrt::media_session::{MediaCommand, MediaState, MediaWorkerDriver, WinRtMediaBackend};
+use otb_winrt::media_cover::CoverPixels;
 use otb_winrt::service::Subscription;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -72,6 +73,26 @@ pub struct Island {
     formats: Option<TextFormatCache>,
     painted: u64,
     resizes: u64,
+    media_service: Option<Arc<otb_winrt::media_session::MediaSessionService>>,
+    /// The track's cover on the device: (the picture it was made from, the bitmap).
+    cover: Option<(usize, windows::Win32::Graphics::Direct2D::ID2D1Bitmap)>,
+    /// The pressable places of the last picture (host DIPs).
+    spots: Vec<(Rect, Spot)>,
+    /// While the card is open: a press anywhere outside it closes it (`OutsideHook`).
+    outside: Option<(otb_widgets::OutsideClickHook, otb_widgets::OutsideClickToken)>,
+    outside_hit: Rc<std::cell::Cell<bool>>,
+    /// A synthetic track (previews): device and session events do not replace it.
+    probe: bool,
+}
+
+/// What a place on the card does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spot {
+    Head,
+    Seek,
+    Back,
+    Play,
+    Forward,
 }
 
 fn union(a: Rect, b: Rect) -> Rect {
@@ -125,6 +146,12 @@ impl Island {
             formats: None,
             painted: 0,
             resizes: 0,
+            media_service: services.media.clone(),
+            cover: None,
+            spots: Vec::new(),
+            outside: None,
+            outside_hit: Rc::default(),
+            probe: false,
         };
         island.read_signals(Instant::now());
         Ok(island)
@@ -164,7 +191,86 @@ impl Island {
 
     /// The playing bars move: a compact media pill (or its neighbour circle) while playing.
     fn bars(&self) -> bool {
-        self.media.playing && self.surface.visible() && self.state.content.kind == Kind::Compact && self.state.content.source == Source::Media
+        self.media.playing && self.surface.visible() && matches!(self.state.content.kind, Kind::Compact | Kind::Card) && self.state.content.source == Source::Media
+    }
+
+    /// A synthetic track in place of the playing one (`ProbeMedia`, previews and checks).
+    #[doc(hidden)]
+    pub fn probe_media(&mut self, media: MediaState) {
+        self.probe = true;
+        let live = media.active && !media.title.is_empty();
+        self.media = media;
+        self.state.set_live(if live { vec![Source::Media] } else { Vec::new() }, Instant::now());
+        self.wake();
+    }
+
+    /// A press at `at` (host DIPs) (`Press`): a compact pill opens its card, a neighbour comes into the pill, the
+    /// card's keys act on the session, anywhere else on the card folds it.
+    pub fn press(&mut self, at: Point, now: Instant) {
+        let inside = |r: Rect| at.x >= r.left && at.x < r.right && at.y >= r.top && at.y < r.bottom;
+        match self.state.content.kind {
+            Kind::Compact => {
+                if let Some(i) = (0..self.state.neighbours.len()).find(|i| inside(satellite(self.state.to, *i, 1.0))) {
+                    self.state.press_neighbour(i, now);
+                } else if inside(self.state.to) {
+                    self.state.set_expanded(true, now);
+                }
+            }
+            Kind::Card => {
+                let spot = self.spots.iter().rev().find(|(r, _)| inside(*r)).copied();
+                let send = |command| {
+                    if let Some(service) = &self.media_service {
+                        service.send(command);
+                    }
+                };
+                match spot {
+                    Some((_, Spot::Play)) => send(MediaCommand::PlayPause),
+                    Some((r, Spot::Seek)) if self.media.can_seek && self.media.duration > 0.0 => {
+                        let k = ((at.x - r.left) / (r.right - r.left)).clamp(0.0, 1.0) as f64;
+                        send(MediaCommand::SeekSeconds(k * self.media.duration));
+                    }
+                    Some((_, which @ (Spot::Back | Spot::Forward))) => {
+                        let forward = which == Spot::Forward;
+                        if skips_track(&self.media) {
+                            send(if forward { MediaCommand::Next } else { MediaCommand::Previous });
+                        } else {
+                            let to = (current_position(&self.media) + if forward { 10.0 } else { -10.0 }).clamp(0.0, self.media.duration);
+                            send(MediaCommand::SeekSeconds(to));
+                        }
+                    }
+                    Some((_, Spot::Seek)) => {}
+                    Some((_, Spot::Head)) | None => self.state.set_expanded(false, now),
+                }
+            }
+            _ => {}
+        }
+        self.wake();
+    }
+
+    /// The outside-press hook lives exactly while the card is open.
+    fn follow_card(&mut self) {
+        let open = self.state.content.kind == Kind::Card;
+        if open && self.outside.is_none() {
+            let manager = otb_widgets::OutsideClickManager::new();
+            let hit = Rc::clone(&self.outside_hit);
+            let token = manager.register(self.card_screen_rect(), true, None, Box::new(move || hit.set(true)));
+            if let Ok(hook) = otb_widgets::OutsideClickHook::install(manager) {
+                self.outside = Some((hook, token));
+            }
+        } else if !open {
+            self.outside = None;
+        }
+    }
+
+    /// The opened card on screen (physical pixels).
+    fn card_screen_rect(&self) -> Rect {
+        let mut window = windows::Win32::Foundation::RECT::default();
+        // SAFETY: plain window read.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(self.surface.hwnd(), &mut window) };
+        let s = self.surface.scale();
+        let to = self.state.to;
+        let x = |dip: f32| window.left as f32 + (dip - self.placed.left) * s;
+        Rect::from_ltrb(x(to.left), window.top as f32 + to.top * s, x(to.right), window.top as f32 + to.bottom * s)
     }
 
     pub fn animating(&self) -> bool {
@@ -190,6 +296,7 @@ impl Island {
         }
         if let Some(latest) = self.media_sub.as_ref().and_then(|s| s.receiver().try_iter().last())
             && latest != self.media
+            && !self.probe
         {
             let live = latest.active && !latest.title.is_empty();
             let was = self.media.active && !self.media.title.is_empty();
@@ -221,11 +328,19 @@ impl Island {
                     }
                     self.on_ac = Some(ac);
                 }
-                // ponytail: presses open the cards with the next slice.
+                WM_LBUTTONUP => {
+                    let at = self.host_point((l & 0xFFFF) as i16 as i32, ((l >> 16) & 0xFFFF) as i16 as i32);
+                    self.press(at, now);
+                }
                 _ => {}
             }
         }
+        if self.outside_hit.take() {
+            self.state.set_expanded(false, now);
+            self.last_frame.get_or_insert(now);
+        }
         self.read_signals(now);
+        self.follow_card();
         if self.state.deadline().is_some_and(|at| now >= at) {
             self.state.expire(now, false);
             self.last_frame.get_or_insert(now);
@@ -282,9 +397,10 @@ impl Island {
         let scale = self.surface.scale();
         let elapsed = self.started.elapsed().as_secs_f64();
         let (state, media) = (&self.state, &self.media);
-        let Self { surface, geom_cache, paint_cache, glyphs, formats, .. } = self;
+        let Self { surface, geom_cache, paint_cache, glyphs, formats, cover, spots, .. } = self;
         let formats = formats.get_or_insert_with(|| TextFormatCache::new(write));
         let mut text = Text { write, formats };
+        spots.clear();
         surface.draw(comp, |ctx| {
             // SAFETY: valid device context scaled to DIPs by `Surface::draw`; moved into host coordinates.
             unsafe {
@@ -293,9 +409,15 @@ impl Island {
                 ctx.GetTransform(&mut before);
                 ctx.SetTransform(&(Matrix3x2::translation(-offset.left, 0.0) * before));
             }
+            // The cover on this device, made once per picture.
+            let key = media.cover.as_ref().map_or(0, |c| std::sync::Arc::as_ptr(&c.0) as usize);
+            if cover.as_ref().map(|c| c.0) != Some(key) {
+                *cover = media.cover.as_ref().and_then(|c| cover_bitmap(ctx, &c.0)).map(|b| (key, b));
+            }
             let mut dc = DrawCtx { ctx, factory, geom_cache, paint_cache, generation };
+            let mut kit = Kit { glyphs, text: &mut text, cover: cover.as_ref().map(|c| &c.1), spots };
             // ponytail: a failed draw keeps the last picture; the next change paints again.
-            let _ = draw(&mut dc, glyphs, &mut text, state, media, scale, elapsed);
+            let _ = draw(&mut dc, &mut kit, state, media, scale, elapsed);
         })?;
         self.painted += 1;
         Ok(())
@@ -347,13 +469,21 @@ fn shape_of(kind: Kind, box_: Rect) -> CornerShape {
 }
 
 /// The black island and what it shows (`Render`, `DrawCompact`, `DrawLevel`).
+/// What the pictures draw with: glyphs, words, the cover, and where the presses go.
+struct Kit<'a, 'b> {
+    glyphs: &'a mut GlyphPathCache,
+    text: &'a mut Text<'b>,
+    cover: Option<&'a windows::Win32::Graphics::Direct2D::ID2D1Bitmap>,
+    spots: &'a mut Vec<(Rect, Spot)>,
+}
+
 /// DirectWrite for the island's words.
 struct Text<'a> {
     write: &'a IDWriteFactory,
     formats: &'a mut TextFormatCache,
 }
 
-fn draw(dc: &mut DrawCtx<'_>, glyphs: &mut GlyphPathCache, text: &mut Text<'_>, state: &IslandState, media: &MediaState, scale: f32, elapsed: f64) -> WinResult<()> {
+fn draw(dc: &mut DrawCtx<'_>, kit: &mut Kit<'_, '_>, state: &IslandState, media: &MediaState, scale: f32, elapsed: f64) -> WinResult<()> {
     let black = Color::from_rgba8(0, 0, 0, 255);
     let edge = Color::new(0.0, 0.0, 0.0, 0.34);
     let content = state.content;
@@ -371,33 +501,215 @@ fn draw(dc: &mut DrawCtx<'_>, glyphs: &mut GlyphPathCache, text: &mut Text<'_>, 
     if content.kind == Kind::Idle {
         return Ok(());
     }
-    // The content waits until the shape is most of the way there, then fades in.
-    // ponytail: C++ also blurs it in (6 DIPs); the blur comes with the cards' slice.
+    // The content waits until the shape is most of the way there, then comes in out of a blur (`Soft`).
     let shown = smooth((state.content_age - 0.1) / 0.24);
     if shown <= 0.0 {
         return Ok(());
     }
-    // Laid out at the settled size, so the words do not slide while the shape springs.
+    // Laid out at the settled size, so the words do not slide while the shape springs; clipped to the shape now.
     let box_ = state.to;
-    let params = windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS1 {
-        contentBounds: rect(state.current),
-        geometricMask: std::mem::ManuallyDrop::new(None),
-        maskAntialiasMode: windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-        maskTransform: Matrix3x2::identity(),
-        opacity: shown,
-        opacityBrush: std::mem::ManuallyDrop::new(None),
-        layerOptions: windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS1_NONE,
-    };
-    // SAFETY: the layer is popped below on the same context.
-    unsafe { dc.ctx.PushLayer(&params, None) };
-    let out = match content.kind {
-        Kind::Compact if content.source == Source::Media => draw_media_pill(dc, box_, media, elapsed),
-        Kind::Volume | Kind::Charge => draw_level(dc, glyphs, text, box_, &content, state.level_shown, elapsed),
+    let mask: ID2D1Geometry = dc.geom_cache.get_or_build(dc.factory, state.current, shape)?;
+    soft(dc, (1.0 - shown) * 6.0, shown, &mask, state.current, &mut |dc| match content.kind {
+        Kind::Compact if content.source == Source::Media => draw_media_pill(dc, kit, box_, media, elapsed),
+        Kind::Volume | Kind::Charge => draw_level(dc, kit.glyphs, kit.text, box_, &content, state.level_shown, elapsed),
+        Kind::Card if content.source == Source::Media => draw_media_card(dc, kit, box_, media, elapsed),
         _ => Ok(()),
+    })
+}
+
+/// Draws `body` inside `clip` (an origin geometry placed at `at`) at `opacity`, blurred by `blur` DIPs while that is
+/// more than a hair (`island::Soft`): recorded into a command list only then, so a settled picture costs nothing.
+fn soft(dc: &mut DrawCtx<'_>, blur: f32, opacity: f32, clip: &ID2D1Geometry, at: Rect, body: &mut dyn FnMut(&mut DrawCtx<'_>) -> WinResult<()>) -> WinResult<()> {
+    use windows::Win32::Graphics::Direct2D::Common::D2D1_COMPOSITE_MODE_SOURCE_OVER;
+    use windows::Win32::Graphics::Direct2D::{CLSID_D2D1GaussianBlur, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_PROPERTY_TYPE_FLOAT};
+    let layered = |dc: &mut DrawCtx<'_>, body: &mut dyn FnMut(&mut DrawCtx<'_>) -> WinResult<()>| -> WinResult<()> {
+        let params = windows::Win32::Graphics::Direct2D::D2D1_LAYER_PARAMETERS1 {
+            contentBounds: rect(at),
+            geometricMask: std::mem::ManuallyDrop::new(Some(clip.clone())),
+            maskAntialiasMode: windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2::translation(at.left, at.top),
+            opacity,
+            opacityBrush: std::mem::ManuallyDrop::new(None),
+            layerOptions: windows::Win32::Graphics::Direct2D::D2D1_LAYER_OPTIONS1_NONE,
+        };
+        // SAFETY: the layer is popped below on the same context.
+        unsafe { dc.ctx.PushLayer(&params, None) };
+        let out = body(dc);
+        // SAFETY: pops the layer pushed above.
+        unsafe { dc.ctx.PopLayer() };
+        drop(std::mem::ManuallyDrop::into_inner(params.geometricMask));
+        out
     };
-    // SAFETY: pops the layer pushed above.
-    unsafe { dc.ctx.PopLayer() };
+    if blur < 0.25 {
+        return layered(dc, body);
+    }
+    // Recorded without the surface's atlas offset, then the blurred picture is put at that offset.
+    // SAFETY: the context's target and transform are restored before returning; the list and effect are local.
+    unsafe {
+        let mut before = Matrix3x2::identity();
+        dc.ctx.GetTransform(&mut before);
+        let target = dc.ctx.GetTarget()?;
+        let list = dc.ctx.CreateCommandList()?;
+        dc.ctx.SetTarget(&list);
+        dc.ctx.SetTransform(&Matrix3x2 { M31: 0.0, M32: 0.0, ..before });
+        let out = layered(dc, body);
+        dc.ctx.SetTarget(&target);
+        list.Close()?;
+        let effect = dc.ctx.CreateEffect(&CLSID_D2D1GaussianBlur)?;
+        let deviation = blur * before.M11;
+        effect.SetValue(0, D2D1_PROPERTY_TYPE_FLOAT, std::slice::from_raw_parts((&deviation as *const f32).cast::<u8>(), 4))?;
+        effect.SetInput(0, &list, true);
+        dc.ctx.SetTransform(&Matrix3x2::translation(before.M31, before.M32));
+        dc.ctx.DrawImage(&effect.GetOutput()?, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        dc.ctx.SetTransform(&before);
+        out
+    }
+}
+
+/// The cover on the device (premultiplied BGRA, 96 DPI).
+fn cover_bitmap(ctx: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext, cover: &CoverPixels) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap> {
+    use windows::Win32::Graphics::Direct2D::Common::{D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT};
+    use windows::Win32::Graphics::Direct2D::D2D1_BITMAP_PROPERTIES1;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+    let props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        ..Default::default()
+    };
+    // SAFETY: `pixels` holds width*height premultiplied BGRA pixels, stride width*4.
+    unsafe { ctx.CreateBitmap(D2D_SIZE_U { width: cover.width, height: cover.height }, Some(cover.pixels.as_ptr().cast()), cover.width * 4, &props) }.ok().and_then(|b| b.cast().ok())
+}
+
+/// The cover filling `box_` (cut at its sides when it is not that shape), its corners `radius`; its grey place
+/// without one (`Art`).
+fn art(dc: &mut DrawCtx<'_>, cover: Option<&windows::Win32::Graphics::Direct2D::ID2D1Bitmap>, box_: Rect, radius: f32) -> WinResult<()> {
+    let Some(bitmap) = cover else {
+        return fill_round(dc, box_, radius, Color::from_rgba8(0x3A, 0x3F, 0x4A, 255));
+    };
+    // SAFETY: a bitmap brush over the cover on the live context.
+    unsafe {
+        let size = bitmap.GetSize();
+        let (w, h) = (box_.right - box_.left, box_.bottom - box_.top);
+        let k = (w / size.width).max(h / size.height);
+        let brush = dc.ctx.CreateBitmapBrush(bitmap, None, None)?;
+        brush.SetTransform(&(Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: box_.left + (w - size.width * k) / 2.0, M32: box_.top + (h - size.height * k) / 2.0 }));
+        let rounded = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT { rect: rect(box_), radiusX: radius, radiusY: radius };
+        dc.ctx.FillRoundedRectangle(&rounded, &brush);
+    }
+    Ok(())
+}
+
+/// Seconds into the track now: where the session last said, plus the time since while playing (`Current`).
+fn current_position(media: &MediaState) -> f64 {
+    if !media.playing || media.sampled_100ns == 0 {
+        return media.position;
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0i64, |d| (d.as_nanos() / 100) as i64 + 116_444_736_000_000_000);
+    (media.position + (now - media.sampled_100ns) as f64 / 1e7).clamp(0.0, media.duration.max(media.position))
+}
+
+/// Music apps change tracks; browsers and video apps jump ten seconds (`SkipsTrack`).
+fn skips_track(media: &MediaState) -> bool {
+    let app = media.app_id.to_lowercase();
+    let video = ["chrome", "msedge", "browser", "firefox", "whale", "brave", "opera", "netflix", "youtube"].iter().any(|v| app.contains(v));
+    !video || !media.can_seek
+}
+
+/// "m:ss", or "h:mm:ss" past an hour.
+fn clock(seconds: f64) -> String {
+    let total = (seconds + 0.5).max(0.0) as u64;
+    if total >= 3600 { format!("{}:{:02}:{:02}", total / 3600, total / 60 % 60, total % 60) } else { format!("{}:{:02}", total / 60, total % 60) }
+}
+
+/// The media card (`DrawMediaCard`), drawn on its 240-wide design and scaled to the card: cover, title and artist,
+/// the bars, the elapsed and remaining time with the seek bar, and back, play or pause, forward.
+fn draw_media_card(dc: &mut DrawCtx<'_>, kit: &mut Kit<'_, '_>, shape: Rect, media: &MediaState, elapsed: f64) -> WinResult<()> {
+    let (x, y) = (shape.left, shape.top);
+    let k = (shape.right - shape.left) / (crate::state::CARD_WIDTH / 1.5);
+    let right = x + (shape.right - shape.left) / k;
+    let white = |a: f32| Color::new(1.0, 1.0, 1.0, a);
+    let mut before = Matrix3x2::identity();
+    // SAFETY: the transform is restored at the end.
+    unsafe {
+        dc.ctx.GetTransform(&mut before);
+        dc.ctx.SetTransform(&(Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: x * (1.0 - k), M32: y * (1.0 - k) } * before));
+    }
+    let first = kit.spots.len();
+    let out = (|| -> WinResult<()> {
+        art(dc, kit.cover, Rect::from_ltrb(x + 13.0, y + 22.0, x + 55.0, y + 50.0), 5.0)?;
+        // ponytail: titles too wide are cut; the running marquee comes with the squircle style.
+        let bold = kit.text.formats.message(kit.text.write, 12.0, 700, TextAlign::Leading, false)?;
+        draw_text(dc.ctx, dc.paint_cache, dc.generation, &media.title, &bold, Rect::from_ltrb(x + 63.0, y + 22.0, x + 196.0, y + 38.0), white(1.0))?;
+        let normal = kit.text.formats.message(kit.text.write, 11.5, 400, TextAlign::Leading, false)?;
+        draw_text(dc.ctx, dc.paint_cache, dc.generation, &media.artist, &normal, Rect::from_ltrb(x + 63.0, y + 38.0, x + 196.0, y + 54.0), white(0.55))?;
+        draw_bars(dc, Point::new(x + 215.0, y + 34.0), 14.0, white(0.85), media.playing, elapsed)?;
+        kit.spots.push((Rect::from_ltrb(x, y, right, y + 60.0), Spot::Head));
+        // Elapsed, the thick bar, what is left.
+        let (at, length) = (current_position(media), media.duration);
+        let small = kit.text.formats.message(kit.text.write, 10.0, 600, TextAlign::Leading, false)?;
+        draw_text(dc.ctx, dc.paint_cache, dc.generation, &clock(at), &small, Rect::from_ltrb(x + 13.0, y + 64.0, x + 42.0, y + 80.0), white(0.5))?;
+        if length > 0.0 {
+            let trailing = kit.text.formats.message(kit.text.write, 10.0, 600, TextAlign::Trailing, false)?;
+            draw_text(dc.ctx, dc.paint_cache, dc.generation, &format!("\u{2212}{}", clock(length - at)), &trailing, Rect::from_ltrb(x + 195.0, y + 64.0, right - 13.0, y + 80.0), white(0.5))?;
+        }
+        let track = Rect::from_ltrb(x + 43.0, y + 68.5, x + 192.0, y + 75.5);
+        fill_shape(dc, track, CornerShape::Pill, white(0.18))?;
+        if length > 0.0 {
+            let done = (at / length).clamp(0.0, 1.0) as f32;
+            fill_round(dc, Rect::from_ltrb(track.left, track.top, track.left + ((track.right - track.left) * done).max(7.0), track.bottom), 3.5, white(0.75))?;
+        }
+        kit.spots.push((Rect::from_ltrb(track.left, track.top - 7.0, track.right, track.bottom + 7.0), Spot::Seek));
+        // Back, play or pause, forward: the track in a music app, ten seconds in a browser or video app.
+        let row = y + 103.0;
+        let tracks = skips_track(media);
+        for (cx, forward) in [(x + 58.0, false), (x + 182.0, true)] {
+            if tracks {
+                let (head, bar) = if forward { ("M6,5 L16,12 6,19 Z", "M18,5 L18,19") } else { ("M18,5 L8,12 18,19 Z", "M6,5 L6,19") };
+                glyph(dc, kit.glyphs, head, Point::new(cx, row), 20.0, white(1.0), true)?;
+                glyph(dc, kit.glyphs, bar, Point::new(cx, row), 20.0, white(1.0), false)?;
+            } else {
+                let svg = if forward { "M12,2.5 A9.5,9.5 0 1 1 4.2,6.6 M16.5,2.5 L10.5,-1.5 10.5,6.5 Z" } else { "M12,2.5 A9.5,9.5 0 1 0 19.8,6.6 M7.5,2.5 L13.5,-1.5 13.5,6.5 Z" };
+                glyph(dc, kit.glyphs, svg, Point::new(cx, row), 24.0, white(1.0), false)?;
+                let ten = kit.text.formats.message(kit.text.write, 8.5, 700, TextAlign::Center, false)?;
+                draw_text(dc.ctx, dc.paint_cache, dc.generation, "10", &ten, Rect::from_ltrb(cx - 9.0, row - 5.0, cx + 9.0, row + 7.0), white(1.0))?;
+            }
+        }
+        if media.playing {
+            fill_round(dc, Rect::from_ltrb(x + 113.0, row - 11.0, x + 118.5, row + 11.0), 1.5, white(1.0))?;
+            fill_round(dc, Rect::from_ltrb(x + 122.5, row - 11.0, x + 128.0, row + 11.0), 1.5, white(1.0))?;
+        } else {
+            glyph(dc, kit.glyphs, "M8,5 L19,12 8,19 Z", Point::new(x + 121.0, row), 22.0, white(1.0), true)?;
+        }
+        kit.spots.push((Rect::from_ltrb(x + 38.0, row - 18.0, x + 78.0, row + 18.0), Spot::Back));
+        kit.spots.push((Rect::from_ltrb(x + 100.0, row - 18.0, x + 140.0, row + 18.0), Spot::Play));
+        kit.spots.push((Rect::from_ltrb(x + 162.0, row - 18.0, x + 202.0, row + 18.0), Spot::Forward));
+        Ok(())
+    })();
+    // SAFETY: restores the transform saved above.
+    unsafe { dc.ctx.SetTransform(&before) };
+    // The places pressed are scaled with the card (`Enlarge`).
+    for (r, _) in &mut kit.spots[first..] {
+        *r = Rect::from_ltrb(x + (r.left - x) * k, y + (r.top - y) * k, x + (r.right - x) * k, y + (r.bottom - y) * k);
+    }
     out
+}
+
+/// The playing bars: five round bars moving with the music, dots while paused (`DrawBars`).
+fn draw_bars(dc: &mut DrawCtx<'_>, centre: Point, high: f32, colour: Color, playing: bool, elapsed: f64) -> WinResult<()> {
+    let shape = [0.45f32, 0.75, 1.0, 0.65, 0.35];
+    let now = elapsed * 1000.0;
+    for (i, k) in shape.iter().enumerate() {
+        let tall = if playing {
+            let beat = (now / (95.0 + i as f64 * 17.0) + i as f64 * 1.9).sin() * 0.5 + 0.5;
+            (high * k * (0.35 + 0.65 * beat as f32)).max(2.0)
+        } else {
+            2.0
+        };
+        let left = centre.x - 8.5 + i as f32 * 3.8;
+        fill_round(dc, Rect::from_ltrb(left, centre.y - tall / 2.0, left + 2.0, centre.y + tall / 2.0), 1.0, colour)?;
+    }
+    Ok(())
 }
 
 fn fill_round(dc: &mut DrawCtx<'_>, r: Rect, radius: f32, colour: Color) -> WinResult<()> {
@@ -409,24 +721,10 @@ fn fill_round(dc: &mut DrawCtx<'_>, r: Rect, radius: f32, colour: Color) -> WinR
 }
 
 /// The media pill: the cover's place at the left, five round bars at the right (dots while paused).
-fn draw_media_pill(dc: &mut DrawCtx<'_>, box_: Rect, media: &MediaState, elapsed: f64) -> WinResult<()> {
+fn draw_media_pill(dc: &mut DrawCtx<'_>, kit: &mut Kit<'_, '_>, box_: Rect, media: &MediaState, elapsed: f64) -> WinResult<()> {
     let middle = (box_.top + box_.bottom) / 2.0;
-    // ponytail: the cover picture itself comes with the media card; its place shows meanwhile.
-    fill_round(dc, Rect::from_ltrb(box_.left + 11.0, middle - 7.0, box_.left + 31.0, middle + 7.0), 3.5, Color::from_rgba8(0x3A, 0x3F, 0x4A, 255))?;
-    let shape = [0.45f32, 0.75, 1.0, 0.65, 0.35];
-    let x = box_.right - 22.0 - 8.5;
-    let now = elapsed * 1000.0;
-    for (i, k) in shape.iter().enumerate() {
-        let tall = if media.playing {
-            let beat = (now / (95.0 + i as f64 * 17.0) + i as f64 * 1.9).sin() * 0.5 + 0.5;
-            (12.0 * k * (0.35 + 0.65 * beat as f32)).max(2.0)
-        } else {
-            2.0
-        };
-        let left = x + i as f32 * 3.8;
-        fill_round(dc, Rect::from_ltrb(left, middle - tall / 2.0, left + 2.0, middle + tall / 2.0), 1.0, Color::new(1.0, 1.0, 1.0, 0.9))?;
-    }
-    Ok(())
+    art(dc, kit.cover, Rect::from_ltrb(box_.left + 11.0, middle - 7.0, box_.left + 31.0, middle + 7.0), 3.5)?;
+    draw_bars(dc, Point::new(box_.right - 22.0, middle), 12.0, Color::new(1.0, 1.0, 1.0, 0.9), media.playing, elapsed)
 }
 
 /// The keyboard bar's slider inside the island (`DrawLevel`): the pill is the bar, filled to the level; charging is

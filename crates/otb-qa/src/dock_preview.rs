@@ -150,7 +150,7 @@ pub fn run(args: &[String]) -> i32 {
     }
     let mut preview_state = 0u8;
     // `--island`: the island at the top centre; a volume moment at 1 s, a charge at 2.5 s.
-    let mut island = if args.iter().any(|a| a == "--island") {
+    let mut island = if args.iter().any(|a| a == "--island" || a == "--island-card") {
         let services = otb_island::host::IslandServices { audio: Some(Arc::clone(&audio)), media: Some(Arc::new(otb_winrt::media_session::MediaSessionService::new_winrt())) };
         let mut island = otb_island::host::Island::new(&comp, monitor, &services, true).ok();
         if let Some(island) = &mut island
@@ -163,6 +163,8 @@ pub fn run(args: &[String]) -> i32 {
         None
     };
     let mut island_step = 0u8;
+    // `--island-card`: a sample track, its pill pressed open into the card at 2 s, folded at 4.5 s.
+    let card = args.iter().any(|a| a == "--island-card");
     // Paints at 7 s, when the island has come to rest: none may follow.
     let mut island_rest = 0u64;
     let mut island_resizes = 0u64;
@@ -271,7 +273,36 @@ pub fn run(args: &[String]) -> i32 {
             dock.inject(Piece::Apps, WM_LBUTTONUP, px(x2), y);
         }
         let animating = dock.frame(&mut comp, &device);
-        if let Some(island) = &mut island {
+        if let Some(island) = &mut island
+            && card
+        {
+            let at = started.elapsed();
+            if island_step == 0 && at >= Duration::from_secs(1) {
+                island_step = 1;
+                island.probe_media(otb_winrt::media_session::MediaState {
+                    active: true,
+                    playing: true,
+                    can_seek: true,
+                    title: "Sample track".into(),
+                    artist: "One TaskBar".into(),
+                    app_id: "Spotify.exe".into(),
+                    duration: 214.0,
+                    position: 61.0,
+                    ..Default::default()
+                });
+            } else if island_step == 1 && at >= Duration::from_secs(2) {
+                island_step = 2;
+                let pill = island.state.to;
+                island.press(otb_core::Point::new((pill.left + pill.right) / 2.0, 12.0), Instant::now());
+                println!("island card open: {:?}", island.state.content.kind);
+            } else if island_step == 2 && at >= Duration::from_millis(4500) {
+                island_step = 3;
+                let head = island.state.to;
+                island.press(otb_core::Point::new(head.left + 20.0, head.top + 20.0), Instant::now());
+                println!("island after a press on the card's head: {:?}", island.state.content.kind);
+            }
+            island.frame(&mut comp, &device);
+        } else if let Some(island) = &mut island {
             let at = started.elapsed();
             if island_step == 0 && at >= Duration::from_secs(1) {
                 island_step = 1;
@@ -411,8 +442,10 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     dock.hide();
+    // (With the card the pill plays on afterwards, its bars moving: not a resting island.)
     if let Some(island) = &island
         && island_step >= 3
+        && !card
     {
         println!("island paints while resting: {}", island.painted() - island_rest);
     }
