@@ -9,16 +9,25 @@
 //!   The password field is masked, never copied, typed into room made once and zeroed after the attempt and when
 //!   the page leaves; the passphrase reaches Windows only in a zeroed-on-drop profile and is never logged.
 //!
-//! ponytail: Bluetooth, power, the per-app volumes, the instant hotspot row, the sound page's own wash and the media
+//! - Bluetooth: the radio key, then the registered devices and the new ones found by a short inquiry. A registered
+//!   device connects (or, connected, disconnects) by switching its audio and input services; a new one pairs through
+//!   Windows' own code dialog; a right click on a registered one opens Windows' Bluetooth page (where it can be
+//!   removed).
+//!
+//! ponytail: the registered device's own menu (manage, remove with a question) comes with the panels' menu host;
+//! power, the per-app volumes, the instant hotspot row, the sound page's own wash and the media
 //! row come in the next slices.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use otb_core::{Color, Point, Rect};
 use otb_system::audio::{AudioCommand, AudioState};
+use otb_system::bluetooth::{BluetoothPeer, PairOutcome};
 use otb_system::wifi::{WifiAuthKind, WifiCommand, WifiConnectRequest, WifiState};
 use otb_widgets::TextField;
 use otb_widgets::text::TextAlign;
@@ -53,6 +62,7 @@ const MUTE: i32 = 9;
 const APP_VOLUMES: i32 = 11;
 const ROWS: i32 = 100;
 const OUTPUTS: i32 = 300;
+const PEERS: i32 = 500;
 
 type AudioSub = Subscription<AudioState, AudioCommand, otb_system::audio::AudioWorkerDriver<otb_system::Win32AudioBackend>>;
 type WifiSub = Subscription<WifiState, WifiCommand, otb_system::wifi::WifiWorkerDriver<otb_system::wifi::Win32WifiBackend>>;
@@ -63,7 +73,25 @@ type RadioSub = Subscription<RadioState, RadioCommand, otb_winrt::radios::RadioW
 pub enum Page {
     Sound,
     Wifi,
+    Bluetooth,
 }
+
+/// The Bluetooth work the page runs on its own threads; previews and tests give their own.
+#[derive(Clone, Copy)]
+pub struct BluetoothOps {
+    pub scan: fn(&AtomicBool) -> PeerScan,
+    pub link: fn(u64, bool) -> String,
+    pub pair: fn(u64, bool, HWND) -> PairOutcome,
+}
+
+impl Default for BluetoothOps {
+    fn default() -> Self {
+        Self { scan: otb_system::bluetooth::scan, link: otb_system::bluetooth::set_link, pair: otb_system::bluetooth::pair }
+    }
+}
+
+/// A Bluetooth scan's answer: the devices and a notice.
+type PeerScan = (Vec<BluetoothPeer>, String);
 
 /// What the pages ask of their owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +111,8 @@ enum Row {
     Network(usize),
     /// The password card for this network.
     Password(usize),
+    /// A Bluetooth device (its index in the list).
+    Peer(usize),
 }
 
 pub struct Detail {
@@ -104,6 +134,14 @@ pub struct Detail {
     joining: Option<String>,
     /// Networks whose last attempt failed: pressed again, they ask the password even with a profile.
     failed: Vec<String>,
+    bluetooth: BluetoothOps,
+    peers: Vec<BluetoothPeer>,
+    /// The Bluetooth scan running: its cancel flag and its answer.
+    peer_scan: Option<(Arc<AtomicBool>, Receiver<PeerScan>)>,
+    /// A link or pairing running (one at a time): its status text, and whether it paired or removed.
+    peer_action: Option<Receiver<(String, bool)>>,
+    /// The list is read again then (1.8 s after a link, at once after a pairing).
+    reload_at: Option<Instant>,
     window: isize,
     scroll: f32,
     list_height: f32,
@@ -113,6 +151,12 @@ pub struct Detail {
     status: String,
     requests: Vec<DetailRequest>,
     close: bool,
+}
+
+/// Asks the page's window to look at its queues (a stale window only makes the post fail).
+fn wake_window(window: isize) {
+    // SAFETY: posts a no-op message to the window handle.
+    let _ = unsafe { PostMessageW(Some(HWND(window as *mut _)), WM_NULL, WPARAM(0), LPARAM(0)) };
 }
 
 /// The glyph for an output's name (`DetailPanel` Output rows): headphones for buds and headsets.
@@ -157,6 +201,11 @@ impl Detail {
             scan: None,
             joining: None,
             failed: Vec::new(),
+            bluetooth: BluetoothOps::default(),
+            peers: Vec::new(),
+            peer_scan: None,
+            peer_action: None,
+            reload_at: None,
             window: 0,
             scroll: 0.0,
             list_height: 0.0,
@@ -179,9 +228,9 @@ impl Detail {
     }
 
     /// Previews and tests: these outputs and networks in place of Windows' (nothing reaches Windows).
-    pub fn probe(&mut self, audio: AudioState, wifi: WifiState) {
+    pub fn probe(&mut self, audio: AudioState, wifi: WifiState, bluetooth: BluetoothOps) {
         self.services = QuickServices::default();
-        (self.audio, self.wifi) = (audio, wifi);
+        (self.audio, self.wifi, self.bluetooth) = (audio, wifi, bluetooth);
         self.radio = RadioState { known: true, wifi_present: true, wifi_on: true, bluetooth_present: true, bluetooth_on: true };
     }
 
@@ -194,6 +243,7 @@ impl Detail {
         match self.page {
             Page::Sound => otb_i18n::t("소리 및 출력"),
             Page::Wifi => "Wi-Fi".into(),
+            Page::Bluetooth => otb_i18n::t("블루투스"),
         }
     }
 
@@ -205,11 +255,104 @@ impl Detail {
 
     fn rescan(&mut self) {
         let now = Instant::now();
+        if self.page == Page::Bluetooth {
+            // One scan at a time, the older one cancelled; the rows stay until the new list comes (`Rescan`).
+            if let Some((cancel, _)) = self.peer_scan.take() {
+                cancel.store(true, Ordering::Release);
+            }
+            self.scan = Some((now, now + Duration::from_secs(30)));
+            self.status = otb_i18n::t("주변 블루투스 기기를 다시 검색하는 중…");
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = channel();
+            let (flag, scan, window) = (Arc::clone(&cancel), self.bluetooth.scan, self.window);
+            std::thread::spawn(move || {
+                let _ = tx.send(scan(&flag));
+                wake_window(window);
+            });
+            self.peer_scan = Some((cancel, rx));
+            return;
+        }
         self.scan = Some((now, now + SCAN_WAIT));
         self.status = otb_i18n::t("Wi-Fi 네트워크를 다시 검색하는 중…");
         if let Some(wifi) = &self.services.wifi {
             wifi.send(WifiCommand::RefreshScan);
         }
+    }
+
+    /// The line under a finished Wi-Fi scan (`kScanMessage`).
+    fn wifi_hint(&self) -> String {
+        if !self.wifi.notice.is_empty() {
+            return self.wifi.notice.clone();
+        }
+        otb_i18n::t(if self.wifi.networks.is_empty() {
+            "사용 가능한 네트워크가 없습니다. Wi-Fi 상태를 확인해 주세요."
+        } else {
+            "저장된 네트워크는 바로 연결합니다. 새 네트워크는 비밀번호를 입력해 연결할 수 있습니다."
+        })
+    }
+
+    /// `DetailWindow.SelectBluetooth`: a registered device connects, or disconnects when connected; a new one pairs.
+    fn select_peer(&mut self, index: usize) {
+        if self.peer_action.is_some() {
+            return;
+        }
+        let Some(peer) = self.peers.get(index).cloned() else { return };
+        self.status = otb_i18n::t(match (peer.paired, peer.connected) {
+            (false, _) => "페어링 중…",
+            (true, true) => "연결 끊는 중…",
+            (true, false) => "연결 중…",
+        });
+        let (tx, rx) = channel();
+        let (ops, window) = (self.bluetooth, self.window);
+        std::thread::spawn(move || {
+            let done = if peer.paired {
+                ((ops.link)(peer.address, !peer.connected), false)
+            } else {
+                let text = match (ops.pair)(peer.address, false, HWND(window as *mut _)) {
+                    PairOutcome::Paired => "페어링했습니다",
+                    PairOutcome::Unpaired => "등록을 해제했습니다",
+                    PairOutcome::Canceled => "페어링을 취소했습니다",
+                    PairOutcome::Failed => "페어링하지 못했습니다. 기기의 페어링 모드를 확인해 주세요.",
+                };
+                (otb_i18n::t(text), true)
+            };
+            let _ = tx.send(done);
+            wake_window(window);
+        });
+        self.peer_action = Some(rx);
+    }
+
+    /// The answers of the Bluetooth threads.
+    fn take_peers(&mut self) -> bool {
+        let mut changed = false;
+        if let Some((cancel, rx)) = &self.peer_scan
+            && let Ok((peers, notice)) = rx.try_recv()
+        {
+            let cancelled = cancel.load(Ordering::Acquire);
+            (self.peer_scan, self.scan) = (None, None);
+            if !cancelled {
+                self.peers = peers;
+                self.status = if !notice.is_empty() {
+                    notice
+                } else {
+                    otb_i18n::t(if self.peers.is_empty() {
+                        "주변 기기를 찾지 못했습니다. 기기의 페어링 모드를 켜고 다시 검색해 주세요."
+                    } else {
+                        "새 기기를 눌러 페어링합니다. 등록된 기기는 메뉴에서 연결 관리 또는 제거를 선택할 수 있습니다."
+                    })
+                };
+            }
+            changed = true;
+        }
+        if let Some(rx) = &self.peer_action
+            && let Ok((text, paired)) = rx.try_recv()
+        {
+            self.peer_action = None;
+            self.status = text;
+            self.reload_at = Some(Instant::now() + if paired { Duration::ZERO } else { Duration::from_millis(1800) });
+            changed = true;
+        }
+        changed
     }
 
     /// The password card goes and the field is zeroed (`Connect`, `Load`).
@@ -265,12 +408,14 @@ impl Detail {
     }
 
     fn toggle_radio(&mut self) {
-        if !self.radio.known || !self.radio.wifi_present {
+        let wifi = self.page == Page::Wifi;
+        if !self.radio.known || !(if wifi { self.radio.wifi_present } else { self.radio.bluetooth_present }) {
             self.status = otb_i18n::t("Windows가 무선 장치 제어를 허용하지 않았습니다.");
             return;
         }
+        let (kind, on) = if wifi { (RadioKind::Wifi, self.radio.wifi_on) } else { (RadioKind::Bluetooth, self.radio.bluetooth_on) };
         if let Some(radios) = &self.services.radios {
-            radios.send(RadioCommand::SetEnabled { kind: RadioKind::Wifi, enabled: !self.radio.wifi_on });
+            radios.send(RadioCommand::SetEnabled { kind, enabled: !on });
         }
     }
 
@@ -291,8 +436,9 @@ impl Detail {
             self.status.clear();
             self.joining = None;
         } else if self.scan.is_some() && next.networks != self.wifi.networks {
-            self.status.clear();
             self.scan = None;
+            self.wifi.networks.clone_from(&next.networks);
+            self.status = self.wifi_hint();
         }
         // The card follows its network when the list moves.
         if let Some(name) = self.asking.and_then(|i| self.wifi.networks.get(i)).map(|n| n.name.clone()) {
@@ -330,6 +476,19 @@ impl Detail {
                 }
                 for i in 0..self.wifi.networks.len() {
                     rows.push((Row::Network(i), 59.0, 4.0, 4.0));
+                }
+            }
+            Page::Bluetooth => {
+                let on = self.radio.known && self.radio.bluetooth_on;
+                rows.push((Row::Action(RADIO, otb_i18n::t(if on { "블루투스 끄기" } else { "블루투스 켜기" })), 41.0, 5.0, 5.0));
+                for registered in [true, false] {
+                    if !self.peers.iter().any(|p| p.paired == registered) {
+                        continue;
+                    }
+                    rows.push((Row::Text(otb_i18n::t(if registered { "등록된 기기" } else { "새 기기" })), 36.0, 0.0, 0.0));
+                    for (i, _) in self.peers.iter().enumerate().filter(|(_, p)| p.paired == registered) {
+                        rows.push((Row::Peer(i), 59.0, 4.0, 4.0));
+                    }
                 }
             }
         }
@@ -400,6 +559,24 @@ impl Detail {
         })
     }
 
+    /// `BluetoothDeviceView`: the device's glyph (27) on a 39 badge, white while connected; the name over its state.
+    fn draw_peer(&self, p: &mut Painter<'_, '_>, i: usize, r: Rect, (ink, soft): (Color, Color)) -> WinResult<()> {
+        let peer = &self.peers[i];
+        let (on_face, on_ink) = (otb_theme::on_face_color(p.look, 1.0), otb_theme::on_ink_color(p.look, 1.0));
+        p.press(PEERS + i as i32, r, |p| {
+            p.film(r, 18.0)?;
+            let (mid, bx) = ((r.top + r.bottom) / 2.0, r.left + 12.0 + 19.5);
+            if peer.connected {
+                p.circle(Point::new(bx, mid), 19.5, on_face)?;
+            }
+            p.named(peer.icon, Point::new(bx, mid), 27.0, if peer.connected { on_ink } else { ink }, None)?;
+            let left = r.left + 12.0 + 49.0;
+            let top = mid - (20.0 + 3.0 + 15.0) / 2.0;
+            p.label(&peer.name, 14.0, if peer.connected { 600 } else { 400 }, TextAlign::Leading, Rect::from_ltrb(left, top, r.right - 14.0, top + 20.0), ink)?;
+            p.label(&peer.state(), 11.0, 400, TextAlign::Leading, Rect::from_ltrb(left, top + 23.0, r.right - 14.0, top + 38.0), soft)
+        })
+    }
+
     /// `DetailWindow.Card` with the name, the password box (white, a grey or blue edge, dark text) and "연결".
     fn draw_password(&self, p: &mut Painter<'_, '_>, i: usize, r: Rect, ink: Color) -> WinResult<()> {
         p.film(r, 22.0)?;
@@ -455,6 +632,10 @@ impl PanelContent for Detail {
                 self.radio_sub = self.services.radios.as_ref().map(|s| s.subscribe_with_wake(Arc::clone(&wake)));
                 self.rescan();
             }
+            Page::Bluetooth => {
+                self.radio_sub = self.services.radios.as_ref().map(|s| s.subscribe_with_wake(Arc::clone(&wake)));
+                self.rescan();
+            }
         }
         self.poll();
     }
@@ -462,7 +643,10 @@ impl PanelContent for Detail {
     fn left(&mut self) {
         (self.audio_sub, self.wifi_sub, self.radio_sub) = (None, None, None);
         self.dragging = false;
-        self.scan = None;
+        (self.scan, self.reload_at) = (None, None);
+        if let Some((cancel, _)) = self.peer_scan.take() {
+            cancel.store(true, Ordering::Release);
+        }
         self.forget_password();
     }
 
@@ -482,7 +666,7 @@ impl PanelContent for Detail {
             changed |= s != self.radio;
             self.radio = s;
         }
-        changed
+        changed | self.take_peers()
     }
 
     fn preferred(&self) -> (f32, f32) {
@@ -503,7 +687,7 @@ impl PanelContent for Detail {
         let back = Rect::from_ltrb(left, cy - 17.0, left + 34.0, cy + 17.0);
         p.press(BACK, back, |p| p.named("back", Point::new(left + 17.0, cy), 18.0, ink, None))?;
         p.label(&self.title(), 21.0, 600, TextAlign::Leading, Rect::from_ltrb(left + 40.0, MARGIN, right - 30.0, MARGIN + HEADER), ink)?;
-        if self.page == Page::Wifi {
+        if self.page != Page::Sound {
             // The rescan key: an open arc with its arrowhead, turning while a scan is waited for.
             let at = Point::new(right - 17.0, cy);
             let angle = self.scan.map_or(0.0, |(start, _)| (start.elapsed().as_millis() % 850) as f32 / 850.0 * 360.0);
@@ -536,6 +720,7 @@ impl PanelContent for Detail {
                     Row::Output(i) => this.draw_output(p, i, r, (ink, soft), &mut volume_rect)?,
                     Row::Network(i) => this.draw_network(p, i, r, (ink, soft))?,
                     Row::Password(i) => this.draw_password(p, i, r, ink)?,
+                    Row::Peer(i) => this.draw_peer(p, i, r, (ink, soft))?,
                     Row::Action(id, text) => p.press(id, r, |p| {
                         p.card(r, r.height() / 2.0)?;
                         p.label(&text, 13.0, 400, TextAlign::Center, r, ink)
@@ -629,14 +814,24 @@ impl PanelContent for Detail {
                 unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, windows::core::w!("open"), target, None, None, windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL) };
                 self.close = true;
             }
-            OUTPUTS.. => {
+            OUTPUTS..PEERS => {
                 if let Some(output) = self.audio.endpoints.get((id - OUTPUTS) as usize) {
                     self.status = format!("{} {}", output.name, otb_i18n::t("(으)로 바꾸는 중…"));
                     self.send(AudioCommand::SetDefaultEndpoint(output.id.clone()));
                 }
             }
+            PEERS.. => self.select_peer((id - PEERS) as usize),
             ROWS.. => self.select((id - ROWS) as usize),
             _ => {}
+        }
+    }
+
+    /// A right click on a registered device: Windows' Bluetooth page, where it is managed or removed.
+    fn context(&mut self, id: i32) {
+        if id >= PEERS && self.peers.get((id - PEERS) as usize).is_some_and(|p| p.paired) {
+            // SAFETY: opens the settings page with the shell.
+            unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, windows::core::w!("open"), windows::core::w!("ms-settings:bluetooth"), None, None, windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL) };
+            self.close = true;
         }
     }
 
@@ -647,7 +842,7 @@ impl PanelContent for Detail {
     /// The caret's blink and the turning rescan key.
     fn due(&self) -> Option<Instant> {
         let frame = self.scan.map(|_| Instant::now() + Duration::from_millis(33));
-        [self.blink_at, frame].into_iter().flatten().min()
+        [self.blink_at, frame, self.reload_at].into_iter().flatten().min()
     }
 
     fn time_changed(&mut self) -> bool {
@@ -655,10 +850,14 @@ impl PanelContent for Detail {
         if self.blink_at.is_some_and(|t| now >= t) {
             self.blink_at = Some(now + Duration::from_millis(u64::from(TextField::blink_milliseconds())));
         }
-        if self.scan.is_some_and(|(_, until)| now >= until) {
-            // Windows kept its last list: it shows, and the line speaks only of a failure Windows reported.
+        if self.page == Page::Wifi && self.scan.is_some_and(|(_, until)| now >= until) {
+            // Windows kept its last list: it shows with the line a finished scan gives.
             self.scan = None;
-            self.status = self.wifi.notice.clone();
+            self.status = self.wifi_hint();
+        }
+        if self.reload_at.is_some_and(|t| now >= t) {
+            self.reload_at = None;
+            self.rescan();
         }
         true
     }
@@ -685,8 +884,57 @@ mod tests {
                 ..Default::default()
             },
             WifiState { available: true, networks: vec![net("Office", true, "Office", true), net("Cafe", false, "", false), net("Home&5G", true, "", false)], ..Default::default() },
+            BluetoothOps { scan: fake_scan, link: fake_link, pair: fake_pair },
         );
         d
+    }
+
+    fn fake_scan(_: &AtomicBool) -> (Vec<BluetoothPeer>, String) {
+        let peer = |name: &str, address, paired, connected, icon| BluetoothPeer { name: name.into(), address, paired, connected, icon };
+        (vec![peer("Galaxy Buds2 Pro", 1, true, true, "earbuds"), peer("Keyboard K380", 2, true, false, "keyboard"), peer("JBL Flip 6", 3, false, false, "volume")], String::new())
+    }
+
+    fn fake_link(_: u64, connect: bool) -> String {
+        if connect { "연결했습니다".into() } else { "연결을 끊었습니다".into() }
+    }
+
+    fn fake_pair(_: u64, _: bool, _: HWND) -> PairOutcome {
+        PairOutcome::Paired
+    }
+
+    /// Waits for the page's threads (fakes answer at once).
+    fn settle(d: &mut Detail) {
+        for _ in 0..200 {
+            d.take_peers();
+            if d.peer_scan.is_none() && d.peer_action.is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the Bluetooth work did not answer");
+    }
+
+    #[test]
+    fn bluetooth_lists_registered_then_new_and_links_or_pairs_one_at_a_time() {
+        let mut d = sample();
+        d.page = Page::Bluetooth;
+        d.rescan();
+        settle(&mut d);
+        let kinds: Vec<_> = d.rows().into_iter().map(|r| r.0).collect();
+        assert_eq!(kinds[1], Row::Text("등록된 기기".into()));
+        assert_eq!(&kinds[2..4], &[Row::Peer(0), Row::Peer(1)]);
+        assert_eq!(kinds[4], Row::Text("새 기기".into()));
+        assert_eq!(kinds[5], Row::Peer(2));
+        d.select_peer(0);
+        d.select_peer(1);
+        assert_eq!(d.status, "연결 끊는 중…", "one action at a time");
+        settle(&mut d);
+        assert_eq!(d.status, "연결을 끊었습니다");
+        assert!(d.reload_at.is_some_and(|t| t > Instant::now()), "the list is read again 1.8 s later");
+        d.select_peer(2);
+        assert_eq!(d.status, "페어링 중…");
+        settle(&mut d);
+        assert_eq!(d.status, "페어링했습니다");
     }
 
     #[test]

@@ -237,10 +237,14 @@ pub fn run(args: &[String]) -> i32 {
     let mut search_step = 0u8;
     // `--sound` / `--wifi`: the page at 1 s with sample outputs and networks (nothing reaches Windows).
     let wifi_page = args.iter().any(|a| a == "--wifi" || a == "--wifi-ask");
-    let mut sound_page = args.iter().any(|a| a == "--sound" || a == "--wifi" || a == "--wifi-ask").then(|| {
+    let bluetooth_page = args.iter().any(|a| a == "--bluetooth");
+    let mut sound_page = args.iter().any(|a| a == "--sound" || a == "--wifi" || a == "--wifi-ask" || a == "--bluetooth").then(|| {
         let mut page = otb_launcher::detail::Detail::new(otb_launcher::QuickServices::default());
         if wifi_page {
             page.set_page(otb_launcher::detail::Page::Wifi);
+        }
+        if bluetooth_page {
+            page.set_page(otb_launcher::detail::Page::Bluetooth);
         }
         let net = |name: &str, signal, generation, secure, connected| otb_system::wifi::WifiNetwork { name: name.into(), signal, generation, secure, connected, ..Default::default() };
         let wifi = otb_system::wifi::WifiState {
@@ -257,7 +261,15 @@ pub fn run(args: &[String]) -> i32 {
                 otb_system::audio::AudioEndpointInfo { id: "b".into(), name: "Galaxy Buds2 Pro".into(), is_default: false },
             ],
             ..Default::default()
-        }, wifi);
+        }, wifi, otb_launcher::detail::BluetoothOps {
+            // Sample devices; nothing is linked or paired.
+            scan: |_| {
+                let peer = |name: &str, address, paired, connected, icon| otb_system::bluetooth::BluetoothPeer { name: name.into(), address, paired, connected, icon };
+                (vec![peer("Galaxy Buds2 Pro", 1, true, true, "earbuds"), peer("Galaxy Watch6", 2, true, false, "watch"), peer("Keyboard K380", 3, true, false, "keyboard"), peer("JBL Flip 6", 4, false, false, "volume")], String::new())
+            },
+            link: |_, _| String::new(),
+            pair: |_, _, _| otb_system::bluetooth::PairOutcome::Canceled,
+        });
         otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} page", otb_launcher::detail::RADIUS, otb_launcher::PanelStyle::Rise, page).ok()
     }).flatten();
     let mut sound_step = 0u8;

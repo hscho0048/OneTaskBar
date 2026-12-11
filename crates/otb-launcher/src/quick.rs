@@ -410,8 +410,9 @@ impl Quick {
             self.close = true;
             return;
         }
-        if key == "wifi" {
-            self.requests.push(QuickRequest::Page(crate::detail::Page::Wifi));
+        if key == "wifi" || key == "bluetooth" {
+            let page = if key == "wifi" { crate::detail::Page::Wifi } else { crate::detail::Page::Bluetooth };
+            self.requests.push(QuickRequest::Page(page));
             return;
         }
         let target = match key {
@@ -419,7 +420,6 @@ impl Quick {
             "capture" => "ms-screenclip:",
             "manager" => "taskmgr.exe",
             "night-light" => "ms-settings:nightlight",
-            "bluetooth" => "ms-settings:bluetooth",
             "dnd" => "ms-settings:notifications",
             "efficiency" => "ms-settings:powersleep",
             "startup" => "ms-settings:startupapps",

@@ -324,6 +324,8 @@ fn forget_after(fresh: &mut Option<String>, profile: &str, reason: u32) -> bool 
 fn reason_text(reason: u32) -> String {
     // The crate's wrapper hands Windows a shared slice to write into; this one passes a writable buffer.
     windows_core::link!("wlanapi.dll" "system" fn WlanReasonCodeToString(code: u32, size: u32, buffer: *mut u16, reserved: *const core::ffi::c_void) -> u32);
+    // The size is in characters; Windows truncates to fit and always ends the text with a NUL inside the buffer
+    // (the search below still stops at the end if it did not).
     let mut buffer = [0u16; 256];
     // SAFETY: Windows writes at most the buffer's length, NUL-terminated.
     unsafe { WlanReasonCodeToString(reason, buffer.len() as u32, buffer.as_mut_ptr(), std::ptr::null()) };
