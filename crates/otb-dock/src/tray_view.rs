@@ -96,6 +96,8 @@ pub struct TrayView {
     /// revealed first.
     defer: bool,
     requests: Vec<(String, bool)>,
+    /// On a vertical dock the cells stack down the status column.
+    vertical: bool,
 }
 
 impl TrayView {
@@ -179,9 +181,11 @@ impl TrayView {
         true
     }
 
-    /// Fits the icons from `at` in `available` DIPs; returns the width they take.
-    pub fn layout(&mut self, at: f32, available: f32) -> f32 {
+    /// Fits the icons from `at` in `available` DIPs along the pill (down it when `vertical`); returns the length
+    /// they take.
+    pub fn layout(&mut self, at: f32, available: f32, vertical: bool) -> f32 {
         self.start = at;
+        self.vertical = vertical;
         self.slots = self.items.len().min((available / CELL).max(0.0) as usize);
         self.slots as f32 * CELL
     }
@@ -191,8 +195,14 @@ impl TrayView {
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<usize> {
-        let along = x - self.start;
-        (along >= 0.0 && along < self.slots as f32 * CELL && (0.0..HEIGHT).contains(&y)).then(|| (along / CELL) as usize)
+        let (along, across) = if self.vertical { (y - self.start, x) } else { (x - self.start, y) };
+        (along >= 0.0 && along < self.slots as f32 * CELL && (0.0..HEIGHT).contains(&across)).then(|| (along / CELL) as usize)
+    }
+
+    /// Cell `index` on the pill (`PinnedTrayView::Cell`).
+    fn cell(&self, index: usize) -> Rect {
+        let at = self.start + index as f32 * CELL;
+        if self.vertical { Rect::from_ltrb(0.0, at, HEIGHT, at + CELL) } else { Rect::from_ltrb(at, 0.0, at + CELL, HEIGHT) }
     }
 
     fn cancel(&mut self) {
@@ -261,9 +271,8 @@ impl TrayView {
         let hover = dc.paint_cache.brush(dc.ctx, dc.generation, Color { a: 0.12, ..ink })?;
         let key = (ink.r, ink.g, ink.b);
         for i in 0..self.slots {
-            let left = self.start + i as f32 * CELL;
-            let (cx, cy) = (left + CELL / 2.0, HEIGHT / 2.0);
-            let cell = Rect::from_ltrb(left, 0.0, left + CELL, HEIGHT);
+            let cell = self.cell(i);
+            let (cx, cy) = ((cell.left + cell.right) / 2.0, (cell.top + cell.bottom) / 2.0);
             if Some(i) == self.hover || Some(i) == self.down {
                 // SAFETY: fill on the live context.
                 unsafe { dc.ctx.FillRoundedRectangle(&rounded(rect(cx - 11.0, cy - 10.0, cx + 11.0, cy + 10.0), 7.0), &hover) };
@@ -342,7 +351,7 @@ mod tests {
     fn layout_fits_cells_and_hits_them() {
         let mut view = TrayView::default();
         view.items = (0..5).map(|i| PinnedTrayItem { key: format!("k{i}"), name: String::new(), image: TrayIconImage::default() }).collect();
-        assert_eq!(view.layout(39.0, 72.0), 72.0, "three cells fit");
+        assert_eq!(view.layout(39.0, 72.0, false), 72.0, "three cells fit");
         assert!(view.has_more());
         assert_eq!(view.hit(39.0 + 25.0, 20.0), Some(1));
         assert_eq!(view.hit(30.0, 20.0), None);
@@ -358,5 +367,9 @@ mod tests {
         assert_eq!(view.pointer(WM_RBUTTONUP, 39.0 + 30.0, 20.0), TrayPointer::Taken);
         assert_eq!(view.take_requests(), [("k0".to_owned(), false), ("k1".to_owned(), true)]);
         assert!(view.take_requests().is_empty());
+        // Down the side status column of a vertical dock (`PinnedTrayView::Cell`).
+        assert_eq!(view.layout(24.0, 72.0, true), 72.0);
+        assert_eq!((view.hit(20.0, 24.0 + 25.0), view.hit(24.0 + 25.0, 20.0), view.hit(50.0, 30.0)), (Some(1), None, None));
+        assert_eq!(view.cell(1), Rect::from_ltrb(0.0, 48.0, 44.0, 72.0));
     }
 }

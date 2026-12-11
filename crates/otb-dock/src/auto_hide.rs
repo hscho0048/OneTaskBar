@@ -15,6 +15,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Result as WinResult, w};
 
+use crate::layout::Edge;
+
 /// Posted to the apps window when the pointer touches the reveal strip.
 pub const REVEAL: u32 = WM_APP + 77;
 pub const HIDE_DELAY_MS: u64 = 900;
@@ -23,9 +25,14 @@ pub const NEAR_RECHECK_MS: u64 = 150;
 
 /// The area around the dock that still counts as using it (`InUse`): 12 px around the pieces, 56 px down from the
 /// pills' top (the bar and a little below it).
-pub fn near(start: &RECT, status: &RECT, scale: f32, pointer: POINT) -> bool {
+/// On a side the area is the start-to-status column, 12 px around.
+pub fn near(start: &RECT, status: &RECT, scale: f32, pointer: POINT, vertical: bool) -> bool {
     let m = (12.0 * scale) as i32;
-    let area = RECT { left: start.left - m, top: status.top - m, right: status.right + m, bottom: status.top + (56.0 * scale) as i32 };
+    let area = if vertical {
+        RECT { left: start.left.min(status.left) - m, top: start.top - m, right: start.right.max(status.right) + m, bottom: status.bottom + m }
+    } else {
+        RECT { left: start.left - m, top: status.top - m, right: status.right + m, bottom: status.top + (56.0 * scale) as i32 }
+    };
     pointer.x >= area.left && pointer.x < area.right && pointer.y >= area.top && pointer.y < area.bottom
 }
 
@@ -80,11 +87,17 @@ impl RevealEdge {
     }
 
     /// Shows the strip along the monitor's bottom (or top) edge.
-    pub fn show(&self, monitor: &RECT, at_top: bool) {
-        let top = if at_top { monitor.top } else { monitor.bottom - 2 };
+    pub fn show(&self, monitor: &RECT, edge: Edge) {
+        let (w, h) = (monitor.right - monitor.left, monitor.bottom - monitor.top);
+        let (x, y, w, h) = match edge {
+            Edge::Left => (monitor.left, monitor.top, 2, h),
+            Edge::Right => (monitor.right - 2, monitor.top, 2, h),
+            Edge::Top => (monitor.left, monitor.top, w, 2),
+            Edge::Bottom => (monitor.left, monitor.bottom - 2, w, 2),
+        };
         // SAFETY: places and shows this object's own window without activating it.
         unsafe {
-            let _ = SetWindowPos(self.window, None, monitor.left, top, monitor.right - monitor.left, 2, SWP_NOACTIVATE);
+            let _ = SetWindowPos(self.window, None, x, y, w, h, SWP_NOACTIVATE);
             let _ = ShowWindow(self.window, SW_SHOWNOACTIVATE);
         }
     }
@@ -110,12 +123,18 @@ mod tests {
     fn the_area_near_the_dock_counts_as_in_use() {
         let start = RECT { left: 100, top: 902, right: 140, bottom: 942 };
         let status = RECT { left: 700, top: 900, right: 900, bottom: 944 };
-        let at = |x, y| near(&start, &status, 1.0, POINT { x, y });
+        let at = |x, y| near(&start, &status, 1.0, POINT { x, y }, false);
         assert!(at(500, 920), "over the bar");
         assert!(at(89, 890), "12 px around");
         assert!(!at(87, 920), "left of the margin");
         assert!(!at(500, 880), "above the margin");
         assert!(!at(500, 957), "below 56 px from the top");
         assert!(at(500, 955));
+        // On the left side: the column from the start piece down to the status pill, 12 px around.
+        let start = RECT { left: 14, top: 300, right: 54, bottom: 340 };
+        let status = RECT { left: 12, top: 900, right: 56, bottom: 1060 };
+        let side = |x, y| near(&start, &status, 1.0, POINT { x, y }, true);
+        assert!(side(30, 600) && side(67, 289) && side(30, 1071));
+        assert!(!side(69, 600) && !side(30, 287) && !side(30, 1073));
     }
 }

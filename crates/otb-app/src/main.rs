@@ -168,7 +168,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
         let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
         (monitor, info, x as f32 / 96.0)
     };
-    let metrics = DockMetrics { monitor: info.rcMonitor, work: info.rcWork, replace: replace.is_some(), at_top: false, spacing: settings.spacing };
+    let metrics = DockMetrics { monitor: info.rcMonitor, work: info.rcWork, replace: replace.is_some(), edge: otb_dock::layout::Edge::Bottom, spacing: settings.spacing };
     let inputs = inputs_from(&settings, (info.rcMonitor.right - info.rcMonitor.left) as f32 / scale);
     let motion = MotionStyle { hover_grow: settings.hover_grow, ..MotionStyle::default() };
 

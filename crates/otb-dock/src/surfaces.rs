@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Direct2D::ID2D1Geometry;
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::core::{Interface, Result as WinResult};
 
-use crate::layout::{DockLayout, HEIGHT, START_SIZE};
+use crate::layout::{DockLayout, Edge, HEIGHT, START_SIZE};
 use crate::paint::{DockIcons, DockScene, draw_apps, draw_start};
 use crate::status::draw_status;
 
@@ -23,7 +23,7 @@ pub struct DockMetrics {
     pub work: RECT,
     /// Replace mode reserves the band itself and floats from the monitor edge; preview mode floats above the taskbar.
     pub replace: bool,
-    pub at_top: bool,
+    pub edge: Edge,
     pub spacing: f32,
 }
 
@@ -91,17 +91,36 @@ impl DockSurfaces {
 
     /// Pixel box of each piece for `layout` on `metrics` at `scale` (`px(dip)` = monitor left + round(dip*scale)).
     pub fn boxes(layout: &DockLayout, metrics: &DockMetrics, scale: f32) -> [(Piece, RECT); 3] {
+        let rect = |left: i32, top: i32, w: i32, h: i32| RECT { left, top, right: left + w, bottom: top + h };
+        let size = |dip: f32| (dip * scale + 0.5) as i32;
+        if metrics.edge.vertical() {
+            // `Dock::LayoutSide`: 12 from the side (inside the work area unless replacing), pieces down the height.
+            let cross = size(HEIGHT);
+            let gap = (12.0 * scale) as i32;
+            let x = if metrics.edge == Edge::Left {
+                let x = metrics.monitor.left + gap;
+                if metrics.replace { x } else { x.max(metrics.work.left + gap) }
+            } else {
+                let x = metrics.monitor.right - gap - cross;
+                if metrics.replace { x } else { x.min(metrics.work.right - gap - cross) }
+            };
+            let py = |dip: f32| metrics.monitor.top + size(dip);
+            return [
+                (Piece::Start, rect(x + size(2.0), py(layout.start_x), size(START_SIZE), size(START_SIZE))),
+                (Piece::Apps, rect(x, py(layout.apps_x), cross, size(layout.apps_width))),
+                (Piece::Status, rect(x, py(layout.status_x), cross, size(layout.status_width))),
+            ];
+        }
         let px = |dip: f32| metrics.monitor.left + (dip * scale + 0.5) as i32;
         let height = (HEIGHT * scale + 0.5) as i32;
         let gap = (metrics.spacing * scale) as i32;
-        let top = if metrics.at_top {
+        let top = if metrics.edge == Edge::Top {
             (if metrics.replace { metrics.monitor.top } else { metrics.work.top }) + gap
         } else {
             (if metrics.replace { metrics.monitor.bottom } else { metrics.work.bottom }) - gap - height
         };
         let start_size = (START_SIZE * scale + 0.5) as i32;
         let start_top = top + (2.0 * scale + 0.5) as i32;
-        let rect = |left: i32, top: i32, w: i32, h: i32| RECT { left, top, right: left + w, bottom: top + h };
         [
             (Piece::Start, rect(px(layout.start_x), start_top, start_size, start_size)),
             (Piece::Apps, rect(px(layout.apps_x), top, (layout.apps_width * scale + 0.5) as i32, height)),
@@ -252,9 +271,16 @@ impl DockSurfaces {
 
     /// How present the pieces are while the dock slides in or away (`Dock::ApplyPresence`): `presence` 1 is in place
     /// and opaque, 0 is 8 DIPs toward the screen edge and transparent. `boxes` are the pieces' places when present.
-    pub fn apply_presence(&self, boxes: &[(Piece, RECT); 3], presence: f32, at_top: bool) {
+    pub fn apply_presence(&self, boxes: &[(Piece, RECT); 3], presence: f32, edge: Edge) {
         let scale = self.apps.scale();
-        let shift = (((1.0 - presence) * 8.0 * scale + 0.5) as i32) * if at_top { -1 } else { 1 };
+        // Toward the edge the dock sits on.
+        let shift = ((1.0 - presence) * 8.0 * scale + 0.5) as i32;
+        let (dx, dy) = match edge {
+            Edge::Left => (-shift, 0),
+            Edge::Right => (shift, 0),
+            Edge::Top => (0, -shift),
+            Edge::Bottom => (0, shift),
+        };
         for (piece, rect) in boxes {
             let surface = self.surface(*piece);
             // SAFETY: moves this dock's own window without resizing or reordering it.
@@ -262,8 +288,8 @@ impl DockSurfaces {
                 windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
                     surface.hwnd(),
                     None,
-                    rect.left,
-                    rect.top + shift,
+                    rect.left + dx,
+                    rect.top + dy,
                     0,
                     0,
                     windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
@@ -328,7 +354,7 @@ mod tests {
         let layout = DockLayout::compute(&inputs, |_, _| 0.0);
         let monitor = RECT { left: 100, top: 0, right: 1540, bottom: 960 };
         let work = RECT { left: 100, top: 0, right: 1540, bottom: 920 };
-        let m = DockMetrics { monitor, work, replace: false, at_top: false, spacing: 12.0 };
+        let m = DockMetrics { monitor, work, replace: false, edge: Edge::Bottom, spacing: 12.0 };
         let boxes = DockSurfaces::boxes(&layout, &m, 1.0);
         let apps = boxes[1].1;
         assert_eq!((apps.bottom, apps.bottom - apps.top), (920 - 12, 44));
@@ -341,7 +367,16 @@ mod tests {
         assert_eq!(boxes2[1].1.bottom, 960 - 24);
         assert_eq!(boxes2[1].1.bottom - boxes2[1].1.top, 88);
         // At the top the dock hangs below the edge.
-        let m3 = DockMetrics { at_top: true, ..m };
+        let m3 = DockMetrics { edge: Edge::Top, ..m };
         assert_eq!(DockSurfaces::boxes(&layout, &m3, 1.0)[1].1.top, 12);
+        // On a side: 12 from the edge (inside the work area), pieces down the height at the side layout's places.
+        let side = DockLayout::compute(&DockInputs { screen_width: 960.0, vertical: true, ..inputs }, |_, _| 0.0);
+        let work_left = RECT { left: 160, ..work };
+        let left = DockSurfaces::boxes(&side, &DockMetrics { edge: Edge::Left, work: work_left, ..m }, 1.0);
+        assert_eq!((left[1].1.left, left[1].1.right - left[1].1.left), (160 + 12, 44));
+        assert_eq!((left[1].1.top, left[1].1.bottom - left[1].1.top), (side.apps_x.round() as i32, side.apps_width.round() as i32));
+        assert_eq!((left[0].1.left, left[2].1.top), (160 + 14, side.status_x.round() as i32));
+        let right = DockSurfaces::boxes(&side, &DockMetrics { edge: Edge::Right, replace: true, ..m }, 2.0);
+        assert_eq!((right[1].1.right, right[1].1.right - right[1].1.left), (1540 - 24, 88));
     }
 }

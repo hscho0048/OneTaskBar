@@ -18,6 +18,31 @@ pub const EXTRA_WIDTH: f32 = 24.0;
 pub const TRAY_X: f32 = STATUS_INSET;
 pub const QUICK_X: f32 = TRAY_X + TRAY_WIDTH;
 
+/// The screen edge the dock sits on (`DockEdge`: 0 left, 1 top, 2 right, 3 bottom; `Settings::effective_dock_edge`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Edge {
+    Left,
+    Top,
+    Right,
+    #[default]
+    Bottom,
+}
+
+impl Edge {
+    pub fn from_setting(value: i32) -> Self {
+        match value {
+            0 => Self::Left,
+            1 => Self::Top,
+            2 => Self::Right,
+            _ => Self::Bottom,
+        }
+    }
+
+    pub fn vertical(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+}
+
 /// Battery column of the status pill (`PowerDisplay.Slot`): 54 for a battery, 78 for typed-in watts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerSlot {

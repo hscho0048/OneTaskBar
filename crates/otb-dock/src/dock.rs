@@ -271,7 +271,8 @@ impl Dock {
 
     fn lay_out(&mut self) {
         let tray = &mut self.tray;
-        self.layout = DockLayout::compute(&self.inputs, |at, available| tray.layout(at, available));
+        let vertical = self.inputs.vertical;
+        self.layout = DockLayout::compute(&self.inputs, |at, available| tray.layout(at, available, vertical));
     }
 
     /// The pinned tray to show in the status pill (followed only while shown).
@@ -527,11 +528,11 @@ impl Dock {
             // Faded out, so the next reveal slides in as usual.
             self.presence = Tween { from: 0.0, to: 0.0, value: 0.0, ..Tween::default() };
             if let Some(boxes) = &self.boxes {
-                self.surfaces.apply_presence(boxes, 0.0, self.metrics.at_top);
+                self.surfaces.apply_presence(boxes, 0.0, self.metrics.edge);
                 self.surfaces.set_backdrop_presence(0.0);
             }
             if let Some(edge) = &self.edge {
-                edge.show(&self.metrics.monitor, self.metrics.at_top);
+                edge.show(&self.metrics.monitor, self.metrics.edge);
             }
         }
         Ok(())
@@ -571,7 +572,7 @@ impl Dock {
         let (Some(start), Some(status)) = (self.window_rect(Piece::Start), self.window_rect(Piece::Status)) else { return false };
         let mut pointer = POINT::default();
         // SAFETY: plain cursor read.
-        unsafe { GetCursorPos(&mut pointer).is_ok() && crate::auto_hide::near(&start, &status, self.surfaces.surface(Piece::Apps).scale(), pointer) }
+        unsafe { GetCursorPos(&mut pointer).is_ok() && crate::auto_hide::near(&start, &status, self.surfaces.surface(Piece::Apps).scale(), pointer, self.metrics.edge.vertical()) }
     }
 
     fn window_rect(&self, piece: Piece) -> Option<RECT> {
@@ -622,7 +623,7 @@ impl Dock {
         self.presence.step(dt);
         let value = self.presence.value;
         if let Some(boxes) = &self.boxes {
-            self.surfaces.apply_presence(boxes, value, self.metrics.at_top);
+            self.surfaces.apply_presence(boxes, value, self.metrics.edge);
             self.surfaces.set_backdrop_presence(value);
         }
         if !self.presence.moving() && self.away {
@@ -630,7 +631,7 @@ impl Dock {
             // Nothing of the dock is on screen: no subscriptions, hooks, tray reading or clock until it comes back.
             self.stop_feeds();
             if let Some(edge) = &self.edge {
-                edge.show(&self.metrics.monitor, self.metrics.at_top);
+                edge.show(&self.metrics.monitor, self.metrics.edge);
             }
         }
     }
@@ -1060,7 +1061,7 @@ mod tests {
         let _com = ComApartment::sta().expect("STA");
         let device = GraphicsDevice::new().expect("device");
         let mut comp = WinComp::new(&device).expect("comp");
-        let metrics = DockMetrics { monitor: Default::default(), work: Default::default(), replace: false, at_top: false, spacing: 12.0 };
+        let metrics = DockMetrics { monitor: Default::default(), work: Default::default(), replace: false, edge: crate::layout::Edge::Bottom, spacing: 12.0 };
         let mut dock = Dock::new(&comp, ThemeStyle::default(), HMONITOR::default(), metrics, inputs(), MotionStyle::default()).expect("dock");
         let pin = Pin { key: "pinned-tool".into(), executable: r"C:\nowhere\tool.exe".into(), ..Default::default() };
         dock.set_pins(vec![pin], &["pinned-tool".to_owned()]);
@@ -1087,7 +1088,7 @@ mod tests {
         let _com = ComApartment::sta().expect("STA");
         let device = GraphicsDevice::new().expect("device");
         let comp = WinComp::new(&device).expect("comp");
-        let metrics = DockMetrics { monitor: Default::default(), work: Default::default(), replace: false, at_top: false, spacing: 12.0 };
+        let metrics = DockMetrics { monitor: Default::default(), work: Default::default(), replace: false, edge: crate::layout::Edge::Bottom, spacing: 12.0 };
         let mut dock = Dock::new(&comp, ThemeStyle::default(), HMONITOR::default(), metrics, inputs(), MotionStyle::default()).expect("dock");
         // As if shown, with auto-hide on.
         dock.visible = true;
@@ -1112,7 +1113,7 @@ mod tests {
         let _com = ComApartment::sta().expect("STA");
         let device = GraphicsDevice::new().expect("device");
         let mut comp = WinComp::new(&device).expect("comp");
-        let metrics = DockMetrics { monitor: Default::default(), work: Default::default(), replace: false, at_top: false, spacing: 12.0 };
+        let metrics = DockMetrics { monitor: Default::default(), work: Default::default(), replace: false, edge: crate::layout::Edge::Bottom, spacing: 12.0 };
         let mut dock = Dock::new(&comp, ThemeStyle::default(), HMONITOR::default(), metrics, inputs(), MotionStyle::default()).expect("dock");
         dock.set_auto_hide(&comp, true);
         // Away (slid out) when a full-screen app comes.
@@ -1144,7 +1145,7 @@ mod tests {
         let device = GraphicsDevice::new().expect("device");
         let mut comp = WinComp::new(&device).expect("comp");
         let monitor = HMONITOR::default();
-        let metrics = DockMetrics { monitor: Default::default(), work: Default::default(), replace: false, at_top: false, spacing: 12.0 };
+        let metrics = DockMetrics { monitor: Default::default(), work: Default::default(), replace: false, edge: crate::layout::Edge::Bottom, spacing: 12.0 };
         let mut dock = Dock::new(&comp, ThemeStyle::default(), monitor, metrics, inputs(), MotionStyle::default()).expect("dock");
         dock.set_items(&mut comp, &device, row(&["a", "b", "c", "d"])).expect("items");
 
