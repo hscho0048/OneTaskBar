@@ -46,16 +46,16 @@ impl Default for Palette {
 }
 
 thread_local! {
-    /// The palette of the cover last seen (by its picture), worked out once per track.
-    static PALETTE: RefCell<(usize, Palette)> = RefCell::new((0, Palette::default()));
+    /// The palette of the cover last seen (held, so another picture cannot take its address), worked out once per
+    /// track.
+    static PALETTE: RefCell<(Option<otb_winrt::media_cover::CoverImage>, Palette)> = RefCell::new((None, Palette::default()));
 }
 
 fn palette(media: &MediaState) -> Palette {
     let Some(cover) = &media.cover else { return Palette::default() };
-    let key = std::sync::Arc::as_ptr(&cover.0) as usize;
     PALETTE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if cache.0 != key {
+        if cache.0.as_ref() != Some(cover) {
             let (mut r, mut g, mut b, mut n) = (0f64, 0f64, 0f64, 0f64);
             for px in cover.0.pixels.chunks_exact(4).step_by(3) {
                 let a = f64::from(px[3]) / 255.0;
@@ -69,7 +69,7 @@ fn palette(media: &MediaState) -> Palette {
             }
             let mean = if n > 0.0 { Color::new((r / n / 255.0) as f32, (g / n / 255.0) as f32, (b / n / 255.0) as f32, 1.0) } else { Palette::default().tone };
             let lift = |c: f32| c + (1.0 - c) * 0.35;
-            *cache = (key, Palette { tone: mean, rim: mean, accent: Color::new(lift(mean.r), lift(mean.g), lift(mean.b), 1.0) });
+            *cache = (Some(cover.clone()), Palette { tone: mean, rim: mean, accent: Color::new(lift(mean.r), lift(mean.g), lift(mean.b), 1.0) });
         }
         cache.1
     })

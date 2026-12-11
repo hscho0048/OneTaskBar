@@ -587,7 +587,9 @@ where
 }
 
 thread_local! {
-    static AUTOMATION: RefCell<Option<IUIAutomation>> = const { RefCell::new(None) };
+    /// Never released: a COM object let go by a thread-local destructor at process exit would be released after COM
+    /// and its DLL are gone.
+    static AUTOMATION: RefCell<Option<std::mem::ManuallyDrop<IUIAutomation>>> = const { RefCell::new(None) };
 }
 
 /// `AutomationId` of a shell flyout host (`NotificationCenter`, `ControlCenter`, ...) so the rules can tell it from a
@@ -613,7 +615,7 @@ fn shell_automation_id(hwnd: HWND, class_name: &str, exe_name: &str) -> String {
                     let _ = limits.SetTransactionTimeout(500);
                 }
             }
-            *slot = automation;
+            *slot = automation.map(std::mem::ManuallyDrop::new);
         }
         let Some(automation) = slot.as_ref() else {
             return String::new();
