@@ -298,8 +298,6 @@ pub fn run(args: &[String]) -> i32 {
     // removed in Windows.
     let mut banners = args.iter().any(|a| a == "--banner").then(otb_launcher::banners::Banners::new);
     let mut banner_shown = false;
-    // Previews never carry out a power menu's choice.
-    otb_launcher::system_actions::forbid();
     // `--buds`: the Galaxy Buds card at 1 s with a sample connection (the model's picture when Samsung Settings has it).
     let mut buds = args.iter().any(|a| a == "--buds").then(|| {
         otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} Galaxy Buds", otb_launcher::buds_popup::RADIUS, otb_launcher::PanelStyle::Rise, otb_launcher::buds_popup::BudsPopup::new()).ok()

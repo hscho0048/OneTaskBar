@@ -442,6 +442,15 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     let mut hud = lease_path.as_ref().map(|_| otb_launcher::hud::Hud::new(quick_services.audio.as_deref(), Arc::clone(&control_wake)));
     let mut osd_gate = lease_path.clone().map(|lease| otb_dock::shell_gates::WindowGate::new(otb_dock::shell_gates::GateKind::Osd, lease, true));
     let mut toast_gate = lease_path.clone().filter(|_| !popups_muted).map(|lease| otb_dock::shell_gates::WindowGate::new(otb_dock::shell_gates::GateKind::Toast, lease, false));
+    // The installed apps read again as C# does (`CatalogRefresh`): replace mode only, at the start and when all apps opens.
+    let mut catalog = lease_path.as_ref().map(|_| otb_launcher::catalog_refresh::CatalogRefresh::new(DataStore::from_env(), Arc::clone(&control_wake)));
+    if let Some(list) = &mut catalog {
+        list.refresh();
+    }
+    // The power menus act only in the real app (not under an isolated data folder).
+    if std::env::var_os("ONETASKBAR_DATA_FOLDER").is_none() {
+        otb_launcher::system_actions::allow();
+    }
     if let Some(hold) = &mut takeover
         && !hold.take()
     {
@@ -760,6 +769,13 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
         }
         if let Some(gate) = &mut toast_gate {
             gate.take_events();
+        }
+        if let Some(list) = &mut catalog
+            && list.take_applied(settings.group_by_start_menu, settings.auto_folders)
+            && let Some(panel) = &mut drawer
+        {
+            panel.content.apps_changed();
+            panel.repaint();
         }
         if let Some(bar) = &mut hud {
             let busy = quick.as_ref().is_some_and(|q| q.visible());
@@ -1116,6 +1132,9 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                     }
                 }
                 PanelIntent::Drawer => {
+                    if let Some(list) = &mut catalog {
+                        list.refresh();
+                    }
                     if drawer.is_none() {
                         drawer = otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} apps", otb_launcher::drawer::RADIUS, otb_launcher::PanelStyle::Launcher, otb_launcher::drawer::Drawer::new(DataStore::from_env()))
                             .inspect_err(|e| tracing::warn!(%e, "all apps"))

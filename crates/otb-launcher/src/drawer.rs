@@ -144,6 +144,11 @@ impl Drawer {
             p.paragraph(&name, 12.0, 400, TextAlign::Center, Rect::from_ltrb(cell.left + 4.0, icon.bottom + 8.0, cell.right - 4.0, icon.bottom + 42.0), ink)
         })
     }
+    /// The installed apps were read again and a file changed (`AppsChanged`): the screen is read again.
+    pub fn apps_changed(&mut self) {
+        self.reload_tiles();
+    }
+
     /// The app screen as stored now (else the catalog by name) and the hidden apps; an open folder that is gone closes.
     fn reload_tiles(&mut self) {
         self.tiles = self.store.load_typed::<Vec<StartNode>>("apps-layout.json").ok().flatten().unwrap_or_default();

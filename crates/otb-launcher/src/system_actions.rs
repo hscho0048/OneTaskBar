@@ -1,14 +1,14 @@
 //! Lock, sleep, shut down and restart from the power menus (quick settings, Start), as C++: the documented requests,
 //! shutting down and restarting with the shutdown privilege turned on and no force flag (apps with unsaved work still
-//! ask). Never reached from tests or previews: test builds and previews (`forbid`) only log the choice.
+//! ask). Off unless the real app turns it on (`allow`): tests, previews and any other entry only log the choice.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-static FORBIDDEN: AtomicBool = AtomicBool::new(false);
+static ALLOWED: AtomicBool = AtomicBool::new(false);
 
-/// Previews and checks: the power choices are logged, never carried out.
-pub fn forbid() {
-    FORBIDDEN.store(true, Ordering::Relaxed);
+/// The real app (the owner, not under an isolated data folder) lets the power menus act.
+pub fn allow() {
+    ALLOWED.store(true, Ordering::Relaxed);
 }
 
 /// A power menu's choice.
@@ -22,8 +22,8 @@ pub enum PowerAction {
 
 /// Carries out `action` (unless forbidden or under test).
 pub fn run(action: PowerAction) {
-    if cfg!(test) || FORBIDDEN.load(Ordering::Relaxed) {
-        tracing::info!(?action, "power action not carried out (preview or test)");
+    if cfg!(test) || !ALLOWED.load(Ordering::Relaxed) {
+        tracing::info!(?action, "power action not carried out (not the real app)");
         return;
     }
     match action {

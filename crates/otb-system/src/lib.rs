@@ -2,6 +2,7 @@
 
 pub mod bluetooth;
 pub mod power_mode;
+pub mod app_catalog;
 pub mod audio;
 pub mod brightness;
 pub mod buds_watcher;

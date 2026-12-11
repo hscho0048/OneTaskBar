@@ -4,6 +4,7 @@ pub mod activity_chips;
 pub mod banners;
 pub mod buds_popup;
 pub mod calendar;
+pub mod catalog_refresh;
 pub mod detail;
 pub mod drawer;
 pub mod hud;

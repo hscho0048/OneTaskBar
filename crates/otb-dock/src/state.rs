@@ -164,6 +164,9 @@ pub struct DockSettings {
     pub notification_popups: bool,
     /// Galaxy Buds connecting pops up its card (`BudsConnectionPopups`).
     pub buds_popups: bool,
+    /// All apps keeps the Start menu's folders (`GroupAppsByStartMenu`) and the automatic ones (`AutoFolderApps`).
+    pub group_by_start_menu: bool,
+    pub auto_folders: bool,
     /// Windows shows its own toasts in replace mode (`NativeNotifications`).
     pub native_notifications: bool,
     /// The sound a new notification plays, when the setting is on.
@@ -274,6 +277,8 @@ impl DockSettings {
             native_alt_tab: flag("NativeAltTab", false),
             notification_popups: flag("NotificationPopups", true),
             buds_popups: flag("BudsConnectionPopups", true),
+            group_by_start_menu: flag("GroupAppsByStartMenu", false),
+            auto_folders: flag("AutoFolderApps", false),
             native_notifications: flag("NativeNotifications", false),
             notification_sound: flag("NotificationSoundEnabled", false)
                 .then(|| settings.get("NotificationSoundFile").and_then(Value::as_str).map(str::to_owned))
