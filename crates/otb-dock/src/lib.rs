@@ -9,6 +9,7 @@ pub mod input;
 pub mod input_lang;
 pub mod layout;
 pub mod paint;
+pub mod pins;
 pub mod state;
 pub mod status;
 pub mod surfaces;
