@@ -153,7 +153,8 @@ fn transitions_off(window: HWND, off: bool) -> bool {
 }
 
 /// Whether the window had its transitions off already; `None` when Windows does not say (it is documented as set-only:
-/// Windows' default, on, is assumed then).
+/// Windows' default, on, is assumed then). Limitation, as in C++: an app that switched its own window's transitions off
+/// finds them on again after a flight lands when Windows does not report the value.
 fn transitions_were_off(window: HWND) -> Option<bool> {
     let mut value: i32 = 0;
     // SAFETY: a read of a window attribute into a local.
