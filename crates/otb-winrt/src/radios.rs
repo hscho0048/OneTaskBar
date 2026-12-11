@@ -270,6 +270,11 @@ impl<B: RadioBackend> RadiosService<B> {
         self.bus.subscribe()
     }
 
+    /// Subscribes and calls `waker` after each new state (see [`crate::Waker`]).
+    pub fn subscribe_with_wake(&self, waker: crate::Waker) -> Subscription<RadioState, RadioCommand, RadioWorkerDriver<B>> {
+        self.bus.subscribe_with_wake(Some(waker))
+    }
+
     pub fn send(&self, cmd: RadioCommand) -> bool {
         self.bus.send(cmd)
     }

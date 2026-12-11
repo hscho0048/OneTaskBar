@@ -331,6 +331,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
         brightness: Some(Arc::new(otb_system::BrightnessService::new_wmi())),
         media: Some(Arc::new(otb_winrt::media_session::MediaSessionService::new_winrt())),
         dnd: Some(Arc::new(otb_system::DndService::new_quiet_hours())),
+        radios: Some(Arc::new(otb_winrt::radios::RadiosService::new_winrt())),
     };
     let dock_side = |settings: &DockSettings| otb_launcher::DockSide {
         monitor,

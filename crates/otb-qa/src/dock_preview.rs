@@ -202,6 +202,7 @@ pub fn run(args: &[String]) -> i32 {
             brightness: Some(Arc::new(otb_system::BrightnessService::new_wmi())),
             media: Some(Arc::new(otb_winrt::media_session::MediaSessionService::new_winrt())),
             dnd: Some(Arc::new(otb_system::DndService::new_quiet_hours())),
+            radios: Some(Arc::new(otb_winrt::radios::RadiosService::new_winrt())),
         };
         otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} quick settings", otb_launcher::quick::RADIUS, otb_launcher::PanelStyle::Appear, otb_launcher::Quick::new(otb_storage::DataStore::from_env(), services)).ok()
     }).flatten();
@@ -399,7 +400,7 @@ pub fn run(args: &[String]) -> i32 {
             } else if quick_step == 1 && at >= Duration::from_secs(3) {
                 quick_step = 2;
                 quick_rest = panel.painted();
-                println!("quick settings do-not-disturb (available, on): {:?}", panel.content.dnd());
+                println!("quick settings do-not-disturb (available, on): {:?}, radios (known, wifi, bluetooth): {:?}", panel.content.dnd(), panel.content.radios());
             } else if quick_step == 2 && at >= Duration::from_secs(6) {
                 quick_step = 3;
                 println!("quick settings paints in 3 s at rest: {} (one a second for the clock)", panel.painted() - quick_rest);

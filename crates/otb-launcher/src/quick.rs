@@ -5,8 +5,7 @@
 //! with the Appear motion and watches its sources only while open.
 //!
 //! ponytail: edit mode (moving and sizing widgets, the picker), the group's unfold motion, the two-row media card,
-//! the Samsung settings key, the power-mode switch, Bluetooth and Wi-Fi radios and power saving (their Windows pages
-//! open instead) and automatic start come in the next slices.
+//! the Samsung settings key, the power-mode switch and power saving (its Windows page opens instead) and automatic start come in the next slices.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -77,12 +76,14 @@ pub struct QuickServices {
     pub brightness: Option<Arc<BrightnessService>>,
     pub media: Option<Arc<MediaSessionService>>,
     pub dnd: Option<Arc<otb_system::DndService>>,
+    pub radios: Option<Arc<otb_winrt::radios::RadiosService>>,
 }
 
 type AudioSub = Subscription<AudioState, AudioCommand, otb_system::audio::AudioWorkerDriver<otb_system::Win32AudioBackend>>;
 type WifiSub = Subscription<WifiState, otb_system::WifiCommand, otb_system::wifi::WifiWorkerDriver<otb_system::wifi::Win32WifiBackend>>;
 type LightSub = Subscription<otb_system::BrightnessState, BrightnessCommand, otb_system::brightness::BrightnessWorkerDriver<otb_system::brightness::WmiBrightnessBackend>>;
 type DndSub = Subscription<otb_system::DndState, otb_system::DndCommand, otb_system::dnd::DndWorkerDriver<otb_system::QuietHoursDndBackend>>;
+type RadioSub = Subscription<otb_winrt::radios::RadioState, otb_winrt::radios::RadioCommand, otb_winrt::radios::RadioWorkerDriver<otb_winrt::radios::WinRtRadioBackend>>;
 type MediaSub = Subscription<MediaState, MediaCommand, otb_winrt::media_session::MediaWorkerDriver<otb_winrt::media_session::WinRtMediaBackend>>;
 
 #[derive(Default)]
@@ -92,6 +93,7 @@ struct Subs {
     light: Option<LightSub>,
     media: Option<MediaSub>,
     dnd: Option<DndSub>,
+    radios: Option<RadioSub>,
 }
 
 /// Glass95.FlatCard: the 9.5 tiles are flat glass (before 9.5 a faint white).
@@ -151,6 +153,7 @@ pub struct Quick {
     light: i32,
     media: MediaState,
     dnd: otb_system::DndState,
+    radio: otb_winrt::radios::RadioState,
     expanded: bool,
     scroll: f32,
     group_scroll: f32,
@@ -187,6 +190,7 @@ impl Quick {
             light: -1,
             media: MediaState::default(),
             dnd: otb_system::DndState::default(),
+            radio: otb_winrt::radios::RadioState::default(),
             expanded: false,
             scroll: 0.0,
             group_scroll: 0.0,
@@ -206,6 +210,11 @@ impl Quick {
     /// Do-not-disturb as last read (available, on).
     pub fn dnd(&self) -> (bool, bool) {
         (self.dnd.available, self.dnd.enabled)
+    }
+
+    /// The radios as last read: (known, Wi-Fi on, Bluetooth on).
+    pub fn radios(&self) -> (bool, bool, bool) {
+        (self.radio.known, self.radio.wifi_on, self.radio.bluetooth_on)
     }
 
     /// What the panel asked of its owner since the last call.
@@ -244,7 +253,8 @@ impl Quick {
             "theme" => self.dark(),
             "awake" => self.awake,
             "mute" => self.audio.muted,
-            "wifi" => self.wifi.connected,
+            "wifi" => if self.radio.known { self.radio.wifi_on } else { self.wifi.connected },
+            "bluetooth" => self.radio.known && self.radio.bluetooth_on,
             "dnd" => self.dnd.enabled,
             _ => false,
         }
@@ -260,7 +270,9 @@ impl Quick {
         let Some(spec) = quick_model::find(key) else { return String::new() };
         match key {
             "wifi" if self.wifi.connected => self.wifi.ssid.clone(),
-            "wifi" => t(if self.wifi.available { "연결 안 됨" } else { "꺼짐" }),
+            "wifi" => t(if (self.radio.known && self.radio.wifi_on) || (!self.radio.known && self.wifi.available) { "연결 안 됨" } else { "꺼짐" }),
+            // ponytail: the connected devices' names come with the Bluetooth page.
+            "bluetooth" if self.radio.known && self.radio.bluetooth_present => t(if self.radio.bluetooth_on { "연결 안 됨" } else { "꺼짐" }),
             "bluetooth" => t("연결 설정"),
             "second-screen" | "storage-share" | "camera-share" => t("연결 안 됨"),
             "dnd" | "efficiency" | "mute" => t(if self.on(key) { "켜짐" } else { "꺼짐" }),
@@ -303,6 +315,14 @@ impl Quick {
                 // SAFETY: plain execution-state request for this thread.
                 if unsafe { SetThreadExecutionState(flags) }.0 != 0 {
                     self.awake = !self.awake;
+                }
+            }
+            // The radio itself (`ToggleRadio`); without one Windows' page opens.
+            "wifi" | "bluetooth" if self.radio.known && (if key == "wifi" { self.radio.wifi_present } else { self.radio.bluetooth_present }) => {
+                use otb_winrt::radios::{RadioCommand, RadioKind};
+                let kind = if key == "wifi" { RadioKind::Wifi } else { RadioKind::Bluetooth };
+                if let Some(radios) = &self.services.radios {
+                    radios.send(RadioCommand::SetEnabled { kind, enabled: !self.on(key) });
                 }
             }
             // Windows' do-not-disturb; its page when it cannot be read here.
@@ -654,6 +674,7 @@ impl PanelContent for Quick {
         self.subs.light = self.services.brightness.as_ref().map(|s| s.subscribe_with_wake(Arc::clone(&wake)));
         self.subs.media = self.services.media.as_ref().map(|s| s.subscribe_with_wake(Arc::clone(&wake)));
         self.subs.dnd = self.services.dnd.as_ref().map(|s| s.subscribe_with_wake(Arc::clone(&wake)));
+        self.subs.radios = self.services.radios.as_ref().map(|s| s.subscribe_with_wake(Arc::clone(&wake)));
         self.poll();
         self.next_second = Some(next_second());
     }
@@ -682,6 +703,10 @@ impl PanelContent for Quick {
             let level = if s.available { i32::from(s.level) } else { -1 };
             changed |= level != self.light;
             self.light = level;
+        }
+        if let Some(s) = self.subs.radios.as_ref().and_then(|s| s.receiver().try_iter().last()) {
+            changed |= s != self.radio;
+            self.radio = s;
         }
         if let Some(s) = self.subs.dnd.as_ref().and_then(|s| s.receiver().try_iter().last()) {
             changed |= s != self.dnd;

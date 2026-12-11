@@ -633,6 +633,7 @@ On-device checks (need the user's consent; asked for together):
 - Replace mode with the top bar or the island: top 26 px reserved, released after End task or --stop.
 - Island: real playback (cover, card keys, seek), no mouse stutter in other apps with the card open, Clock timer and stopwatch, Game Bar recording (Win+Alt+R), real notices shown and opened, squircle style.
 - Transparency effects on: the dock plate and ink.
+- The calendar (top bar clock, quick settings clock) and quick settings (the dock status key): open, close, Escape, a press outside, slider drags and the wheel, unfolding the group. Toggles that change the system are each **switched and then switched back**: do-not-disturb, the Wi-Fi radio, the Bluetooth radio, mute, keep awake, dark mode (the app setting), one settings switch.
 
 ## 10. Verification Strategy and Done Criteria
 
