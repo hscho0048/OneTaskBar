@@ -133,7 +133,7 @@ pub enum CornerShape {
 | `dock/PinnedTrayView.cpp:85` | 인라인 트레이 호버 (`22x20, r=7`) | `FillRoundedRectangle` | **`G2`** (`Radius::ControlSm = 7`) |
 | `dock/TrayPanel.cpp:113,195,219` | 트레이 패널 (`r=28`), 셀 호버(`18*zoom`) | 원호, 셀 호버 비동심(`18 > 28-14`) | **`G2`** (`Radius::Panel = 28`, 셀 `concentric(28, 14) = 14*zoom`) |
 | `dock/WindowDrop.cpp:37,40,119,140` | 드롭 존 프리뷰(`r=24`), 취소 힌트(`140x34, r=17`) | 원호 | 드롭 존 **`G2`** (`Radius::Panel = 24`), 힌트 **`Pill`** |
-| `dock/WindowPreview.cpp:23,146,192,204,216,222,226` | 팝업(`r=8`!), 버튼(`r=8`), 타일(`r=10`), 썸네일(`r=8`), 닫기(`24x24, r=12`), DWM 썸네일 | 외곽 8 너무 뾰족 + DWM 직각 돌출 + 닫기 `RoundedRect` | 외곽/타일/썸네일 **`G2`** (`20~24` / `12` / `8`) + DWM 썸네일 DComp G2 클립; 닫기 호버는 **`Circle` 유지** |
+| `dock/WindowPreview.cpp:23,146,192,204,216,222,226` | 팝업(`r=8`!), 버튼(`r=8`), 타일(`r=10`), 썸네일(`r=8`), 닫기(`24x24, r=12`), DWM 썸네일 | 외곽 8 너무 뾰족 + DWM 직각 돌출 + 닫기 `RoundedRect` | 외곽/타일/썸네일 **`G2`** (`20~24` / `12` / `8`) + 우물 G2, DWM 썸네일은 사각형을 우물 곡선 안쪽으로 들여 배치(합성 레이어라 클립 불가, WGC 비용으로 제외, §9.1); 닫기 호버는 **`Circle` 유지** |
 | `dock/TopBar.cpp:87,282,310,313,320..359,343` | TopBar 캡슐들(`h=18/20`), 미디어 커버(`13x13, r=4`), 알림 더보기 점(`r=1.6`) | 캡슐 + 비동심 커버 + 충전 `22 > 20` 넘침 | 캡슐 **`Pill`**, 커버 **`G2`**(`concentric(9, 2.5)=6.5`), 점 **`Circle` 유지**, 충전 높이 `<=20` 수정 |
 | `island/Island.cpp:667,679,686,695` | Idle/Compact/Level 필, 위성 원(`12..24`), 확장 카드(`38`), 노티스(`29`) | 원호 + 위성 원 | 필 **`Pill`**, 위성 **`Circle` 유지**, 카드 **`G2`** (`38` / `29`) |
 | `island/IslandMac.cpp:27,33,55,82,89,108,124,182,193,244,267` | 컴팩트/카드 커버(`3.5`/`5`), 일시정지 바(`1.5`), 액티비티 원형 버튼(`36x36`), 위성 커버(`0.62*half`), 슬라이더/EQ/시크바 | 원호 + `DrawEllipse`/`FillEllipse` | 커버/정지바 **`G2`**, 액티비티 버튼·위성커버 **`Circle` 유지**, 슬라이더/EQ/시크 **`Pill`** |
@@ -198,7 +198,7 @@ pub enum CornerShape {
 ### 2.2 클립 누락, 테두리 틈새, 구 디자인 컴포넌트 결함 수정
 
 1. **DWM 썸네일 및 이미지 클립 누락 수정**:
-   - `WindowPreview.cpp:180-186`: `DwmUpdateThumbnailProperties`가 둥근 배경 위에 **90° 직각 그대로 합성**되어 4모서리가 튀어나옴 → DComp 비주얼 G2 클립 또는 오프스크린/클립 레이어로 4모서리 완벽 클리핑.
+   - `WindowPreview.cpp:180-186`: `DwmUpdateThumbnailProperties`가 둥근 배경 위에 **90° 직각 그대로 합성**되어 4모서리가 튀어나옴 → (결정) DWM 썸네일은 DWM 합성 레이어라 클립이 닿지 않으므로, 썸네일을 우물 안쪽 3 DIP로 들여 사각 모서리가 반경 8 곡선 밖으로 나오지 않게 한다. WGC 캡처로 둥글게 하는 안은 VRAM·GPU 비용으로 제외(§9.1).
    - `FullscreenTiles.cpp:213-225` & `WidgetGallery.cpp:162-170`: `WidgetPresent.cpp:146`과 달리 둥근 클립 레이어가 없어 `DrawPlayer`(2×2)·`DrawDual`의 직사각 채움이 모서리를 뚫고 나옴 → 공통 `WidgetCardFrame` G2 클립 적용.
    - `DockOverflow.cpp:145` & `IconStudio.cpp:232`: `PushAxisAlignedClip` 직각 클립이 둥근 글래스/리스트 컨테이너 상하 모서리를 직선으로 잘라냄 → G2 지오메트리 `PushLayer` 클립 적용.
    - `NoticePanel.cpp:351,395`, `NoticeBanners.cpp:335,368`, `BudsPopup.cpp:300`, `FolderIcon.cpp:24`: 로고/사진/히어로/미니아이콘 무클립 사각 출력 → G2(또는 아바타 원형) 클립 적용.
@@ -609,6 +609,7 @@ C++를 퇴역시킬 때 동등성 차이로 오인하지 않도록, Rust에서 �
 | 세로 독 + 교체 모드 + `DockReplaceLiveTray` | (키 없음, Rust 신규) | 무시하고 Windows 자동 숨김 유지, 트레이는 Reveal | 자동 숨김을 끄면 투명한 하단 작업 표시줄이 창 아래 빈 띠를 예약함 |
 | 세로 독 + 교체 모드 + 사용자 자동 숨김 꺼짐 | 측면 띠 예약 | 측면 예약 없음 | 한계: 투명한 하단 작업 표시줄이 아래 띠를 계속 예약함(사용자 설정에서 옴). 세로 교체 모드는 Windows 자동 숨김을 켜고 쓰는 것을 전제로 함 |
 | 다크 모드의 독 판 | 앱이 다크면 독도 어두운 유리(30% 어두운 색) | 다크 모드에서도 밝은 반투명 유리가 기본. 어두운 독은 `SeparateDockTheme` + `DockTheme`(2, 또는 0으로 Windows 다크 따름)로만 | 사용자 요청(2026-12-11): 원본 캡처의 밝은 독을 다크 모드에서도 유지 |
+| 창 미리보기 썸네일 모서리 | 우물 위에 직각 썸네일 | 썸네일을 우물 안쪽 3 DIP로 들여 사각형이 반경 8 곡선 안에 머묾(DWM 레이어는 클립 불가) | Windows.Graphics.Capture로 둥글게 하면 창마다 캡처 세션·프레임 복사로 VRAM·GPU가 크게 늘어 제외 |
 | 더보기 패널 닫기 | 전역 저수준 마우스 훅(`WH_MOUSE_LL`)으로 바깥 클릭 감지 | 키와 패널에서 포인터가 벗어나면 330 ms 뒤 닫기, 포그라운드가 바뀌면 닫기 | 상시 전역 훅 없이 같은 결과(성능, 안정성) |
 | `.exe` 고정 앱 실행 | 작업 폴더 없이 실행 | 프로그램 폴더를 작업 폴더로 지정 (`actions::program_folder`) | 작업 폴더에 의존하는 앱이 탐색기에서 실행한 것과 같게 동작 |
 | 고정 트레이 UIA 속성 감시 | 위치·이름 등 속성 변경 이벤트 | 힙 값이 없는 스칼라 속성(IsOffscreen)만 감시 | windows-rs 0.62 `#[implement]` shim의 VARIANT 이중 해제 (§6.2 FFI 규칙) |

@@ -295,7 +295,10 @@ impl WindowPreviews {
             if size.cx <= 0 || size.cy <= 0 {
                 continue;
             }
+            // 3 inside the well: the square thumbnail (a DWM layer, no clip) stays within the well's radius-8
+            // curve, which lies at most 8·(1−1/√2) ≈ 2.4 in from the corner.
             let [l, t, r, b] = rects.image;
+            let (l, t, r, b) = (l + 3.0, t + 3.0, r - 3.0, b - 3.0);
             let (w, h) = (r - l, b - t);
             let k = (w / size.cx as f32).min(h / size.cy as f32);
             let (fw, fh) = (size.cx as f32 * k, size.cy as f32 * k);
