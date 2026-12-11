@@ -619,7 +619,7 @@ Kept in one place so these are not mistaken for parity gaps when the C++ build i
 
 ### 9.2 Phase 3 status (2026-12-11)
 
-Ported: docks on all four edges and Dex, replace mode (masks, auto-hide kept with Reveal, lease), dock auto-hide, full-screen hiding per monitor, the hidden apps panel, tooltips, window previews, several monitors (re-placed in place), the dock plate following the theme, ink with transparency effects off, the top bar (pinned tray, top band), the Dynamic Island (Mac and squircle, media card with cover, activities, notices, top band). None of it draws or wakes at rest and none polls (only the Clock hive and a running recording are looked at every 2 or 6 s and every second, as in C++).
+Ported: docks on all four edges and Dex, replace mode (masks, auto-hide kept with Reveal, lease), dock auto-hide, full-screen hiding per monitor, the hidden apps panel, tooltips, window previews, several monitors (re-placed in place), the dock plate following the theme, ink with transparency effects off, the top bar (pinned tray, top band), the Dynamic Island (Mac and squircle, media card with cover, activities, notices, top band). None of it draws or wakes at rest and none polls (the activity watch re-reads 2 and 6 s after a folder notice and every second only while recording; no standing period).
 
 Left against the done criteria:
 - **1x/2x DPI screenshot comparison** of the docks, top bar and island: only 2x captures so far. The 1x pairs (an otb-qa offscreen path or Surface zoom 0.5) and the side-by-side with C++ come together in the Phase 7 audit (each surface's painting is tied to its live window, so an offscreen path has to be laid for each).
