@@ -398,6 +398,8 @@ fn run(shared: &Arc<Shared>) {
 /// the implementation by value and drops (clears) it, while UI Automation clears its own copy too. A heap value
 /// (BoundingRectangle's SAFEARRAY, Name's BSTR) is then freed twice: `STATUS_HEAP_CORRUPTION` as soon as an
 /// auto-hidden taskbar slid in. Moves and renames are picked up by structure events and the fallback scan instead.
+/// Limit: an icon that only moves, with no structure event, is captured at its old bounds until the next scan, so its
+/// picture may briefly take part of a neighbour (tray reorders normally do send structure events).
 const WATCHED_ROOT: [UIA_PROPERTY_ID; 1] = [UIA_IsOffscreenPropertyId];
 const WATCHED_ITEM: [UIA_PROPERTY_ID; 1] = [UIA_IsOffscreenPropertyId];
 
