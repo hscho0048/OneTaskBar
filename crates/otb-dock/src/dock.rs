@@ -324,7 +324,9 @@ impl Dock {
 
     /// Places, paints and shows the pieces; starts the clock and the feeds.
     pub fn show(&mut self, comp: &mut WinComp, device: &GraphicsDevice) -> WinResult<()> {
-        self.refresh_clock();
+        if !self.away {
+            self.refresh_clock();
+        }
         // Windows came and went while hidden: read them on the first frame.
         self.windows_dirty |= self.pins.is_some();
         // The letter's column shows with more than one layout or an IME language.
@@ -333,17 +335,9 @@ impl Dock {
             self.inputs.input_width = slot;
             self.lay_out();
         }
-        if self.feeds.is_none() {
-            self.tray.attach(self.hwnd(Piece::Status).0 as usize);
+        if self.feeds.is_none() && !self.away {
+            self.start_feeds();
             self.lay_out();
-            let feeds = Feeds::start(&self.services, self.hwnd(Piece::Status));
-            // The snapshots each subscription queued, before the first paint.
-            feeds.poll(&mut self.status);
-            if let Some(window) = feeds.take_foreground() {
-                self.foreground = window;
-            }
-            self.feeds = Some(feeds);
-            self.read_battery();
         }
         let scene = DockScene {
             items: &self.items,
@@ -381,9 +375,7 @@ impl Dock {
         self.presence = Tween::default();
         self.surfaces.hide();
         self.visible = false;
-        self.clock_due = None;
-        self.feeds = None;
-        self.tray.detach();
+        self.stop_feeds();
     }
 
     /// Replaces the row (pins merged with windows). Re-lays the pills when the row's shape changed, drops pictures
@@ -478,6 +470,26 @@ impl Dock {
         }
     }
 
+    /// Starts what keeps the pills current (subscriptions, power, foreground, input, pinned tray) and takes their
+    /// snapshots before the first paint.
+    fn start_feeds(&mut self) {
+        self.tray.attach(self.hwnd(Piece::Status).0 as usize);
+        let feeds = Feeds::start(&self.services, self.hwnd(Piece::Status));
+        feeds.poll(&mut self.status);
+        if let Some(window) = feeds.take_foreground() {
+            self.foreground = window;
+        }
+        self.feeds = Some(feeds);
+        self.read_battery();
+    }
+
+    /// Stops all of it while nothing of the dock is on screen (hidden or slid away).
+    fn stop_feeds(&mut self) {
+        self.feeds = None;
+        self.tray.detach();
+        self.clock_due = None;
+    }
+
     /// The dock's own auto-hide (`Dock::SetAutoHide`): on with the Windows taskbar set to hide.
     pub fn set_auto_hide(&mut self, comp: &WinComp, on: bool) {
         if on == self.auto_hide {
@@ -546,6 +558,10 @@ impl Dock {
         if let Some(edge) = &self.edge {
             edge.hide();
         }
+        // Values first (snapshots, clock), within the 230 ms slide.
+        self.start_feeds();
+        self.refresh_clock();
+        self.dirty = [true; 3];
         let _ = self.surfaces.show_pieces(comp);
         self.presence.start(1.0, 0.23, 1.0, true);
         self.hide_at = Some(Instant::now() + Duration::from_millis(crate::auto_hide::HIDE_DELAY_MS));
@@ -564,6 +580,8 @@ impl Dock {
         }
         if !self.presence.moving() && self.away {
             self.surfaces.hide();
+            // Nothing of the dock is on screen: no subscriptions, hooks, tray reading or clock until it comes back.
+            self.stop_feeds();
             if let Some(edge) = &self.edge {
                 edge.show(&self.metrics.monitor, self.metrics.at_top);
             }
@@ -1014,6 +1032,31 @@ mod tests {
         dock.inject(Piece::Apps, dock.shell_hook, 1, 0);
         dock.frame(&mut comp, &device);
         assert!(dock.windows_dirty, "hidden dock: read when it shows");
+    }
+
+    #[test]
+    fn sliding_away_stops_feeds_and_clock_and_coming_back_restarts_them() {
+        let _com = ComApartment::sta().expect("STA");
+        let device = GraphicsDevice::new().expect("device");
+        let comp = WinComp::new(&device).expect("comp");
+        let metrics = DockMetrics { monitor: Default::default(), work: Default::default(), replace: false, at_top: false, spacing: 12.0 };
+        let mut dock = Dock::new(&comp, ThemeStyle::default(), HMONITOR::default(), metrics, inputs(), MotionStyle::default()).expect("dock");
+        // As if shown, with auto-hide on.
+        dock.visible = true;
+        dock.start_feeds();
+        dock.refresh_clock();
+        dock.set_auto_hide(&comp, true);
+        assert!(dock.feeds.is_some() && dock.next_wake().is_some());
+        // Slides away (the look found it unused): at the end nothing runs and nothing is scheduled.
+        dock.away = true;
+        dock.hide_at = None;
+        dock.presence.start(0.0, 0.16, 1.0, true);
+        dock.step_presence(1.0);
+        assert!(dock.feeds.is_none(), "subscriptions, hooks and the input worker released");
+        assert!(dock.next_wake().is_none(), "no clock, no auto-hide look");
+        // The strip's notice brings it back with everything running again.
+        dock.present(&comp, true);
+        assert!(!dock.away && dock.feeds.is_some() && dock.next_wake().is_some());
     }
 
     /// Presses app `from` and drags it well past the drag distance onto slot `to` (not released).
