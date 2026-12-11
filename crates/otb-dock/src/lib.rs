@@ -4,6 +4,7 @@ pub mod actions;
 pub mod dock;
 pub mod feeds;
 pub mod input;
+pub mod input_lang;
 pub mod layout;
 pub mod paint;
 pub mod state;

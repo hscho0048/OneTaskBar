@@ -29,6 +29,27 @@ pub struct ModifierState {
     pub win: bool,
 }
 
+/// Whether a key event may have switched the input language or IME mode, so the dock's letter should be read again:
+/// the IME keys (Hangul/Kana, Hanja/Kanji, Convert, NonConvert) and the switch chords Alt+Shift, Ctrl+Shift and
+/// Win+Space, all on key-up (the IME acts on the key after this hook sees it).
+pub fn is_input_switch(vk: u32, down: bool, mods: ModifierState) -> bool {
+    const VK_HANGUL: u32 = 0x15;
+    const VK_HANJA: u32 = 0x19;
+    const VK_CONVERT: u32 = 0x1C;
+    const VK_NONCONVERT: u32 = 0x1D;
+    const VK_SPACE: u32 = 0x20;
+    if down {
+        return false;
+    }
+    let shift = matches!(vk, VK_SHIFT | 0xA0 | 0xA1);
+    let ctrl = matches!(vk, VK_CONTROL | 0xA2 | 0xA3);
+    let alt = matches!(vk, VK_MENU | 0xA4 | 0xA5);
+    matches!(vk, VK_HANGUL | VK_HANJA | VK_CONVERT | VK_NONCONVERT)
+        || (shift && (mods.alt || mods.ctrl))
+        || ((alt || ctrl) && mods.shift)
+        || (vk == VK_SPACE && mods.win)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartKeyCommand {
     OpenStart,
@@ -281,3 +302,23 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod input_switch_tests {
+    use super::*;
+
+    #[test]
+    fn ime_keys_and_switch_chords_on_key_up_only() {
+        let none = ModifierState::default();
+        assert!(is_input_switch(0x15, false, none), "Hangul up");
+        assert!(!is_input_switch(0x15, true, none), "down is too early");
+        assert!(is_input_switch(0x19, false, none) && is_input_switch(0x1C, false, none));
+        assert!(is_input_switch(0xA0, false, ModifierState { alt: true, ..none }), "Alt+Shift");
+        assert!(is_input_switch(VK_MENU, false, ModifierState { shift: true, ..none }), "Shift+Alt");
+        assert!(is_input_switch(0xA3, false, ModifierState { shift: true, ..none }), "Shift+Ctrl");
+        assert!(is_input_switch(0x20, false, ModifierState { win: true, ..none }), "Win+Space");
+        assert!(!is_input_switch(0x20, false, none), "plain space");
+        assert!(!is_input_switch(VK_SHIFT, false, none), "plain shift");
+        assert!(!is_input_switch(0x41, false, ModifierState { alt: true, shift: true, ..none }), "a letter");
+    }
+}

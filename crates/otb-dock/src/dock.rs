@@ -184,6 +184,14 @@ impl Dock {
         }
     }
 
+    /// A key that may switch the input went up (the hook's `CMD_INPUT_CHANGED`) or `WM_INPUTLANGCHANGE` arrived:
+    /// the letter is read again shortly (off this thread).
+    pub fn input_changed(&self) {
+        if let Some(feeds) = &self.feeds {
+            feeds.input.request();
+        }
+    }
+
     fn read_battery(&mut self) {
         let (battery, charger) = otb_widgets::battery_pill::system_battery_level();
         if (battery, charger) != (self.status.battery, self.status.charger) {
@@ -196,6 +204,12 @@ impl Dock {
     /// Places, paints and shows the pieces; starts the clock and the feeds.
     pub fn show(&mut self, comp: &mut WinComp, device: &GraphicsDevice) -> WinResult<()> {
         self.refresh_clock();
+        // The letter's column shows with more than one layout or an IME language.
+        let slot = crate::input_lang::input_slot();
+        if slot != self.inputs.input_width {
+            self.inputs.input_width = slot;
+            self.layout = DockLayout::compute(&self.inputs, |_, _| 0.0);
+        }
         if self.feeds.is_none() {
             let feeds = Feeds::start(&self.services, self.hwnd(Piece::Status));
             // The snapshots each subscription queued, before the first paint.
@@ -357,6 +371,7 @@ impl Dock {
                 self.dirty[2] = true;
             }
             if let Some(window) = feeds.take_foreground() {
+                feeds.input.request();
                 self.set_foreground(window);
             }
         }

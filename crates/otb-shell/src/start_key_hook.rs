@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::Win32::System::Threading::GetCurrentThreadId;
 
 use crate::start_key::{
-    KeyReaction, ModifierState, StartKeyCommand, StartKeyState, VK_CONTROL, VK_ESCAPE, VK_LEFT, VK_LWIN, VK_MENU,
+    KeyReaction, is_input_switch, ModifierState, StartKeyCommand, StartKeyState, VK_CONTROL, VK_ESCAPE, VK_LEFT, VK_LWIN, VK_MENU,
     VK_RIGHT, VK_RWIN, VK_SHIFT, VK_UNUSED_MASK,
 };
 
@@ -43,6 +43,8 @@ pub const CMD_SWITCH_CYCLE: usize = 2;
 pub const CMD_SWITCH_FINISH: usize = 3;
 pub const CMD_SWITCH_NAVIGATE: usize = 4;
 pub const CMD_TASK_VIEW: usize = 5;
+/// A key that may have switched the input language or IME mode went up: the owner reads its letter again.
+pub const CMD_INPUT_CHANGED: usize = 6;
 
 static VOLUME_KEY_AT: AtomicU64 = AtomicU64::new(0);
 
@@ -234,6 +236,7 @@ fn handle(vk: u32, down: bool) -> bool {
         VOLUME_KEY_AT.store(unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }, Ordering::Relaxed);
     }
     let mods = modifiers();
+    let switched = is_input_switch(vk, down, mods);
     // A setter holding the state for a moment lets this key pass untouched rather than wait in the hook.
     let taken = ACTIVE.try_lock().and_then(|mut slot| {
         let hooked = slot.as_mut()?;
@@ -243,6 +246,10 @@ fn handle(vk: u32, down: bool) -> bool {
     let Some((reaction, target, notice)) = taken else {
         return false;
     };
+    // Only a post: the owner schedules the read (the IME has not handled this key yet).
+    if switched {
+        post(target, notice, CMD_INPUT_CHANGED, 0);
+    }
     emit(&reaction);
     for command in reaction.commands {
         dispatch(target, notice, command);

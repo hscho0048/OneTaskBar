@@ -98,11 +98,11 @@ pub fn run(args: &[String]) -> i32 {
             return 1;
         }
     };
-    // Real audio and Wi-Fi (the battery is the dock's own); the input letter and notices are sample values.
+    // Real audio, Wi-Fi, battery and input letter; the notices are a sample value.
     let audio = Arc::new(AudioService::new_win32());
     let services = DockServices { audio: Some(Arc::clone(&audio)), wifi: Some(Arc::new(WifiService::new_win32())) };
     dock.set_services(services);
-    dock.set_status(StatusScene { input_label: "\u{d55c}".into(), notices: 3, ..Default::default() });
+    dock.set_status(StatusScene { notices: 3, ..Default::default() });
     if let Err(e) = dock.set_items(&mut comp, &device, sample_items()).and_then(|()| dock.show(&mut comp, &device)) {
         eprintln!("show failed: {e}");
         return 1;
@@ -197,7 +197,7 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     dock.hide();
-    println!("animation frames: {frames}, idle wakes: {wakes}");
+    println!("animation frames: {frames}, idle wakes: {wakes}, input letter: {:?}", dock.status().input_label);
     if self_test {
         let expected = [DockAction::Click(ItemHit::App(0)), DockAction::StatusClick(StatusHit::Clock)];
         println!("repaints from 50 moves inside one app: {still:?}");

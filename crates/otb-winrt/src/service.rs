@@ -96,6 +96,7 @@ pub trait WorkerDriver<S, C>: Send + 'static {
 
 /// Called (on the worker thread) after a new state was queued for a subscriber, so a UI thread asleep in its message
 /// wait can be woken (for example by posting a message to one of its windows). Keep it short and non-blocking.
+/// It runs inside the bus's subscriber lock: never call back into the bus (subscribe, send, drop a subscription).
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
 /// A subscriber: its id, its queue and what wakes it.

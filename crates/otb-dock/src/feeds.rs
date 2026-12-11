@@ -4,8 +4,8 @@
 //! (`SetWinEventHook(EVENT_SYSTEM_FOREGROUND)`, out of context, on this thread). Everything is dropped while the dock
 //! is hidden, so no worker, hook or notification runs for it then; a new subscription hands its snapshot at once.
 //!
-//! The input-language letter is not fed here yet: Hangul/English switches change no foreground and send no
-//! language message, so it needs its own trigger (see the slice notes).
+//! The input letter comes from [`crate::input_lang`], read again on a foreground change and when the owner reports a
+//! switching key or `WM_INPUTLANGCHANGE` ([`crate::dock::Dock::input_changed`]).
 
 use std::cell::Cell;
 use std::sync::Arc;
@@ -21,6 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINEVENT_SKIPOWNPROCESS, WM_NULL,
 };
 
+use crate::input_lang::InputWatcher;
 use crate::status::{StatusScene, wifi_bars};
 
 type AudioSub = otb_winrt::Subscription<AudioState, otb_system::AudioCommand, otb_system::audio::AudioWorkerDriver<otb_system::Win32AudioBackend>>;
@@ -56,6 +57,7 @@ pub(crate) struct Feeds {
     wifi: Option<WifiSub>,
     power: Vec<HPOWERNOTIFY>,
     foreground: Option<HWINEVENTHOOK>,
+    pub(crate) input: InputWatcher,
 }
 
 impl Feeds {
@@ -82,7 +84,8 @@ impl Feeds {
         // The window in front now, before any event arrives.
         // SAFETY: plain foreground read.
         FOREGROUND.with(|f| f.set(unsafe { GetForegroundWindow() }.0 as usize));
-        Self { audio, wifi, power, foreground: (!hook.is_invalid()).then_some(hook) }
+        let input = InputWatcher::start(status);
+        Self { audio, wifi, power, foreground: (!hook.is_invalid()).then_some(hook), input }
     }
 
     /// Takes the newest audio and Wi-Fi states into `status`; true when something it shows changed.
@@ -102,6 +105,12 @@ impl Feeds {
                 status.wifi = view;
                 changed = true;
             }
+        }
+        if let Some(letter) = self.input.take()
+            && letter != status.input_label
+        {
+            status.input_label = letter;
+            changed = true;
         }
         changed
     }
