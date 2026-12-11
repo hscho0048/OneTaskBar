@@ -272,6 +272,11 @@ impl TopBar {
         [self.clock_due, self.ink_at].into_iter().flatten().min().map(|due| due.saturating_duration_since(now))
     }
 
+    /// The bar's two windows (the panels it opens take presses on them as their own).
+    pub fn windows(&self) -> Vec<HWND> {
+        vec![self.left.hwnd(), self.right.hwnd()]
+    }
+
     /// Whether `pointer` is over one of the pieces (the panels they open take it as their own).
     pub fn contains(&self, x: i32, y: i32) -> bool {
         [&self.left, &self.right].iter().any(|piece| {

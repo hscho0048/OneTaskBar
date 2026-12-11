@@ -185,6 +185,13 @@ pub fn run(args: &[String]) -> i32 {
     // Paints at 7 s, when the island has come to rest: none may follow.
     let mut island_rest = 0u64;
     let mut island_resizes = 0u64;
+    // `--calendar`: the calendar panel opens at 1 s (under the top bar's clock with `--topbar`), steps a month at
+    // 2.5 s; its paints at rest are counted from 4 s.
+    let calendar_on = args.iter().any(|a| a == "--calendar");
+    let mut calendar = calendar_on.then(|| otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} calendar", 30.0, otb_launcher::PanelStyle::Rise, otb_launcher::Calendar::default()).ok()).flatten();
+    let dock_side = otb_launcher::DockSide { monitor, edge: 3, band: 44.0 + 2.0 * 12.0 };
+    let mut calendar_step = 0u8;
+    let mut calendar_rest = 0u64;
     // `--topbar`: the top status bar along the top as well.
     let mut topbar = if args.iter().any(|a| a == "--topbar") {
         let services = DockServices { audio: Some(Arc::clone(&audio)), wifi: Some(Arc::new(WifiService::new_win32())) };
@@ -357,7 +364,37 @@ pub fn run(args: &[String]) -> i32 {
             bar.frame(&mut comp, &device);
             for action in bar.take_actions() {
                 println!("top bar: {action:?}");
+                if action == otb_dock::topbar::TopAction::Open(otb_dock::topbar::TopHit::Clock)
+                    && let Some(panel) = &mut calendar
+                {
+                    panel.from_top(1);
+                    let _ = panel.toggle(&mut comp, &device, dock_side);
+                }
             }
+        }
+        if let Some(panel) = &mut calendar {
+            let at = started.elapsed();
+            if calendar_step == 0 && at >= Duration::from_secs(1) {
+                calendar_step = 1;
+                if topbar.is_some() {
+                    panel.from_top(1);
+                }
+                if let Err(e) = panel.open(&mut comp, &device, dock_side) {
+                    eprintln!("calendar failed: {e}");
+                }
+                println!("calendar open: {}", panel.visible());
+            } else if calendar_step == 1 && at >= Duration::from_millis(2500) {
+                calendar_step = 2;
+                use otb_launcher::PanelContent;
+                panel.content.pressed(2);
+                panel.repaint();
+                println!("calendar paints by 2.5 s: {}", panel.painted());
+            } else if calendar_step == 2 && at >= Duration::from_secs(4) {
+                calendar_step = 3;
+                calendar_rest = panel.painted();
+                println!("calendar at 4 s: animating {}", panel.animating());
+            }
+            panel.frame(&mut comp, &device);
         }
         if auto_hide && !away_reported && started.elapsed() >= Duration::from_secs(3) {
             away_reported = true;
@@ -436,7 +473,7 @@ pub fn run(args: &[String]) -> i32 {
             actions.push(action);
         }
         // The island moves in step with the display, as in the app's loop.
-        if animating || island.as_ref().is_some_and(|i| i.animating()) {
+        if animating || island.as_ref().is_some_and(|i| i.animating()) || calendar.as_ref().is_some_and(|c| c.animating()) {
             frames += 1;
             pacer.wait_frame();
             continue;
@@ -459,6 +496,9 @@ pub fn run(args: &[String]) -> i32 {
                 wait = wait.min(Duration::from_millis(16));
             }
         }
+        if calendar.is_some() && calendar_step < 3 {
+            wait = wait.min(Duration::from_millis(50));
+        }
         if (auto_hide && !revealed_reported) || (more && !more_reported) || (tip && tip_state < 3) || (previews && preview_state < 3) {
             // The checks below run on their own clock; the dock alone would sleep on.
             wait = wait.min(Duration::from_millis(100));
@@ -479,6 +519,9 @@ pub fn run(args: &[String]) -> i32 {
         && !card
     {
         println!("island paints while resting: {}", island.painted() - island_rest);
+    }
+    if let Some(panel) = &calendar {
+        println!("calendar paints while resting: {}", panel.painted() - calendar_rest);
         println!("activity watcher wakes in the whole run: {}", otb_activity::watch::WAKES.load(std::sync::atomic::Ordering::Relaxed));
     }
     println!("animation frames: {frames}, idle wakes: {wakes}, input letter: {:?}, tray icons: {}", dock.status().input_label, dock.tray_count());

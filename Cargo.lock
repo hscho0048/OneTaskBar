@@ -347,10 +347,14 @@ dependencies = [
  "otb-gfx",
  "otb-guard",
  "otb-i18n",
+ "otb-shell",
  "otb-system",
  "otb-theme",
  "otb-widgets",
  "otb-winrt",
+ "windows",
+ "windows-core",
+ "windows-numerics",
 ]
 
 [[package]]
@@ -368,6 +372,11 @@ dependencies = [
  "otb-theme",
  "otb-widgets",
  "otb-winrt",
+ "parking_lot",
+ "tracing",
+ "windows",
+ "windows-core",
+ "windows-numerics",
 ]
 
 [[package]]

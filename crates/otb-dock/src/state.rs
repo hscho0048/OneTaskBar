@@ -144,6 +144,8 @@ pub fn shortcut_glyph(key: &str) -> Option<&'static str> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct DockSettings {
     pub hover_grow: bool,
+    /// `Animations` (Windows' own animation effects are asked for where motion starts).
+    pub animations: bool,
     pub running_dots: bool,
     pub seconds: bool,
     pub notice_badge: bool,
@@ -245,6 +247,7 @@ impl DockSettings {
         let core = serde_json::from_value::<otb_core::Settings>(if settings.is_object() { settings.clone() } else { serde_json::json!({}) }).ok();
         Self {
             hover_grow: flag("Hover", true),
+            animations: flag("Animations", true),
             running_dots: flag("RunningDots", true),
             seconds: flag("Seconds", true),
             notice_badge: flag("NotificationBadge", true),

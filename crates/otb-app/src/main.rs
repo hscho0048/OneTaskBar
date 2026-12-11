@@ -181,6 +181,15 @@ fn secondary_displays(settings: &DockSettings, main: HMONITOR) -> Vec<otb_dock::
     wanted
 }
 
+/// Windows' own "animation effects" (`SPI_GETCLIENTAREAANIMATION`); motion runs only with them.
+fn system_animations() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW};
+    let mut on = windows::core::BOOL(1);
+    // SAFETY: reads one BOOL into a local.
+    let _ = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some((&mut on as *mut windows::core::BOOL).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)) };
+    on.as_bool()
+}
+
 /// A dock on another monitor: the same pins, style and services; no pinned tray (`trayAction` goes to the main
 /// one), and with `SecondaryDockOpenWindowsOnly` only the apps open on its screen.
 fn secondary_dock(comp: &mut WinComp, device: &GraphicsDevice, settings: &DockSettings, display: &otb_dock::displays::Display, replace: bool, store: &DataStore) -> windows::core::Result<Dock> {
@@ -310,6 +319,18 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
         bar
     } else {
         None
+    };
+    // The calendar, made at its first opening (`CalendarPanel`): the top bar's clock opens it under the bar.
+    let mut calendar: Option<otb_launcher::Panel<otb_launcher::Calendar>> = None;
+    let dock_side = |settings: &DockSettings| otb_launcher::DockSide {
+        monitor,
+        edge: match settings.edge {
+            otb_dock::layout::Edge::Left => 0,
+            otb_dock::layout::Edge::Top => 1,
+            otb_dock::layout::Edge::Right => 2,
+            otb_dock::layout::Edge::Bottom => 3,
+        },
+        band: if settings.dex { 42.0 } else { 44.0 + 2.0 * settings.spacing },
     };
     tracing::info!(secondary = others.len(), "dock displays");
     // The dock first, then the hold: a dock that failed to show never leaves the screen with no taskbar at all.
@@ -538,8 +559,29 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
         if let Some(bar) = &mut top_bar {
             bar.frame(&mut comp, &device);
             for action in bar.take_actions() {
-                // ponytail: the calendar, notification centre, tray panel and quick settings come with Phase 4.
-                tracing::debug!(?action, "top bar action");
+                match action {
+                    otb_dock::topbar::TopAction::Open(otb_dock::topbar::TopHit::Clock) => {
+                        if calendar.is_none() {
+                            calendar = otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} calendar", 30.0, otb_launcher::PanelStyle::Rise, otb_launcher::Calendar::default())
+                                .inspect_err(|e| tracing::warn!(%e, "calendar"))
+                                .ok();
+                        }
+                        if let Some(panel) = &mut calendar {
+                            let look = otb_theme::WindowsLook::read();
+                            panel.set_look(settings.theme_style(look), settings.animations && system_animations());
+                            panel.set_owned(bar.windows());
+                            panel.content.anchor = None;
+                            if !panel.visible() {
+                                panel.from_top(1);
+                            }
+                            if let Err(e) = panel.toggle(&mut comp, &device, dock_side(&settings)) {
+                                tracing::warn!(%e, "calendar not shown");
+                            }
+                        }
+                    }
+                    // ponytail: the notification centre, tray panel and quick settings come with the next panels.
+                    other => tracing::debug!(?other, "top bar action"),
+                }
             }
         }
         for action in actions {
@@ -556,6 +598,10 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             for (_, other) in &mut others {
                 other.set_pins(reloaded.pins.clone(), &reloaded.order);
             }
+        }
+        if let Some(panel) = &mut calendar {
+            panel.frame(&mut comp, &device);
+            animating |= panel.animating();
         }
         if animating {
             pacer.wait_frame();

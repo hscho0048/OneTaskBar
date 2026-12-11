@@ -20,3 +20,8 @@ otb-activity = { path = "../otb-activity" }
 otb-gfx = { path = "../otb-gfx" }
 otb-theme = { path = "../otb-theme" }
 otb-widgets = { path = "../otb-widgets" }
+parking_lot.workspace = true
+tracing.workspace = true
+windows.workspace = true
+windows-core.workspace = true
+windows-numerics.workspace = true
