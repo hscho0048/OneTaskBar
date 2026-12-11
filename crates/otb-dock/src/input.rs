@@ -64,6 +64,8 @@ pub struct DockMotion {
     status_presses: HashMap<StatusHit, ButtonPress>,
     status_hover: StatusHit,
     status_down: StatusHit,
+    /// Set by anything that changed what is drawn; [`DockMotion::take_changed`] reads and clears it.
+    changed: bool,
 }
 
 impl DockMotion {
@@ -80,7 +82,14 @@ impl DockMotion {
             status_presses: HashMap::new(),
             status_hover: StatusHit::None,
             status_down: StatusHit::None,
+            changed: false,
         }
+    }
+
+    /// True once after a pointer event changed hover or press state (a move within one button changes nothing:
+    /// the owner then has nothing to repaint).
+    pub fn take_changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
     }
 
     fn press_at(&mut self, key: Option<&str>) -> Option<&mut DockPress> {
@@ -100,6 +109,7 @@ impl DockMotion {
         if key == self.hover_key.as_deref() {
             return None;
         }
+        self.changed = true;
         let MotionStyle { version, enabled, hover_grow } = self.style;
         let was_more = self.hover_key.as_deref() == Some("#more");
         let old = self.hover_key.take();
@@ -125,6 +135,7 @@ impl DockMotion {
     pub fn apps_down(&mut self, hit: ItemHit, items: &[DockItem]) -> bool {
         let key = press_key(hit, items);
         self.pressed_key = key.map(str::to_owned);
+        self.changed = true;
         let MotionStyle { version, enabled, .. } = self.style;
         match self.press_at(key) {
             Some(press) => {
@@ -139,6 +150,7 @@ impl DockMotion {
     /// as it is now). `Click` carries the current index.
     pub fn apps_up(&mut self, hit: ItemHit, items: &[DockItem]) -> Option<DockAction> {
         let was = self.pressed_key.take()?;
+        self.changed = true;
         let clicked = press_key(hit, items) == Some(was.as_str());
         let over = self.hover_key.as_deref() == Some(was.as_str());
         let MotionStyle { version, enabled, .. } = self.style;
@@ -166,6 +178,7 @@ impl DockMotion {
         if self.start_hover {
             return;
         }
+        self.changed = true;
         self.start_hover = true;
         self.start_grow.start(1.09, 0.22, 1.0, self.style.enabled);
         self.start_press.enter(self.style.version, self.style.enabled);
@@ -175,12 +188,14 @@ impl DockMotion {
         if !self.start_hover {
             return;
         }
+        self.changed = true;
         self.start_hover = false;
         self.start_grow.start(1.0, 0.22, 1.0, self.style.enabled);
         self.start_press.leave(self.style.version, self.style.enabled);
     }
 
     pub fn start_down(&mut self) {
+        self.changed = true;
         self.start_down = true;
         self.start_press.down(self.style.version, self.style.enabled);
     }
@@ -190,6 +205,7 @@ impl DockMotion {
         if !std::mem::replace(&mut self.start_down, false) {
             return None;
         }
+        self.changed = true;
         self.start_press.up(inside, true, self.style.version, self.style.enabled);
         inside.then_some(DockAction::StartClick)
     }
@@ -197,6 +213,7 @@ impl DockMotion {
     /// `WM_CANCELMODE` / `WM_CAPTURECHANGED`: a held press is dropped without a click.
     pub fn start_cancel(&mut self) {
         if std::mem::replace(&mut self.start_down, false) {
+            self.changed = true;
             self.start_press.up(false, true, self.style.version, self.style.enabled);
         }
     }
@@ -213,6 +230,7 @@ impl DockMotion {
         if hit == self.status_hover {
             return;
         }
+        self.changed = true;
         let MotionStyle { version, enabled, .. } = self.style;
         if self.status_hover != StatusHit::None {
             self.status_presses.entry(self.status_hover).or_default().leave(version, enabled);
@@ -233,6 +251,7 @@ impl DockMotion {
         if hit == StatusHit::None {
             return false;
         }
+        self.changed = true;
         self.status_presses.entry(hit).or_default().down(self.style.version, self.style.enabled);
         true
     }
@@ -243,6 +262,7 @@ impl DockMotion {
         if was == StatusHit::None {
             return None;
         }
+        self.changed = true;
         self.status_presses.entry(was).or_default().up(was == hit, self.style.version, self.style.enabled);
         (was == hit).then_some(DockAction::StatusClick(hit))
     }
@@ -250,6 +270,7 @@ impl DockMotion {
     pub fn status_cancel(&mut self) {
         let was = std::mem::replace(&mut self.status_down, StatusHit::None);
         if was != StatusHit::None {
+            self.changed = true;
             self.status_presses.entry(was).or_default().up(false, self.style.version, self.style.enabled);
         }
     }
@@ -306,6 +327,9 @@ mod tests {
         let items = items();
         let mut m = DockMotion::new(MotionStyle::default());
         assert_eq!(m.apps_move(ItemHit::App(0), &items), None);
+        assert!(m.take_changed());
+        assert_eq!(m.apps_move(ItemHit::App(0), &items), None);
+        assert!(!m.take_changed(), "moving within one button changes nothing");
         settle(&mut m);
         let grown = m.press("edge").expect("hovered state").scale();
         assert!((grown - DockPress::HOVER).abs() < 1e-3, "{grown}");

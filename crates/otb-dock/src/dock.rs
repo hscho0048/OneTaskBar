@@ -98,6 +98,8 @@ pub struct Dock {
     status: StatusScene,
     motion: DockMotion,
     queue: Queue,
+    /// The queue's events are swapped in here and handled after the borrow ends; kept to reuse its buffer.
+    scratch: Vec<(Piece, u32, i32, i32)>,
     hwnds: [HWND; 3],
     start: StartGlyph,
     dark_ink: [bool; 3],
@@ -110,6 +112,8 @@ pub struct Dock {
     dirty: [bool; 3],
     moving: [bool; 3],
     last_frame: Option<Instant>,
+    /// Piece repaints so far (for measurements).
+    painted: u64,
     /// Every action, for the owner: app, search and desktops clicks are already carried out; status clicks,
     /// menus, the overflow key and the start piece are the owner's to do.
     outbox: Vec<DockAction>,
@@ -134,6 +138,7 @@ impl Dock {
             status: StatusScene::default(),
             motion: DockMotion::new(motion),
             queue,
+            scratch: Vec::new(),
             hwnds,
             start: StartGlyph::Apps,
             dark_ink: [false; 3],
@@ -146,6 +151,7 @@ impl Dock {
             dirty: [false; 3],
             moving: [false; 3],
             last_frame: None,
+            painted: 0,
             outbox: Vec::new(),
         })
     }
@@ -254,7 +260,8 @@ impl Dock {
         self.clock_due = Some(Instant::now() + clock_wait(self.seconds));
     }
 
-    /// `WM_TIMECHANGE` / `WM_SETTINGCHANGE("intl")`: the time or its format changed under the dock.
+    /// `WM_TIMECHANGE`, `WM_SETTINGCHANGE("intl")` and `WM_POWERBROADCAST(PBT_APMRESUMEAUTOMATIC)`: the time or its
+    /// format changed under the dock (after sleep the monotonic `clock_due` no longer matches the wall clock).
     pub fn time_changed(&mut self) {
         if self.visible {
             self.refresh_clock();
@@ -271,6 +278,18 @@ impl Dock {
         self.clock_due.map(|due| due.saturating_duration_since(Instant::now()))
     }
 
+    /// Queues a pointer message as if its window had received it (without the OS's leave tracking, which ends a
+    /// synthetic hover at once while the real pointer is elsewhere). For measurements and tests.
+    #[doc(hidden)]
+    pub fn inject(&self, piece: Piece, message: u32, x: i32, y: i32) {
+        self.queue.borrow_mut().push((piece, message, x, y));
+    }
+
+    /// How many piece repaints the dock has made.
+    pub fn repaints(&self) -> u64 {
+        self.painted
+    }
+
     /// Actions for the owner, oldest first.
     pub fn take_actions(&mut self) -> Vec<DockAction> {
         std::mem::take(&mut self.outbox)
@@ -279,10 +298,13 @@ impl Dock {
     /// Handles queued pointer input, carries out clicks, advances motion and the clock, and repaints the pieces
     /// that changed. Call after pumping messages; returns [`Dock::animating`].
     pub fn frame(&mut self, comp: &WinComp, device: &GraphicsDevice) -> bool {
-        let events: Vec<_> = self.queue.borrow_mut().drain(..).collect();
-        for (piece, message, x, y) in events {
+        std::mem::swap(&mut *self.queue.borrow_mut(), &mut self.scratch);
+        let mut events = std::mem::take(&mut self.scratch);
+        for &(piece, message, x, y) in &events {
             self.pointer(piece, message, x, y);
         }
+        events.clear();
+        self.scratch = events;
         if self.clock_due.is_some_and(|due| Instant::now() >= due) {
             self.refresh_clock();
         }
@@ -307,6 +329,7 @@ impl Dock {
                         status: &self.status,
                         motion: &self.motion,
                     };
+                    self.painted += 1;
                     // ponytail: a failed repaint keeps the last frame on screen; the next change paints again.
                     let _ = self.surfaces.repaint(comp, device, piece, &self.layout, &scene);
                 }
@@ -319,7 +342,6 @@ impl Dock {
     fn pointer(&mut self, piece: Piece, message: u32, x: i32, y: i32) {
         let window = self.hwnd(piece);
         let dip = x as f32 / self.surfaces.surface(piece).scale();
-        self.dirty[slot(piece)] = true;
         let action = match (piece, message) {
             (Piece::Apps, WM_MOUSEMOVE) => self.motion.apps_move(self.layout.hit_item(dip), &self.items),
             (Piece::Apps, WM_MOUSELEAVE) => self.motion.apps_leave(&self.items),
@@ -388,6 +410,10 @@ impl Dock {
             }
             _ => None,
         };
+        // Only a change of hover or press repaints; motion in progress repaints through `moving`.
+        if self.motion.take_changed() {
+            self.dirty[slot(piece)] = true;
+        }
         if let Some(action) = action {
             self.act(action);
         }

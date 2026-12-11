@@ -32,6 +32,15 @@ pub fn launch_file(item: &DockItem) -> String {
     if pin.target.is_empty() { pin.executable.clone() } else { pin.target.clone() }
 }
 
+/// The folder of an `.exe` started directly; `None` for shortcuts, `shell:` entries and others.
+fn program_folder(file: &str) -> Option<&str> {
+    if !file.to_ascii_lowercase().ends_with(".exe") || file.starts_with("shell:") {
+        return None;
+    }
+    let cut = file.rfind(['\\', '/'])?;
+    Some(&file[..cut])
+}
+
 /// Starts `file` (verb `runas` for administrator) on a thread of its own.
 // ponytail: no "start the shortcut's program directly" fallback (`LinkTarget`) yet; add with the launcher port.
 pub fn launch(file: String, elevated: bool) {
@@ -43,11 +52,15 @@ pub fn launch(file: String, elevated: bool) {
         unsafe {
             let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
             let path = HSTRING::from(file.as_str());
+            // A program started directly starts in its own folder (some find their files relative to it); the
+            // shell picks the folder for shortcuts and packaged apps.
+            let folder = program_folder(&file).map(HSTRING::from);
             let mut info = SHELLEXECUTEINFOW {
                 cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
                 fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
                 lpVerb: if elevated { w!("runas") } else { PCWSTR::null() },
                 lpFile: PCWSTR(path.as_ptr()),
+                lpDirectory: folder.as_ref().map_or(PCWSTR::null(), |f| PCWSTR(f.as_ptr())),
                 nShow: SW_SHOWNORMAL.0,
                 ..Default::default()
             };
@@ -160,5 +173,9 @@ mod tests {
         assert_eq!(decide_click(&app, 10, true, &mut launching, t0), ItemClick::Launch { file: r"C:\Code\code.exe".into(), elevated: true });
         let packaged = DockItem::new(Pin { key: "calc".into(), app_id: "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into(), ..Default::default() }, true);
         assert_eq!(launch_file(&packaged), "shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App");
+        assert_eq!(program_folder(r"C:\Code\Code.EXE"), Some(r"C:\Code"));
+        assert_eq!(program_folder(r"C:\Links\code.lnk"), None);
+        assert_eq!(program_folder("shell:AppsFolder\\x!App"), None);
+        assert_eq!(program_folder("code.exe"), None);
     }
 }

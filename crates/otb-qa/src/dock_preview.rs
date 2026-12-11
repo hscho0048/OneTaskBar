@@ -127,6 +127,9 @@ pub fn run(args: &[String]) -> i32 {
     // The app's loop in small: pump, frame, then one paced frame while animating, else sleep until a message
     // or the clock (or the end of the preview).
     let pacer = FramePacer::new();
+    // Self-test, second part: once the click motion has settled, 50 moves inside the first app must repaint nothing.
+    let started = Instant::now();
+    let mut wiggle: Option<u64> = None;
     let mut actions = Vec::new();
     let (mut frames, mut wakes) = (0u32, 0u32);
     let until = Instant::now() + Duration::from_secs(seconds);
@@ -137,6 +140,18 @@ pub fn run(args: &[String]) -> i32 {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+        }
+        if self_test && wiggle.is_none() && started.elapsed() > Duration::from_millis(1500) {
+            // Onto the app first and let that settle, then 50 moves within it.
+            let x0 = dock.layout().item_x(0) + 12.0;
+            dock.inject(Piece::Apps, WM_MOUSEMOVE, (x0 * scale) as i32, (20.0 * scale) as i32);
+            while dock.frame(&comp, &device) {
+                pacer.wait_frame();
+            }
+            wiggle = Some(dock.repaints());
+            for i in 0..50 {
+                dock.inject(Piece::Apps, WM_MOUSEMOVE, ((x0 + (i % 20) as f32) * scale) as i32, (20.0 * scale) as i32);
             }
         }
         let animating = dock.frame(&comp, &device);
@@ -151,7 +166,11 @@ pub fn run(args: &[String]) -> i32 {
         }
         wakes += 1;
         let left = until.saturating_duration_since(Instant::now());
-        let wait = dock.next_wake().map_or(left, |w| w.min(left));
+        let mut wait = dock.next_wake().map_or(left, |w| w.min(left));
+        if self_test && wiggle.is_none() {
+            // The test wakes itself to post its moves; the dock alone would sleep on.
+            wait = wait.min(Duration::from_millis(100));
+        }
         // SAFETY: waits for input or the timeout only.
         unsafe {
             let _ = MsgWaitForMultipleObjectsEx(None, wait.as_millis() as u32, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
@@ -161,7 +180,9 @@ pub fn run(args: &[String]) -> i32 {
     println!("animation frames: {frames}, idle wakes: {wakes}");
     if self_test {
         let expected = [DockAction::Click(ItemHit::App(0)), DockAction::StatusClick(StatusHit::Clock)];
-        let ok = expected.iter().all(|e| actions.contains(e));
+        let still = wiggle.map(|before| dock.repaints() - before);
+        println!("repaints from 50 moves inside one app: {still:?}");
+        let ok = expected.iter().all(|e| actions.contains(e)) && still == Some(0);
         println!("self-test: {}", if ok { "PASS" } else { "FAIL" });
         return if ok { 0 } else { 1 };
     }
