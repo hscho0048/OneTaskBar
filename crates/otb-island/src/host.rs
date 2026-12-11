@@ -71,6 +71,7 @@ pub struct Island {
     glyphs: GlyphPathCache,
     formats: Option<TextFormatCache>,
     painted: u64,
+    resizes: u64,
 }
 
 fn union(a: Rect, b: Rect) -> Rect {
@@ -123,6 +124,7 @@ impl Island {
             glyphs: GlyphPathCache::new(16),
             formats: None,
             painted: 0,
+            resizes: 0,
         };
         island.read_signals(Instant::now());
         Ok(island)
@@ -149,6 +151,11 @@ impl Island {
     /// Something changed the state from outside (a test, the owner): step and paint from the next frame.
     pub fn wake(&mut self) {
         self.last_frame.get_or_insert(Instant::now());
+    }
+
+    /// How often the window changed size (twice per change at most).
+    pub fn resizes(&self) -> u64 {
+        self.resizes
     }
 
     pub fn painted(&self) -> u64 {
@@ -225,10 +232,7 @@ impl Island {
         }
         let mut repaint = false;
         if let Some(last) = self.last_frame {
-            // At most one frame per display frame, however often the loop turns.
-            if now.duration_since(last) < Duration::from_millis(15) {
-                return;
-            }
+            // The owner's frame pacer keeps this to one step per display frame (60, 120, 144 Hz alike).
             let moving = self.state.step(now.duration_since(last).as_secs_f64());
             self.last_frame = moving.then_some(now);
             repaint = true;
@@ -248,13 +252,18 @@ impl Island {
 
     /// The window over the part of the host the shapes take: from the shape it leaves to the one it goes to.
     fn place(&mut self, comp: &mut WinComp) -> WinResult<()> {
+        // The window changes size twice per change at most: grown when the shape sets off (to cover where it comes
+        // from, where it goes and the spring's overshoot), shrunk to the target once it settled. Never in between.
         let s = &self.state;
-        let area = s.covered(union(union(s.from, s.to), s.current));
-        let wanted = Rect::from_ltrb(area.left.floor() - 2.0, 0.0, area.right.ceil() + 2.0, area.bottom.ceil() + 2.0);
-        if wanted == self.placed {
+        let settled = self.last_frame.is_none();
+        let (area, margin) = if settled { (s.covered(s.to), 2.0) } else { (s.covered(union(s.from, s.to)), 8.0) };
+        let wanted = Rect::from_ltrb(area.left.floor() - margin, 0.0, area.right.ceil() + margin, area.bottom.ceil() + margin);
+        let inside = !settled && wanted.left >= self.placed.left && wanted.right <= self.placed.right && wanted.bottom <= self.placed.bottom;
+        if wanted == self.placed || inside {
             return Ok(());
         }
         self.placed = wanted;
+        self.resizes += 1;
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         // SAFETY: an initialised info block.
         let _ = unsafe { GetMonitorInfoW(self.monitor, &mut info) };

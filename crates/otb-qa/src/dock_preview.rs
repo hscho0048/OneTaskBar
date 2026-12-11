@@ -165,6 +165,7 @@ pub fn run(args: &[String]) -> i32 {
     let mut island_step = 0u8;
     // Paints at 7 s, when the island has come to rest: none may follow.
     let mut island_rest = 0u64;
+    let mut island_resizes = 0u64;
     // `--topbar`: the top status bar along the top as well.
     let mut topbar = if args.iter().any(|a| a == "--topbar") {
         let services = DockServices { audio: Some(Arc::clone(&audio)), wifi: Some(Arc::new(WifiService::new_win32())) };
@@ -274,10 +275,12 @@ pub fn run(args: &[String]) -> i32 {
             let at = started.elapsed();
             if island_step == 0 && at >= Duration::from_secs(1) {
                 island_step = 1;
+                island_resizes = island.resizes();
                 island.state.show_volume(62, false, Instant::now());
                 island.wake();
             } else if island_step == 1 && at >= Duration::from_millis(2500) {
                 island_step = 2;
+                println!("island window resizes for one volume moment: {}", island.resizes() - island_resizes);
                 island.state.show_charge(71, Instant::now());
                 island.wake();
                 println!("island paints by 2.5 s: {}", island.painted());
@@ -370,7 +373,8 @@ pub fn run(args: &[String]) -> i32 {
             println!("action: {action:?}");
             actions.push(action);
         }
-        if animating {
+        // The island moves in step with the display, as in the app's loop.
+        if animating || island.as_ref().is_some_and(|i| i.animating()) {
             frames += 1;
             pacer.wait_frame();
             continue;
