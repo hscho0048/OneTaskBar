@@ -64,6 +64,8 @@ fn sample_tray() -> Vec<otb_system::PinnedTrayItem> {
 pub fn run(args: &[String]) -> i32 {
     let self_test = args.iter().any(|a| a == "--self-test");
     let auto_hide = args.iter().any(|a| a == "--auto-hide");
+    // `--more`: two apps on the pill, the rest behind "more", whose panel is clicked open after a second.
+    let more = args.iter().any(|a| a == "--more");
     // `--dex`: the Dex bar (always at the bottom).
     let dex = args.iter().any(|a| a == "--dex");
     // `--edge N`: DockEdge 0 left, 1 top, 2 right, 3 bottom (default).
@@ -108,7 +110,7 @@ pub fn run(args: &[String]) -> i32 {
         desktops_button: true,
         apps_left: false,
         unpinned: Vec::new(),
-        forced_capacity: None,
+        forced_capacity: more.then_some(3),
         media_space: 0.0,
         media_inside: 0.0,
         duo_status: false,
@@ -165,6 +167,8 @@ pub fn run(args: &[String]) -> i32 {
     }
     let mut away_reported = false;
     let mut revealed_reported = false;
+    let mut more_clicked = false;
+    let mut more_reported = false;
 
     // The app's loop in small: pump, frame, then one paced frame while animating, else sleep until a message
     // or the clock (or the end of the preview).
@@ -234,6 +238,19 @@ pub fn run(args: &[String]) -> i32 {
             // SAFETY: posts to this process's own window.
             let _ = unsafe { PostMessageW(Some(dock.hwnd(Piece::Apps)), otb_dock::auto_hide::REVEAL, WPARAM(0), LPARAM(0)) };
         }
+        if more && !more_clicked && started.elapsed() >= Duration::from_secs(1) {
+            more_clicked = true;
+            let layout = dock.layout();
+            let at = (((layout.more_x + 23.0) * scale) as i32, (20.0 * scale) as i32);
+            for message in [windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDOWN, windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP] {
+                dock.inject(Piece::Apps, message, at.0, at.1);
+            }
+            println!("more: {} hidden, clicked the key", layout.hidden);
+        }
+        if more && more_clicked && started.elapsed() >= Duration::from_millis(1600) && !more_reported {
+            more_reported = true;
+            println!("more panel open: {}", dock.overflow_open());
+        }
         if auto_hide && away_reported && !revealed_reported && started.elapsed() >= Duration::from_millis(3500) {
             revealed_reported = true;
             println!("after the strip's notice: away={}", dock.away());
@@ -267,7 +284,7 @@ pub fn run(args: &[String]) -> i32 {
         wakes += 1;
         let left = until.saturating_duration_since(Instant::now());
         let mut wait = dock.next_wake().map_or(left, |w| w.min(left));
-        if auto_hide && !revealed_reported {
+        if (auto_hide && !revealed_reported) || (more && !more_reported) {
             // The checks below run on their own clock; the dock alone would sleep on.
             wait = wait.min(Duration::from_millis(100));
         }

@@ -184,6 +184,9 @@ pub struct Dock {
     edge: Option<crate::auto_hide::RevealEdge>,
     /// The reveal strip was touched: come back on the next frame.
     reveal_pending: bool,
+    /// The hidden apps panel, made on first use, and when resting on "more" opens it.
+    overflow: Option<crate::overflow::OverflowPanel>,
+    more_at: Option<Instant>,
     /// Away when a full-screen app concealed the dock (it returns the same way).
     was_away: bool,
 }
@@ -259,6 +262,8 @@ impl Dock {
             hide_at: None,
             edge: None,
             reveal_pending: false,
+            overflow: None,
+            more_at: None,
             was_away: false,
         })
     }
@@ -398,6 +403,7 @@ impl Dock {
     pub fn hide(&mut self) {
         // A drag cannot outlive the dock on screen: its Esc hotkey, capture and ghost go with it.
         self.drag_end(None);
+        self.end_overflow();
         if let Some(edge) = &self.edge {
             edge.hide();
         }
@@ -412,6 +418,10 @@ impl Dock {
     /// Replaces the row (pins merged with windows). Re-lays the pills when the row's shape changed, drops pictures
     /// whose source changed, and moves the hover onto the app now under the pointer.
     pub fn set_items(&mut self, comp: &mut WinComp, device: &GraphicsDevice, items: Vec<DockItem>) -> WinResult<()> {
+        // The hidden apps changed under an open panel: it closes (the key is there to open it again).
+        if items != self.items {
+            self.end_overflow();
+        }
         // A drag across a row change: cancelled if its app is gone, else previewed again from the new row.
         let mut redrag = false;
         if let Some(drag) = &mut self.drag {
@@ -584,7 +594,7 @@ impl Dock {
 
     /// In use (`Dock::InUse`): a press, a drag, or the pointer near the dock.
     fn in_use(&self) -> bool {
-        if self.drag.is_some() || self.motion.pressed_key().is_some() {
+        if self.drag.is_some() || self.motion.pressed_key().is_some() || self.overflow.as_ref().is_some_and(|o| o.open()) {
             return true;
         }
         let (Some(start), Some(status)) = (self.window_rect(Piece::Start), self.window_rect(Piece::Status)) else { return false };
@@ -612,6 +622,7 @@ impl Dock {
         }
         self.hide_at = None;
         self.away = true;
+        self.end_overflow();
         self.presence.start(0.0, 0.16, 1.0, true);
     }
 
@@ -656,13 +667,76 @@ impl Dock {
 
     /// True while a button is still moving: the loop then calls [`Dock::frame`] every frame.
     pub fn animating(&self) -> bool {
-        self.moving.iter().any(|m| *m) || self.presence.moving()
+        self.moving.iter().any(|m| *m) || self.presence.moving() || self.overflow.as_ref().is_some_and(|o| o.moving())
+    }
+
+    /// The "more" key on screen (pixels), where the hidden apps panel stands beside (`Dock::MoreKey`).
+    fn more_key(&self) -> Option<RECT> {
+        let mut key = self.window_rect(Piece::Apps)?;
+        let scale = self.surfaces.surface(Piece::Apps).scale();
+        let (at, length) = ((self.layout.more_x * scale) as i32, (self.layout.pitch * scale) as i32);
+        if self.layout.vertical {
+            key.top += at;
+            key.bottom = key.top + length;
+        } else {
+            key.left += at;
+            key.right = key.left + length;
+        }
+        Some(key)
+    }
+
+    /// Opens the hidden apps panel beside the key, or closes it (`ToggleOverflow`).
+    fn toggle_overflow(&mut self, comp: &mut WinComp, device: &GraphicsDevice) {
+        self.more_at = None;
+        let motion = self.motion.style();
+        if let Some(panel) = &mut self.overflow
+            && panel.open()
+        {
+            panel.close(motion);
+            return;
+        }
+        let hidden: Vec<String> = self.items.iter().skip(self.layout.visible).map(|i| i.key.clone()).collect();
+        let Some(anchor) = self.more_key().filter(|_| !hidden.is_empty()) else { return };
+        if self.overflow.is_none() {
+            self.overflow = crate::overflow::OverflowPanel::new(comp).ok();
+        }
+        let Some(panel) = &mut self.overflow else { return };
+        if self.surfaces.place_overflow(comp, device, panel, hidden.len(), anchor, self.metrics.edge).is_err() {
+            return;
+        }
+        panel.begin(hidden, anchor, motion);
+        panel.dirty = true;
+        self.paint_overflow(comp, device);
+        let _ = self.overflow.as_mut().map(|p| p.surface.show(comp));
+    }
+
+    fn paint_overflow(&mut self, comp: &WinComp, device: &GraphicsDevice) {
+        let Some(panel) = &mut self.overflow else { return };
+        if !std::mem::take(&mut panel.dirty) {
+            return;
+        }
+        let shown: Vec<&DockItem> = panel.keys.iter().filter_map(|k| self.items.iter().find(|i| &i.key == k)).collect();
+        // The panel's ink is the dock's: dark words on the pale plate.
+        let _ = self.surfaces.paint_overflow(comp, device, panel, &shown, self.dark_ink[1]);
+    }
+
+    /// The hidden apps panel is on screen.
+    pub fn overflow_open(&self) -> bool {
+        self.overflow.as_ref().is_some_and(|o| o.open())
+    }
+
+    fn end_overflow(&mut self) {
+        self.more_at = None;
+        if let Some(panel) = &mut self.overflow {
+            panel.end();
+        }
     }
 
     /// How long the loop may sleep without missing the clock; `None` while hidden (nothing to wake for).
     pub fn next_wake(&self) -> Option<Duration> {
         let now = Instant::now();
-        [self.clock_due, self.hide_at].into_iter().flatten().min().map(|due| due.saturating_duration_since(now))
+        let panel = self.overflow.as_ref().and_then(|o| o.deadline());
+        [self.clock_due, self.hide_at, self.more_at, panel].into_iter().flatten().min().map(|due| due.saturating_duration_since(now))
     }
 
     /// Queues a pointer message as if its window had received it (without the OS's leave tracking, which ends a
@@ -751,6 +825,15 @@ impl Dock {
             self.present(comp, true);
         }
         self.step_presence(dt);
+        if self.more_at.is_some_and(|at| Instant::now() >= at) {
+            self.toggle_overflow(comp, device);
+        }
+        let motion = self.motion.style();
+        if let Some(pick) = self.overflow.as_mut().and_then(|panel| panel.frame(dt, motion)) {
+            let crate::overflow::OverflowPick::Chosen(i, menu) = pick;
+            let index = self.layout.visible + i;
+            self.act(if menu { DockAction::AppMenu(index) } else { DockAction::Click(ItemHit::App(index)) });
+        }
         if self.hide_at.is_some_and(|at| Instant::now() >= at) {
             self.look_in_use();
         }
@@ -773,7 +856,11 @@ impl Dock {
         self.last_frame = self.animating().then_some(now);
         if self.surfaces.icons_arrived() {
             self.dirty[1] = true;
+            if let Some(panel) = &mut self.overflow {
+                panel.dirty = true;
+            }
         }
+        self.paint_overflow(comp, device);
         if self.visible {
             for piece in PIECES {
                 let i = slot(piece);
@@ -1034,6 +1121,22 @@ impl Dock {
             }
             DockAction::Click(ItemHit::Search) => system_chord(u32::from(b'S')),
             DockAction::Click(ItemHit::Desktops) => system_chord(VK_TAB),
+            // The key toggles the panel at once (next frame, where the composition is at hand).
+            DockAction::Click(ItemHit::More) => self.more_at = Some(Instant::now()),
+            // Resting on the key opens the panel after 220 ms and keeps an open one; leaving lets it close.
+            DockAction::MoreHover(true) => {
+                let open = self.overflow.as_ref().is_some_and(|o| o.open());
+                if let Some(panel) = &mut self.overflow {
+                    panel.keep_open();
+                }
+                self.more_at = (!open).then(|| Instant::now() + crate::overflow::OPEN_DELAY);
+            }
+            DockAction::MoreHover(false) => {
+                self.more_at = None;
+                if let Some(panel) = &mut self.overflow {
+                    panel.schedule_close();
+                }
+            }
             // Dex bar keys (`Dock::Click`): the start key is the start piece's click (the owner opens Start); show
             // desktop is Win+D; the app list goes to the owner.
             DockAction::Click(ItemHit::DexStart) => self.outbox.push(DockAction::StartClick),

@@ -278,6 +278,86 @@ impl DockSurfaces {
         ghost.show(comp)
     }
 
+    /// Places the hidden apps panel for `count` apps beside `anchor` (`DockOverflowPanel::Place`): grid, glass
+    /// outline, plate.
+    pub fn place_overflow(&mut self, comp: &mut WinComp, device: &GraphicsDevice, panel: &mut crate::overflow::OverflowPanel, count: usize, anchor: RECT, edge: Edge) -> WinResult<()> {
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect};
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // SAFETY: monitor lookup with an initialised info block.
+        let monitor = unsafe {
+            let monitor = MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST);
+            let _ = GetMonitorInfoW(monitor, &mut info);
+            monitor
+        };
+        let surface = &mut panel.surface;
+        surface.use_monitor_dpi(monitor);
+        let scale = surface.scale();
+        let screen = info.rcMonitor;
+        let grid = crate::overflow::OverflowGrid::compute(count, (screen.right - screen.left) as f32 / scale, (screen.bottom - screen.top) as f32 / scale);
+        panel.grid = grid;
+        panel.scroll = panel.scroll.min(grid.scroll_most);
+        let (w, h) = ((grid.width * scale).round() as i32, (grid.height * scale).round() as i32);
+        let placed = crate::overflow::beside(&anchor, w, h, &screen, edge, (12.0 * scale).round() as i32);
+        surface.place(comp, placed.left, placed.top, w, h)?;
+        let bounds = Rect::from_xywh(0.0, 0.0, grid.width, grid.height);
+        let shape = CornerShape::g2(crate::overflow::RADIUS);
+        if let Ok(path) = build_contour(bounds, shape).to_d2d_geometry(device.d2d_factory())
+            && let Ok(geometry) = path.cast::<ID2D1Geometry>()
+        {
+            let _ = surface.set_glass_outline(comp, device, &geometry);
+        }
+        surface.set_input_area(bounds);
+        let style = self.style;
+        let (factory, generation) = (device.d2d_factory(), device.generation());
+        let Self { geom_cache, paint_cache, .. } = self;
+        surface.draw_plate(comp, None, |ctx| {
+            // SAFETY: valid device context scaled to DIPs by `Surface::draw_plate`.
+            unsafe { ctx.Clear(Some(&to_d2d_color(Color::from_rgba8(0, 0, 0, 0)))) };
+            let mut dc = DrawCtx { ctx, factory, geom_cache, paint_cache, generation };
+            let _ = draw_dock_plate(&mut dc, style, bounds, shape);
+        })
+    }
+
+    /// Paints the hidden apps (`DockOverflowPanel::Render`): icons 32 with their press motion, a running dot,
+    /// clipped 4 inside the top and bottom while scrolled.
+    pub fn paint_overflow(&mut self, comp: &WinComp, device: &GraphicsDevice, panel: &mut crate::overflow::OverflowPanel, items: &[&crate::state::DockItem], dark_ink: bool) -> WinResult<()> {
+        use crate::overflow::{CELL_HEIGHT, CELL_WIDTH};
+        let (factory, generation) = (device.d2d_factory(), device.generation());
+        let pixels = crate::paint::icon_pixels(panel.surface.scale());
+        let Self { geom_cache, paint_cache, icons, .. } = self;
+        let (grid, scroll, presses) = (panel.grid, panel.scroll, &panel.presses);
+        panel.surface.draw(comp, |ctx| {
+            // SAFETY: valid device context scaled to DIPs by `Surface::draw`.
+            unsafe {
+                ctx.Clear(Some(&to_d2d_color(Color::from_rgba8(0, 0, 0, 0))));
+                ctx.PushAxisAlignedClip(&crate::paint::rect(0.0, 4.0, grid.width, grid.height - 4.0), windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED);
+            }
+            let dc = DrawCtx { ctx, factory, geom_cache, paint_cache, generation };
+            for (i, item) in items.iter().enumerate() {
+                let (x, y) = grid.cell(i, scroll);
+                if y > grid.height || y + CELL_HEIGHT < 0.0 {
+                    continue;
+                }
+                let press = presses.get(&i);
+                let (grow, fade) = press.map_or((1.0, 1.0), |p| (p.scale.value, p.opacity.value));
+                let (centre, middle, size) = (x + CELL_WIDTH / 2.0, y + 22.0, 32.0 * grow);
+                if let Some(bitmap) = icons.bitmap(&dc, item, pixels) {
+                    let place = crate::paint::rect(centre - size / 2.0, middle - size / 2.0, centre + size / 2.0, middle + size / 2.0);
+                    // SAFETY: draw on the live context.
+                    unsafe { ctx.DrawBitmap(&bitmap, Some(&place), fade, windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) };
+                }
+                if !item.windows.is_empty()
+                    && let Ok(dot) = dc.paint_cache.brush(ctx, generation, crate::paint::ink(dark_ink, fade))
+                {
+                    // SAFETY: fill on the live context.
+                    unsafe { ctx.FillEllipse(&crate::paint::ellipse(centre, y + 46.0, 2.0), &dot) };
+                }
+            }
+            // SAFETY: pops the clip pushed above.
+            unsafe { ctx.PopAxisAlignedClip() };
+        })
+    }
+
     /// Moves the ghost to stay centred on `at`.
     pub fn move_ghost(&mut self, comp: &WinComp, at: windows::Win32::Foundation::POINT) -> WinResult<()> {
         let scale = self.apps.scale();

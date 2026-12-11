@@ -445,6 +445,12 @@ fn draw_dex_bar(dc: &mut DrawCtx<'_>, write: &IDWriteFactory, layout: &DockLayou
     Ok(())
 }
 
+/// Pixels an app icon is decoded at: the dock's size grown on hover, shared by the hidden apps panel so one picture
+/// serves both.
+pub(crate) fn icon_pixels(scale: f32) -> u32 {
+    (ICON * HOVER_SCALE * scale + 0.5) as u32
+}
+
 /// The apps row on its plate (`Dock::DrawApps`; drag slides, badges, progress and attention come later). `scale` is the surface's DPI scale for icon decoding.
 pub fn draw_apps(dc: &mut DrawCtx<'_>, write: &IDWriteFactory, layout: &DockLayout, scene: &DockScene<'_>, icons: &mut DockIcons, scale: f32) -> WinResult<()> {
     let ctx = dc.ctx;

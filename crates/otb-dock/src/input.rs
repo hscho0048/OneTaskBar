@@ -74,6 +74,10 @@ pub struct DockMotion {
 }
 
 impl DockMotion {
+    pub fn style(&self) -> MotionStyle {
+        self.style
+    }
+
     pub fn new(style: MotionStyle) -> Self {
         Self {
             style,
