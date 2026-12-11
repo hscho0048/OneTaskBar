@@ -1,6 +1,7 @@
 //! Dedicated integration tests, probes, and visual QA runner (excluded from production).
 
 mod dock_preview;
+mod flight_check;
 mod guard_verify;
 mod widget_host;
 mod widget_pictures;
@@ -31,6 +32,7 @@ fn main() {
         Some("dock-preview") => std::process::exit(dock_preview::run(&args[2..])),
         Some("taskbar-mask-check") => std::process::exit(taskbar_mask_check::run(&args[2..])),
         Some("guard-verify") => std::process::exit(guard_verify::run(&args[2..])),
+        Some("flight-check") => std::process::exit(flight_check::run(&args[2..])),
         Some("widget-host") => std::process::exit(widget_host::run(&args[2..])),
         Some("widget-pictures") => std::process::exit(widget_pictures::run(&args[2..])),
         Some("phase1-samples") => {

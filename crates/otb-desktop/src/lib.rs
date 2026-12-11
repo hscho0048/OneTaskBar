@@ -4,6 +4,7 @@ pub mod card;
 pub mod catalog;
 pub mod editing;
 pub mod holidays;
+pub mod flight;
 pub mod fullscreen_board;
 pub mod host;
 pub mod photos;
