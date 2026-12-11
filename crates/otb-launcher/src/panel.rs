@@ -173,6 +173,8 @@ pub trait PanelContent {
     }
     /// The panel is going (closing or hidden): what it watched is let go.
     fn left(&mut self) {}
+    /// The panel's surfaces were let go after it stayed hidden: device pictures the content keeps go too.
+    fn released(&mut self) {}
     /// Pointer messages (panel DIPs) before the buttons see them; true when used (a slider drag).
     fn pointer(&mut self, _message: u32, _at: Point) -> bool {
         false
@@ -376,6 +378,7 @@ impl<C: PanelContent> Panel<C> {
         }
         self.hidden_at = None;
         self.surface.release_backing();
+        self.content.released();
         self.geom_cache.clear();
         self.paint_cache.clear();
         self.glyphs.clear();

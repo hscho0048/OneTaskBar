@@ -541,6 +541,10 @@ impl PanelContent for Notices {
         self.swipe = Swipe::default();
     }
 
+    fn released(&mut self) {
+        self.card.release();
+    }
+
     fn poll(&mut self) -> bool {
         let mut changed = false;
         if let Some(s) = self.feed.as_ref().and_then(|s| s.receiver().try_iter().last())

@@ -799,6 +799,10 @@ impl PanelContent for Quick {
         self.dragging = None;
     }
 
+    fn released(&mut self) {
+        self.card.release();
+    }
+
     fn poll(&mut self) -> bool {
         let mut changed = false;
         if let Some(s) = self.subs.audio.as_ref().and_then(|s| s.receiver().try_iter().last())

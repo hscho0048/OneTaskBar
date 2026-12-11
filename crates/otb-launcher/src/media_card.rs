@@ -207,6 +207,8 @@ pub struct MediaCard {
     ids: MediaIds,
     /// The cover on the current device: (the picture it came from, the bitmap, its palette).
     cover: Option<(usize, ID2D1Bitmap, Palette)>,
+    /// A picture whose bitmap could not be made: not tried again until the device changes.
+    failed: Option<usize>,
     palette: Palette,
     wave_strength: f64,
     wave_from: f64,
@@ -225,6 +227,7 @@ impl MediaCard {
         Self {
             ids,
             cover: None,
+            failed: None,
             palette: Palette::neutral(),
             wave_strength: 0.0,
             wave_from: 0.0,
@@ -246,6 +249,7 @@ impl MediaCard {
     /// The device went away (the host released its surfaces): the cover is made again on the next draw.
     pub fn release(&mut self) {
         self.cover = None;
+        self.failed = None;
     }
 
     /// `PillSlider.UpdateWaveClock`: the wave grows in over .26 s while a track plays and settles after; when the
@@ -328,13 +332,14 @@ impl MediaCard {
     /// The cover of `media` on this context (made once per picture) and its palette.
     fn take_cover(&mut self, ctx: &ID2D1DeviceContext, media: &MediaState) {
         let key = media.cover.as_ref().map_or(0, |c| std::sync::Arc::as_ptr(&c.0) as usize);
-        if self.cover.as_ref().map(|c| c.0).unwrap_or(0) == key && (key == 0 || self.cover.is_some()) {
+        if self.cover.as_ref().map_or(0, |c| c.0) == key || self.failed == Some(key) {
             return;
         }
         self.cover = media.cover.as_ref().and_then(|c| {
             let bitmap = bitmap_of(ctx, &c.0)?;
             Some((key, bitmap, Palette::read(&c.0)))
         });
+        self.failed = (key != 0 && self.cover.is_none()).then_some(key);
         self.palette = self.cover.as_ref().map_or_else(Palette::neutral, |c| c.2);
     }
 
