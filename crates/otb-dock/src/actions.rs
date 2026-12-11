@@ -37,8 +37,9 @@ fn program_folder(file: &str) -> Option<&str> {
     if !file.to_ascii_lowercase().ends_with(".exe") || file.starts_with("shell:") {
         return None;
     }
+    // The separator stays: "C:" alone would mean drive C's current folder, not its root.
     let cut = file.rfind(['\\', '/'])?;
-    Some(&file[..cut])
+    Some(&file[..=cut])
 }
 
 /// Starts `file` (verb `runas` for administrator) on a thread of its own.
@@ -173,7 +174,8 @@ mod tests {
         assert_eq!(decide_click(&app, 10, true, &mut launching, t0), ItemClick::Launch { file: r"C:\Code\code.exe".into(), elevated: true });
         let packaged = DockItem::new(Pin { key: "calc".into(), app_id: "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into(), ..Default::default() }, true);
         assert_eq!(launch_file(&packaged), "shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App");
-        assert_eq!(program_folder(r"C:\Code\Code.EXE"), Some(r"C:\Code"));
+        assert_eq!(program_folder(r"C:\Code\Code.EXE"), Some(r"C:\Code\"));
+        assert_eq!(program_folder(r"C:\tool.exe"), Some(r"C:\"));
         assert_eq!(program_folder(r"C:\Links\code.lnk"), None);
         assert_eq!(program_folder("shell:AppsFolder\\x!App"), None);
         assert_eq!(program_folder("code.exe"), None);

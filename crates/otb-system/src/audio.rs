@@ -6,14 +6,17 @@ use std::sync::atomic::AtomicBool;
 use crossbeam_channel::Sender;
 use otb_winrt::{BusCmd, ServiceBus, Subscription, WorkerDriver};
 use parking_lot::Mutex;
-use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::Endpoints::{
+    IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
+};
 use windows::Win32::Media::Audio::{
-    DEVICE_STATE_ACTIVE, eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
+    AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole, IMMDeviceEnumerator,
+    IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator, eMultimedia, eRender,
 };
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree, STGM_READ};
-use windows::core::{GUID, PWSTR};
+use windows::core::{GUID, PCWSTR, PWSTR, implement};
 
 /// `PKEY_Device_FriendlyName` (`functiondiscoverykeys_devpkey.h`).
 const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
@@ -51,7 +54,68 @@ pub trait AudioBackend: Send + 'static {
     fn detach(&mut self);
 }
 
-pub struct Win32AudioBackend;
+/// Core Audio backend. While attached it listens for the default endpoint's volume and mute
+/// (`IAudioEndpointVolumeCallback`) and for device changes (`IMMNotificationClient`); both only ask the worker to
+/// read again. The volume callback follows the default endpoint when it changes.
+#[derive(Default)]
+pub struct Win32AudioBackend {
+    wake: Option<Sender<BusCmd<AudioCommand>>>,
+    enumerator: Option<IMMDeviceEnumerator>,
+    devices: Option<IMMNotificationClient>,
+    /// The endpoint id the volume callback is registered on, its volume interface and the callback.
+    bound: Option<(String, IAudioEndpointVolume, IAudioEndpointVolumeCallback)>,
+}
+
+// SAFETY: the service bus builds the backend on its worker thread after joining the MTA (`ServiceBus` worker,
+// `otb-winrt/src/service.rs`), uses it only there and drops it there; Core Audio objects are free-threaded in the MTA.
+// The bound exists for the bus's generic factory, not to move a live backend between threads.
+unsafe impl Send for Win32AudioBackend {}
+
+#[implement(IAudioEndpointVolumeCallback)]
+struct VolumeEvents {
+    wake: Sender<BusCmd<AudioCommand>>,
+}
+
+impl IAudioEndpointVolumeCallback_Impl for VolumeEvents_Impl {
+    fn OnNotify(&self, _data: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> windows::core::Result<()> {
+        // Called on a Core Audio thread: only ask for a read (a full queue already holds one).
+        let _ = self.wake.try_send(BusCmd::Refresh);
+        Ok(())
+    }
+}
+
+#[implement(IMMNotificationClient)]
+struct DeviceEvents {
+    wake: Sender<BusCmd<AudioCommand>>,
+}
+
+impl DeviceEvents_Impl {
+    fn refresh(&self) -> windows::core::Result<()> {
+        let _ = self.wake.try_send(BusCmd::Refresh);
+        Ok(())
+    }
+}
+
+impl IMMNotificationClient_Impl for DeviceEvents_Impl {
+    fn OnDeviceStateChanged(&self, _id: &PCWSTR, _state: DEVICE_STATE) -> windows::core::Result<()> {
+        self.refresh()
+    }
+    fn OnDeviceAdded(&self, _id: &PCWSTR) -> windows::core::Result<()> {
+        self.refresh()
+    }
+    fn OnDeviceRemoved(&self, _id: &PCWSTR) -> windows::core::Result<()> {
+        self.refresh()
+    }
+    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _id: &PCWSTR) -> windows::core::Result<()> {
+        if flow == eRender && role == eMultimedia {
+            return self.refresh();
+        }
+        Ok(())
+    }
+    fn OnPropertyValueChanged(&self, _id: &PCWSTR, _key: &PROPERTYKEY) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
 
 impl Win32AudioBackend {
     /// Converts a COM-allocated `PWSTR` (`IMMDevice::GetId`) and frees it via `CoTaskMemFree`.
@@ -115,6 +179,11 @@ impl Win32AudioBackend {
     }
 
     fn read_default_endpoint(&self) -> Option<(IAudioEndpointVolume, String)> {
+        self.read_default_endpoint_with_id().map(|(vol, name, _)| (vol, name))
+    }
+
+    /// The default render endpoint's volume interface, friendly name and id.
+    fn read_default_endpoint_with_id(&self) -> Option<(IAudioEndpointVolume, String, String)> {
         // SAFETY: reads active default multimedia render endpoint volume interface.
         unsafe {
             let enumerator: IMMDeviceEnumerator =
@@ -122,6 +191,7 @@ impl Win32AudioBackend {
             let device = enumerator
                 .GetDefaultAudioEndpoint(eRender, eMultimedia)
                 .ok()?;
+            let id = device.GetId().ok().map(|pw| Self::take_co_task_pwstr(pw)).unwrap_or_default();
             let mut name = String::new();
             if let Ok(store) = device.OpenPropertyStore(STGM_READ)
                 && let Ok(mut pv) = store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME)
@@ -130,18 +200,32 @@ impl Win32AudioBackend {
                 let _ = PropVariantClear(&mut pv);
             }
             let vol: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
-            Some((vol, name))
+            Some((vol, name, id))
         }
     }
 }
 
 impl AudioBackend for Win32AudioBackend {
-    fn attach(&mut self, _wake: Sender<BusCmd<AudioCommand>>) {}
+    fn attach(&mut self, wake: Sender<BusCmd<AudioCommand>>) {
+        // SAFETY: registers this backend's device listener on its own enumerator; removed in `detach`.
+        unsafe {
+            if let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) {
+                let devices: IMMNotificationClient = DeviceEvents { wake: wake.clone() }.into();
+                if enumerator.RegisterEndpointNotificationCallback(&devices).is_ok() {
+                    self.devices = Some(devices);
+                }
+                self.enumerator = Some(enumerator);
+            }
+        }
+        self.wake = Some(wake);
+    }
 
     fn read_state(&mut self) -> AudioState {
-        let Some((vol, device_name)) = self.read_default_endpoint() else {
+        let Some((vol, device_name, id)) = self.read_default_endpoint_with_id() else {
+            self.unbind();
             return AudioState::default();
         };
+        self.bind(&vol, id);
         // SAFETY: reads scalar volume and mute boolean from valid `IAudioEndpointVolume`.
         unsafe {
             let level = vol.GetMasterVolumeLevelScalar().unwrap_or(0.0);
@@ -177,7 +261,45 @@ impl AudioBackend for Win32AudioBackend {
         }
     }
 
-    fn detach(&mut self) {}
+    fn detach(&mut self) {
+        self.unbind();
+        if let (Some(enumerator), Some(devices)) = (self.enumerator.take(), self.devices.take()) {
+            // SAFETY: removes the listener registered in `attach`.
+            let _ = unsafe { enumerator.UnregisterEndpointNotificationCallback(&devices) };
+        }
+        self.wake = None;
+    }
+}
+
+impl Win32AudioBackend {
+    /// Keeps the volume callback on the default endpoint `id` (moves it when the default changed).
+    fn bind(&mut self, vol: &IAudioEndpointVolume, id: String) {
+        if self.bound.as_ref().is_some_and(|(bound, _, _)| *bound == id) {
+            return;
+        }
+        self.unbind();
+        let Some(wake) = self.wake.clone() else {
+            return;
+        };
+        let callback: IAudioEndpointVolumeCallback = VolumeEvents { wake }.into();
+        // SAFETY: registers on the live endpoint; `unbind` removes it before the interface is dropped.
+        if unsafe { vol.RegisterControlChangeNotify(&callback) }.is_ok() {
+            self.bound = Some((id, vol.clone(), callback));
+        }
+    }
+
+    fn unbind(&mut self) {
+        if let Some((_, vol, callback)) = self.bound.take() {
+            // SAFETY: removes the callback registered in `bind`.
+            let _ = unsafe { vol.UnregisterControlChangeNotify(&callback) };
+        }
+    }
+}
+
+impl Drop for Win32AudioBackend {
+    fn drop(&mut self) {
+        self.detach();
+    }
 }
 
 pub struct AudioWorkerDriver<B> {
@@ -233,7 +355,7 @@ pub struct AudioService<B: AudioBackend = Win32AudioBackend> {
 
 impl AudioService<Win32AudioBackend> {
     pub fn new_win32() -> Self {
-        Self::with_backend(true, || Win32AudioBackend)
+        Self::with_backend(true, Win32AudioBackend::default)
     }
 }
 
@@ -329,5 +451,37 @@ mod tests {
         let _com = otb_winrt::ComApartment::mta();
         let endpoints = Win32AudioBackend::list_render_endpoints_readonly();
         let _ = endpoints.len();
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Live Core Audio: a volume change must reach the callback as a refresh. The level moves by 1 % and is put
+    /// straight back.
+    #[test]
+    #[ignore = "uses the machine's default audio endpoint"]
+    fn volume_callback_asks_for_a_refresh() {
+        let _com = otb_winrt::ComApartment::mta();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut backend = Win32AudioBackend::default();
+        backend.attach(tx);
+        let state = backend.read_state();
+        assert!(state.available, "no default render endpoint");
+        assert!(backend.bound.is_some(), "volume callback registered");
+        let (vol, _, _) = backend.read_default_endpoint_with_id().expect("endpoint");
+        // SAFETY: nudges the level by 1 % and puts it straight back on the live endpoint.
+        let got = unsafe {
+            let level = vol.GetMasterVolumeLevelScalar().expect("level");
+            let nudged = if level > 0.5 { level - 0.01 } else { level + 0.01 };
+            let _ = vol.SetMasterVolumeLevelScalar(nudged, std::ptr::null());
+            let got = rx.recv_timeout(Duration::from_secs(2));
+            let _ = vol.SetMasterVolumeLevelScalar(level, std::ptr::null());
+            got
+        };
+        backend.detach();
+        assert!(matches!(got, Ok(BusCmd::Refresh)), "{got:?}");
     }
 }

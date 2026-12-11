@@ -9,9 +9,14 @@ use crossbeam_channel::Sender;
 use otb_winrt::{BusCmd, ServiceBus, Subscription, WorkerDriver};
 use parking_lot::Mutex;
 use thiserror::Error;
-use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
 use windows::Win32::NetworkManagement::WiFi::{
-    WlanCloseHandle, WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle,
+    L2_NOTIFICATION_DATA, WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO_LIST, WLAN_NOTIFICATION_SOURCE_ACM,
+    WLAN_NOTIFICATION_SOURCE_MSM, WLAN_NOTIFICATION_SOURCE_NONE, WlanCloseHandle, WlanEnumInterfaces, WlanFreeMemory,
+    WlanOpenHandle, WlanQueryInterface, WlanRegisterNotification, wlan_interface_state_connected,
+    wlan_intf_opcode_current_connection, wlan_notification_acm_connection_complete, wlan_notification_acm_disconnected,
+    wlan_notification_acm_interface_arrival, wlan_notification_acm_interface_removal, wlan_notification_msm_connected,
+    wlan_notification_msm_disconnected, wlan_notification_msm_signal_quality_change,
 };
 use zeroize::Zeroizing;
 
@@ -42,6 +47,8 @@ pub struct WifiState {
     pub connected: bool,
     pub ssid: String,
     pub signal: u8,
+    /// Wi-Fi generation of the current connection (4-7), `0` when unknown or not connected.
+    pub generation: u8,
     pub networks: Vec<WifiNetwork>,
 }
 
@@ -172,7 +179,52 @@ pub trait WifiBackend: Send + 'static {
     fn detach(&mut self);
 }
 
-pub struct Win32WifiBackend;
+/// WLAN backend. Reads the first interface's current connection (`WifiWatcher::ReadNow`); while attached it listens
+/// for connection (ACM) and signal (MSM) notices, which only ask the worker to read again.
+// ponytail: no byte counters (`GetIfEntry2`) for the traffic arrows, no scan list, connect or profiles yet; they
+// come with the quick settings port.
+#[derive(Default)]
+pub struct Win32WifiBackend {
+    client: Option<HANDLE>,
+    /// The notice callback's context; freed after the callback is unregistered and the handle closed.
+    context: Option<Box<Sender<BusCmd<WifiCommand>>>>,
+}
+
+// SAFETY: the service bus builds the backend on its worker thread, uses it only there and drops it there
+// (`otb-winrt/src/service.rs`); the WLAN client handle is not tied to a thread. The bound exists for the bus's
+// generic factory.
+unsafe impl Send for Win32WifiBackend {}
+
+/// Generation from `DOT11_PHY_TYPE` (`WifiWatcher.cpp:103`): HT 4, VHT 5, HE 6, EHT 7.
+fn generation_of(phy: i32) -> u8 {
+    match phy {
+        7 => 4,
+        8 => 5,
+        10 => 6,
+        11 => 7,
+        _ => 0,
+    }
+}
+
+/// Connection, disconnection, interface arrival/removal and signal notices ask for a read; others are ignored.
+unsafe extern "system" fn wlan_notice(data: *mut L2_NOTIFICATION_DATA, context: *mut core::ffi::c_void) {
+    if data.is_null() || context.is_null() {
+        return;
+    }
+    // SAFETY: the WLAN service passes its notice and the context registered in `attach`, alive until `detach`.
+    let (notice, wake) = unsafe { (&*data, &*(context as *const Sender<BusCmd<WifiCommand>>)) };
+    let code = notice.NotificationCode as i32;
+    let relevant = if notice.NotificationSource == WLAN_NOTIFICATION_SOURCE_ACM {
+        [wlan_notification_acm_connection_complete, wlan_notification_acm_disconnected, wlan_notification_acm_interface_arrival, wlan_notification_acm_interface_removal]
+            .iter()
+            .any(|c| c.0 == code)
+    } else {
+        [wlan_notification_msm_signal_quality_change, wlan_notification_msm_connected, wlan_notification_msm_disconnected].iter().any(|c| c.0 == code)
+    };
+    if relevant {
+        let _ = wake.try_send(BusCmd::Refresh);
+    }
+}
 
 impl Win32WifiBackend {
     /// Read-only adapter presence check via `WlanOpenHandle` / `WlanEnumInterfaces`.
@@ -201,19 +253,89 @@ impl Win32WifiBackend {
 }
 
 impl WifiBackend for Win32WifiBackend {
-    fn attach(&mut self, _wake: Sender<BusCmd<WifiCommand>>) {}
+    fn attach(&mut self, wake: Sender<BusCmd<WifiCommand>>) {
+        let mut negotiated = 0u32;
+        let mut client = HANDLE::default();
+        // SAFETY: opens this backend's WLAN client (closed in `detach`) and registers the notice callback with a
+        // boxed context that outlives the registration.
+        unsafe {
+            if WlanOpenHandle(2, None, &mut negotiated, &mut client) != ERROR_SUCCESS.0 {
+                return;
+            }
+            let context = Box::new(wake);
+            let pointer: *const Sender<BusCmd<WifiCommand>> = &*context;
+            let _ = WlanRegisterNotification(
+                client,
+                WLAN_NOTIFICATION_SOURCE_ACM | WLAN_NOTIFICATION_SOURCE_MSM,
+                true,
+                Some(wlan_notice),
+                Some(pointer.cast()),
+                None,
+                None,
+            );
+            self.client = Some(client);
+            self.context = Some(context);
+        }
+    }
 
     fn read_state(&mut self) -> WifiState {
-        let count = Self::enumerate_adapter_count_readonly().unwrap_or(0);
-        WifiState {
-            available: count > 0,
-            ..WifiState::default()
+        let Some(client) = self.client else {
+            let count = Self::enumerate_adapter_count_readonly().unwrap_or(0);
+            return WifiState { available: count > 0, ..WifiState::default() };
+        };
+        let mut state = WifiState::default();
+        // SAFETY: WLAN queries on the open client; every returned buffer is freed with `WlanFreeMemory`.
+        unsafe {
+            let mut list: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+            if WlanEnumInterfaces(client, None, &mut list) != ERROR_SUCCESS.0 || list.is_null() {
+                return state;
+            }
+            if (*list).dwNumberOfItems > 0 {
+                state.available = true;
+                let first = &(*list).InterfaceInfo[0];
+                if first.isState == wlan_interface_state_connected {
+                    let mut size = 0u32;
+                    let mut data: *mut core::ffi::c_void = std::ptr::null_mut();
+                    if WlanQueryInterface(client, &first.InterfaceGuid, wlan_intf_opcode_current_connection, None, &mut size, &mut data, None)
+                        == ERROR_SUCCESS.0
+                        && !data.is_null()
+                    {
+                        let connection = &*(data as *const WLAN_CONNECTION_ATTRIBUTES);
+                        let association = &connection.wlanAssociationAttributes;
+                        let ssid = &association.dot11Ssid;
+                        let length = (ssid.uSSIDLength as usize).min(ssid.ucSSID.len());
+                        state.connected = true;
+                        state.signal = association.wlanSignalQuality.min(100) as u8;
+                        state.generation = generation_of(association.dot11PhyType.0);
+                        state.ssid = String::from_utf8_lossy(&ssid.ucSSID[..length]).into_owned();
+                        WlanFreeMemory(data);
+                    }
+                }
+            }
+            WlanFreeMemory(list.cast());
         }
+        state
     }
 
     fn send_command(&mut self, _cmd: WifiCommand) {}
 
-    fn detach(&mut self) {}
+    fn detach(&mut self) {
+        if let Some(client) = self.client.take() {
+            // SAFETY: unregisters the notices first, then closes the client; no callback can run afterwards, so the
+            // context is freed after.
+            unsafe {
+                let _ = WlanRegisterNotification(client, WLAN_NOTIFICATION_SOURCE_NONE, true, None, None, None, None);
+                let _ = WlanCloseHandle(client, None);
+            }
+        }
+        self.context = None;
+    }
+}
+
+impl Drop for Win32WifiBackend {
+    fn drop(&mut self) {
+        self.detach();
+    }
 }
 
 pub struct WifiWorkerDriver<B> {
@@ -269,7 +391,7 @@ pub struct WifiService<B: WifiBackend = Win32WifiBackend> {
 
 impl WifiService<Win32WifiBackend> {
     pub fn new_win32() -> Self {
-        Self::with_backend(false, || Win32WifiBackend)
+        Self::with_backend(false, Win32WifiBackend::default)
     }
 }
 
@@ -361,6 +483,7 @@ mod tests {
             connected: true,
             ssid: "Office".into(),
             signal: 88,
+            generation: 6,
             networks: Vec::new(),
         }));
         let st_c = Arc::clone(&st);
@@ -387,5 +510,33 @@ mod tests {
     #[ignore = "read-only WLAN interface query"]
     fn live_enumerate_wifi_interfaces_readonly() {
         let _ = Win32WifiBackend::enumerate_adapter_count_readonly();
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+
+    /// Live WLAN: reads the current connection through an attached backend and detaches cleanly.
+    #[test]
+    #[ignore = "reads the machine's Wi-Fi adapter"]
+    fn reads_the_current_connection() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut backend = Win32WifiBackend::default();
+        backend.attach(tx);
+        assert!(backend.client.is_some(), "WLAN client opened");
+        let state = backend.read_state();
+        // The network name stays out of the log; only its length is shown.
+        println!(
+            "available={} connected={} ssid_len={} signal={} generation={}",
+            state.available,
+            state.connected,
+            state.ssid.len(),
+            state.signal,
+            state.generation
+        );
+        assert!(!state.connected || (state.signal > 0 && !state.ssid.is_empty()));
+        backend.detach();
+        assert!(backend.client.is_none() && backend.context.is_none());
     }
 }
