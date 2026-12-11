@@ -63,6 +63,7 @@ fn sample_tray() -> Vec<otb_system::PinnedTrayItem> {
 
 pub fn run(args: &[String]) -> i32 {
     let self_test = args.iter().any(|a| a == "--self-test");
+    let auto_hide = args.iter().any(|a| a == "--auto-hide");
     let seconds: u64 = args.iter().find_map(|s| s.parse().ok()).unwrap_or(if self_test { 3 } else { 5 });
     // The shipped app is per-monitor DPI aware through its manifest; this tool opts in at run time.
     // SAFETY: process-wide setting made before any window exists.
@@ -148,6 +149,12 @@ pub fn run(args: &[String]) -> i32 {
         dock.show_tray_items(sample_tray());
     }
 
+    if auto_hide {
+        dock.set_auto_hide(&comp, true);
+    }
+    let mut away_reported = false;
+    let mut revealed_reported = false;
+
     // The app's loop in small: pump, frame, then one paced frame while animating, else sleep until a message
     // or the clock (or the end of the preview).
     let pacer = FramePacer::new();
@@ -205,6 +212,21 @@ pub fn run(args: &[String]) -> i32 {
             dock.inject(Piece::Apps, WM_LBUTTONUP, px(x2), y);
         }
         let animating = dock.frame(&mut comp, &device);
+        if auto_hide && !away_reported && started.elapsed() >= Duration::from_secs(3) {
+            away_reported = true;
+            // SAFETY: a plain window lookup.
+            let edge = unsafe { windows::Win32::UI::WindowsAndMessaging::FindWindowW(windows::core::w!("OneTaskBar.Native.RevealEdge"), None) };
+            // SAFETY: plain visibility read of the strip found above.
+            let edge_visible = edge.is_ok_and(|e| unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(e) }.as_bool());
+            println!("auto-hide after 3 s: away={}, reveal strip shown={}", dock.away(), edge_visible);
+            // What the strip sends when the pointer touches it.
+            // SAFETY: posts to this process's own window.
+            let _ = unsafe { PostMessageW(Some(dock.hwnd(Piece::Apps)), otb_dock::auto_hide::REVEAL, WPARAM(0), LPARAM(0)) };
+        }
+        if auto_hide && away_reported && !revealed_reported && started.elapsed() >= Duration::from_millis(3500) {
+            revealed_reported = true;
+            println!("after the strip's notice: away={}", dock.away());
+        }
         for change in dock.take_reorders() {
             println!("reorder: {} pinned={:?} -> {:?}", change.key, change.pinned, change.order);
             // The owner's part: save, then give the dock its new row.
@@ -234,6 +256,10 @@ pub fn run(args: &[String]) -> i32 {
         wakes += 1;
         let left = until.saturating_duration_since(Instant::now());
         let mut wait = dock.next_wake().map_or(left, |w| w.min(left));
+        if auto_hide && !revealed_reported {
+            // The checks below run on their own clock; the dock alone would sleep on.
+            wait = wait.min(Duration::from_millis(100));
+        }
         if self_test && (wiggle.is_none() || nudge.is_none() || !dragged) {
             // The test wakes itself to post its moves; the dock alone would sleep on.
             wait = wait.min(Duration::from_millis(100));

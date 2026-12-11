@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use otb_gfx::{GraphicsDevice, Tween, WinComp};
 use otb_theme::ThemeStyle;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{HMONITOR, ScreenToClient};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey, VK_ESCAPE,
@@ -77,6 +77,10 @@ fn route(surfaces: &mut DockSurfaces, piece: Piece, queue: &Queue, shell_hook: u
                 WM_MOUSELEAVE => tracking = false,
                 // Power source and battery notices (registered by the feeds on the status window).
                 // Esc during a drag (registered only while dragging).
+                crate::auto_hide::REVEAL => {
+                    queue.borrow_mut().push((piece, msg, 0, 0));
+                    return Some(LRESULT(0));
+                }
                 WM_HOTKEY => {
                     queue.borrow_mut().push((piece, msg, 0, 0));
                     return Some(LRESULT(0));
@@ -168,6 +172,18 @@ pub struct Dock {
     windows_dirty: bool,
     shell_hook: u32,
     window_cache: AppWindowCache,
+    /// The pieces' places when present (from the last show), for the slide in and out.
+    boxes: Option<[(Piece, RECT); 3]>,
+    /// The dock's own auto-hide (with the Windows taskbar set to hide).
+    auto_hide: bool,
+    /// Slid away (auto-hide): pieces hidden, the reveal strip shown; feeds and clock keep running.
+    away: bool,
+    presence: Tween,
+    /// When to look whether the dock is still in use (auto-hide), else none.
+    hide_at: Option<Instant>,
+    edge: Option<crate::auto_hide::RevealEdge>,
+    /// The reveal strip was touched: come back on the next frame.
+    reveal_pending: bool,
 }
 
 /// A drag in progress: the app, where it would land and the previewed row's pinned count.
@@ -232,6 +248,13 @@ impl Dock {
             windows_dirty: false,
             shell_hook,
             window_cache: AppWindowCache::default(),
+            boxes: None,
+            auto_hide: false,
+            away: false,
+            presence: Tween::default(),
+            hide_at: None,
+            edge: None,
+            reveal_pending: false,
         })
     }
 
@@ -333,7 +356,14 @@ impl Dock {
             tray: Some(&self.tray),
                         drag: self.drag.as_ref().map(|d| DragView { key: &d.key, slides: &self.slides, pinned: d.pinned }),
         };
-        self.surfaces.show(comp, device, self.monitor, &self.metrics, &self.layout, &scene)?;
+        let boxes = self.surfaces.show(comp, device, self.monitor, &self.metrics, &self.layout, &scene)?;
+        self.boxes = Some(boxes);
+        if self.away {
+            // Laid out again while away: stay away, at the new places.
+            self.surfaces.hide();
+        } else if self.auto_hide {
+            self.hide_at = Some(Instant::now() + Duration::from_millis(crate::auto_hide::HIDE_DELAY_MS));
+        }
         self.visible = true;
         self.dirty = [false; 3];
         Ok(())
@@ -343,6 +373,12 @@ impl Dock {
     pub fn hide(&mut self) {
         // A drag cannot outlive the dock on screen: its Esc hotkey, capture and ghost go with it.
         self.drag_end(None);
+        if let Some(edge) = &self.edge {
+            edge.hide();
+        }
+        self.away = false;
+        self.hide_at = None;
+        self.presence = Tween::default();
         self.surfaces.hide();
         self.visible = false;
         self.clock_due = None;
@@ -442,14 +478,107 @@ impl Dock {
         }
     }
 
+    /// The dock's own auto-hide (`Dock::SetAutoHide`): on with the Windows taskbar set to hide.
+    pub fn set_auto_hide(&mut self, comp: &WinComp, on: bool) {
+        if on == self.auto_hide {
+            return;
+        }
+        self.auto_hide = on;
+        tracing::info!(on, "dock auto-hide");
+        if on {
+            if self.edge.is_none() {
+                self.edge = crate::auto_hide::RevealEdge::create(self.hwnd(Piece::Apps)).ok();
+            }
+            if self.visible {
+                self.hide_at = Some(Instant::now() + Duration::from_millis(crate::auto_hide::HIDE_DELAY_MS));
+            }
+        } else {
+            self.edge = None;
+            self.hide_at = None;
+            self.present(comp, true);
+        }
+    }
+
+    /// Slid away by auto-hide (the owner's slow checks can rest meanwhile).
+    pub fn away(&self) -> bool {
+        self.away
+    }
+
+    /// In use (`Dock::InUse`): a press, a drag, or the pointer near the dock.
+    fn in_use(&self) -> bool {
+        if self.drag.is_some() || self.motion.pressed_key().is_some() {
+            return true;
+        }
+        let (Some(start), Some(status)) = (self.window_rect(Piece::Start), self.window_rect(Piece::Status)) else { return false };
+        let mut pointer = POINT::default();
+        // SAFETY: plain cursor read.
+        unsafe { GetCursorPos(&mut pointer).is_ok() && crate::auto_hide::near(&start, &status, self.surfaces.surface(Piece::Apps).scale(), pointer) }
+    }
+
+    fn window_rect(&self, piece: Piece) -> Option<RECT> {
+        let mut rect = RECT::default();
+        // SAFETY: this dock's own window.
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(self.hwnd(piece), &mut rect).ok()? };
+        Some(rect)
+    }
+
+    /// The scheduled look (`CheckAutoHide`): still in use pushes it on, else the dock slides away (160 ms).
+    fn look_in_use(&mut self) {
+        if !self.auto_hide || self.away || !self.visible {
+            self.hide_at = None;
+            return;
+        }
+        if self.in_use() {
+            self.hide_at = Some(Instant::now() + Duration::from_millis(crate::auto_hide::NEAR_RECHECK_MS));
+            return;
+        }
+        self.hide_at = None;
+        self.away = true;
+        self.presence.start(0.0, 0.16, 1.0, true);
+    }
+
+    /// Slides in (`Present(true)`): the pieces show at once and fade in over 230 ms; the strip goes.
+    fn present(&mut self, comp: &WinComp, show: bool) {
+        if !show || !self.away {
+            return;
+        }
+        self.away = false;
+        if let Some(edge) = &self.edge {
+            edge.hide();
+        }
+        let _ = self.surfaces.show_pieces(comp);
+        self.presence.start(1.0, 0.23, 1.0, true);
+        self.hide_at = Some(Instant::now() + Duration::from_millis(crate::auto_hide::HIDE_DELAY_MS));
+    }
+
+    /// One frame of the slide; at the end of going away the pieces hide and the strip shows.
+    fn step_presence(&mut self, dt: f64) {
+        if !self.presence.moving() {
+            return;
+        }
+        self.presence.step(dt);
+        let value = self.presence.value;
+        if let Some(boxes) = &self.boxes {
+            self.surfaces.apply_presence(boxes, value, self.metrics.at_top);
+            self.surfaces.set_backdrop_presence(value);
+        }
+        if !self.presence.moving() && self.away {
+            self.surfaces.hide();
+            if let Some(edge) = &self.edge {
+                edge.show(&self.metrics.monitor, self.metrics.at_top);
+            }
+        }
+    }
+
     /// True while a button is still moving: the loop then calls [`Dock::frame`] every frame.
     pub fn animating(&self) -> bool {
-        self.moving.iter().any(|m| *m)
+        self.moving.iter().any(|m| *m) || self.presence.moving()
     }
 
     /// How long the loop may sleep without missing the clock; `None` while hidden (nothing to wake for).
     pub fn next_wake(&self) -> Option<Duration> {
-        self.clock_due.map(|due| due.saturating_duration_since(Instant::now()))
+        let now = Instant::now();
+        [self.clock_due, self.hide_at].into_iter().flatten().min().map(|due| due.saturating_duration_since(now))
     }
 
     /// Queues a pointer message as if its window had received it (without the OS's leave tracking, which ends a
@@ -534,6 +663,13 @@ impl Dock {
         // The first frame after a rest steps one nominal frame, not the time spent resting.
         let dt = self.last_frame.map_or(1.0 / 60.0, |last| now.duration_since(last).as_secs_f64());
         self.moving = self.motion.step(dt);
+        if std::mem::take(&mut self.reveal_pending) {
+            self.present(comp, true);
+        }
+        self.step_presence(dt);
+        if self.hide_at.is_some_and(|at| Instant::now() >= at) {
+            self.look_in_use();
+        }
         let mut sliding = false;
         for slide in self.slides.values_mut() {
             slide.step(dt);
@@ -616,6 +752,17 @@ impl Dock {
                     self.act(DockAction::TrayMore);
                     return;
                 }
+            }
+        }
+        if message == crate::auto_hide::REVEAL {
+            self.reveal_pending = true;
+            return;
+        }
+        if self.auto_hide && !self.away {
+            if message == WM_MOUSEMOVE {
+                self.hide_at = None;
+            } else if message == WM_MOUSELEAVE {
+                self.hide_at = Some(Instant::now() + Duration::from_millis(crate::auto_hide::HIDE_DELAY_MS));
             }
         }
         if message == self.shell_hook && self.shell_hook != 0 {

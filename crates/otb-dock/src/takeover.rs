@@ -168,6 +168,11 @@ pub fn decide_state(current: u32, known: Option<u32>) -> (u32, u32) {
     (original, original & !AUTOHIDE)
 }
 
+/// Windows' taskbar auto-hide setting now.
+pub fn windows_auto_hide() -> bool {
+    bar_state() & AUTOHIDE != 0
+}
+
 fn bar_state() -> u32 {
     let mut data = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, ..Default::default() };
     // SAFETY: a state query with an initialised structure.
@@ -287,6 +292,12 @@ impl Takeover {
             tracing::info!("taskbars restored");
         }
         self.held.clear();
+    }
+
+    /// Whether the user wants the taskbar hidden automatically: the original this run holds off, else Windows' state
+    /// now. The dock then auto-hides itself.
+    pub fn user_auto_hide(&self) -> bool {
+        self.original_state.map_or_else(windows_auto_hide, |s| s & AUTOHIDE != 0)
     }
 
     pub fn holding(&self) -> bool {

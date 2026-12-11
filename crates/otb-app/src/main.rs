@@ -203,6 +203,9 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     {
         tracing::warn!("replace mode: taskbars not held, the dock floats over them");
     }
+    // The dock hides itself when the user has the taskbar hide automatically (held off by the replace mode or not).
+    let user_auto_hide = |hold: &Option<otb_dock::takeover::Takeover>| hold.as_ref().map_or_else(otb_dock::takeover::windows_auto_hide, |h| h.user_auto_hide());
+    dock.set_auto_hide(&comp, user_auto_hide(&takeover));
     // Explorer's own windows showing or changing state: maybe a taskbar came back unmasked.
     let mut taskbar_events = takeover.as_ref().map(|_| control::TaskbarWatch::start());
     let mut last_check = std::time::Instant::now();
@@ -229,8 +232,12 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
         if events & control::TIME_CHANGED != 0 {
             dock.time_changed();
         }
+        if events & control::SHELL_CHANGED != 0 {
+            dock.set_auto_hide(&comp, user_auto_hide(&takeover));
+        }
+        // The 30 s safety check rests while the dock is away.
         if let Some(hold) = &mut takeover
-            && (events & (control::TASKBAR_CREATED | control::SHELL_CHANGED) != 0 || last_check.elapsed() >= Duration::from_secs(30))
+            && (events & (control::TASKBAR_CREATED | control::SHELL_CHANGED) != 0 || (!dock.away() && last_check.elapsed() >= Duration::from_secs(30)))
         {
             if events & control::TASKBAR_CREATED != 0 {
                 // Explorer restarted: watch its new process.
@@ -265,7 +272,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             continue;
         }
         let mut wait = dock.next_wake().map_or(INFINITE, |w| w.min(Duration::from_secs(3600)).as_millis() as u32);
-        if takeover.is_some() {
+        if takeover.is_some() && !dock.away() {
             // The 30 s safety check of the hold (events do the real work).
             wait = wait.min(30_000);
         }

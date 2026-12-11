@@ -239,6 +239,47 @@ impl DockSurfaces {
         self.icons.take_arrived()
     }
 
+    /// How present the pieces are while the dock slides in or away (`Dock::ApplyPresence`): `presence` 1 is in place
+    /// and opaque, 0 is 8 DIPs toward the screen edge and transparent. `boxes` are the pieces' places when present.
+    pub fn apply_presence(&self, boxes: &[(Piece, RECT); 3], presence: f32, at_top: bool) {
+        let scale = self.apps.scale();
+        let shift = (((1.0 - presence) * 8.0 * scale + 0.5) as i32) * if at_top { -1 } else { 1 };
+        for (piece, rect) in boxes {
+            let surface = self.surface(*piece);
+            // SAFETY: moves this dock's own window without resizing or reordering it.
+            let _ = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                    surface.hwnd(),
+                    None,
+                    rect.left,
+                    rect.top + shift,
+                    0,
+                    0,
+                    windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
+                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+                )
+            };
+            surface.set_content_motion(presence, 1.0, 0.5, 0.5, 0.0);
+            surface.set_plate_opacity(presence);
+        }
+    }
+
+    /// Backdrop opacity follows the presence too (needs `&mut`).
+    pub fn set_backdrop_presence(&mut self, presence: f32) {
+        for piece in [&mut self.start, &mut self.apps, &mut self.status] {
+            piece.set_backdrop_opacity(presence);
+        }
+    }
+
+    /// Shows the pieces again where they were placed (after an auto-hide).
+    pub fn show_pieces(&mut self, comp: &WinComp) -> WinResult<()> {
+        for piece in [&mut self.start, &mut self.apps, &mut self.status] {
+            piece.show(comp)?;
+        }
+        Ok(())
+    }
+
     pub fn hide(&mut self) {
         self.start.hide();
         self.apps.hide();
