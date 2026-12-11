@@ -1,6 +1,7 @@
 //! Launcher panels, StartMenu, AppDrawer, Search, QuickPanel, DetailPanel, Notice, NowBar, Overview
 
 pub mod calendar;
+pub mod quick_model;
 pub mod panel;
 
 pub use calendar::Calendar;
