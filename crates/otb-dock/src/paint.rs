@@ -64,6 +64,18 @@ pub struct DockScene<'a> {
     pub motion: &'a DockMotion,
     /// The pinned tray icons in the status pill.
     pub tray: Option<&'a crate::tray_view::TrayView>,
+    /// An app being dragged: the others slide to make room, it is dimmed to 28 %.
+    pub drag: Option<DragView<'a>>,
+}
+
+/// The apps row during a drag (`Dock::DrawApps` with `dragKey`).
+#[derive(Clone, Copy)]
+pub struct DragView<'a> {
+    pub key: &'a str,
+    /// Each sliding app's offset from its own place.
+    pub slides: &'a HashMap<String, otb_gfx::Tween>,
+    /// Pinned apps in the previewed row, for the divider.
+    pub pinned: usize,
 }
 
 /// A button's motion as numbers: cell scale, fade, icon scale, lift (`Dock::DrawApps`); at rest (1, 1, 1, 0).
@@ -199,7 +211,7 @@ impl DockIcons {
         Ok(stroke)
     }
 
-    fn bitmap(&mut self, dc: &DrawCtx<'_>, item: &DockItem, pixels: u32) -> Option<ID2D1Bitmap> {
+    pub(crate) fn bitmap(&mut self, dc: &DrawCtx<'_>, item: &DockItem, pixels: u32) -> Option<ID2D1Bitmap> {
         if let Some((size, found)) = self.bitmaps.get(item.key.as_str())
             && *size == pixels
         {
@@ -374,7 +386,7 @@ pub fn draw_apps(dc: &mut DrawCtx<'_>, layout: &DockLayout, scene: &DockScene<'_
         });
     }
     let shown = &scene.items[..layout.visible.min(scene.items.len())];
-    let pinned = shown.iter().filter(|i| i.pinned).count();
+    let pinned = scene.drag.map_or_else(|| shown.iter().filter(|i| i.pinned).count(), |d| d.pinned);
     if pinned > 0 && pinned < shown.len() {
         let divider = layout.apps_first + APP_PITCH * pinned as f32 + DIVIDER_GAP;
         // SAFETY: fill on the live context.
@@ -382,10 +394,13 @@ pub fn draw_apps(dc: &mut DrawCtx<'_>, layout: &DockLayout, scene: &DockScene<'_
     }
     let pixels = (ICON * HOVER_SCALE * scale + 0.5) as u32;
     for (i, item) in shown.iter().enumerate() {
-        let centre = layout.item_x(i) + APP_PITCH / 2.0;
+        let slide = scene.drag.and_then(|d| d.slides.get(&item.key)).map_or(0.0, |t| t.value);
+        let centre = layout.item_x(i) + slide + APP_PITCH / 2.0;
+        let dragged = scene.drag.is_some_and(|d| d.key == item.key);
         // The icon grows from its centre under the pointer and bounces on a click; the whole cell (icon and dot)
         // also scales about (centre, 22) and fades.
         let (cell, fade, grow, lift) = key_motion(ItemHit::App(i));
+        let fade = if dragged { fade * 0.28 } else { fade };
         let size = ICON * cell * grow;
         let mid = 22.0 + (20.0 + lift - 22.0) * cell;
         let place = rect(centre - size / 2.0, mid - size / 2.0, centre + size / 2.0, mid + size / 2.0);

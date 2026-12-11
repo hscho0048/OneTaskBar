@@ -13,13 +13,15 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use otb_gfx::{GraphicsDevice, WinComp};
+use otb_gfx::{GraphicsDevice, Tween, WinComp};
 use otb_theme::ThemeStyle;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{HMONITOR, ScreenToClient};
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey, VK_ESCAPE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetCursorPos, WM_CANCELMODE, WM_POWERBROADCAST, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    GetClientRect, GetCursorPos, GetSystemMetrics, SM_CXDRAG, SM_CYDRAG, WM_CANCELMODE, WM_HOTKEY, WM_POWERBROADCAST, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_RBUTTONUP,
 };
 use windows::core::Result as WinResult;
@@ -29,8 +31,9 @@ use otb_system::PINNED_TRAY_CHANGED;
 use crate::actions::{click_item, launch_file};
 use crate::input::{DockAction, DockMotion, MotionStyle};
 use crate::layout::{DockInputs, DockLayout, ItemHit, StatusHit};
-use crate::paint::{DockScene, StartGlyph};
+use crate::paint::{DockScene, DragView, StartGlyph};
 use crate::state::DockItem;
+use crate::drag::{DockDrop, DockReorder, arranged, drop_at, pinned_count, reorder, slide_targets};
 use crate::feeds::{DockServices, Feeds};
 use crate::status::{StatusScene, clock_text};
 use crate::tray_view::{TrayPointer, TrayView};
@@ -67,6 +70,11 @@ fn route(surfaces: &mut DockSurfaces, piece: Piece, queue: &Queue) {
                 }
                 WM_MOUSELEAVE => tracking = false,
                 // Power source and battery notices (registered by the feeds on the status window).
+                // Esc during a drag (registered only while dragging).
+                WM_HOTKEY => {
+                    queue.borrow_mut().push((piece, msg, 0, 0));
+                    return Some(LRESULT(0));
+                }
                 PINNED_TRAY_CHANGED => {
                     queue.borrow_mut().push((piece, msg, 0, 0));
                     return Some(LRESULT(0));
@@ -137,7 +145,24 @@ pub struct Dock {
     /// Every action, for the owner: app, search and desktops clicks are already carried out; status clicks,
     /// menus, the overflow key and the start piece are the owner's to do.
     outbox: Vec<DockAction>,
+    /// Where the left button went down on the apps pill (client pixels), until it comes up.
+    press_at: Option<(i32, i32)>,
+    drag: Option<Drag>,
+    /// Each app's slide from its place while a drag previews the new row.
+    slides: HashMap<String, Tween>,
+    /// Finished drags for the owner to save.
+    reorders: Vec<DockReorder>,
 }
+
+/// A drag in progress: the app, where it would land and the previewed row's pinned count.
+struct Drag {
+    key: String,
+    drop: DockDrop,
+    pinned: usize,
+    ghost_shown: bool,
+}
+
+const ESCAPE_HOTKEY: i32 = 0x6174;
 
 impl Dock {
     pub fn new(comp: &WinComp, style: ThemeStyle, monitor: HMONITOR, metrics: DockMetrics, inputs: DockInputs, motion: MotionStyle) -> WinResult<Self> {
@@ -177,6 +202,10 @@ impl Dock {
             relayout: false,
             feeds: None,
             outbox: Vec::new(),
+            press_at: None,
+            drag: None,
+            slides: HashMap::new(),
+            reorders: Vec::new(),
         })
     }
 
@@ -274,6 +303,7 @@ impl Dock {
             status: &self.status,
             motion: &self.motion,
             tray: Some(&self.tray),
+                        drag: self.drag.as_ref().map(|d| DragView { key: &d.key, slides: &self.slides, pinned: d.pinned }),
         };
         self.surfaces.show(comp, device, self.monitor, &self.metrics, &self.layout, &scene)?;
         self.visible = true;
@@ -396,6 +426,12 @@ impl Dock {
     }
 
     /// Actions for the owner, oldest first.
+    /// Finished drags that changed the row (order, pinning), oldest first; the owner saves them and gives the new
+    /// row back with [`Dock::set_items`].
+    pub fn take_reorders(&mut self) -> Vec<DockReorder> {
+        std::mem::take(&mut self.reorders)
+    }
+
     pub fn take_actions(&mut self) -> Vec<DockAction> {
         std::mem::take(&mut self.outbox)
     }
@@ -430,6 +466,22 @@ impl Dock {
         // The first frame after a rest steps one nominal frame, not the time spent resting.
         let dt = self.last_frame.map_or(1.0 / 60.0, |last| now.duration_since(last).as_secs_f64());
         self.moving = self.motion.step(dt);
+        let mut sliding = false;
+        for slide in self.slides.values_mut() {
+            slide.step(dt);
+            sliding |= slide.moving();
+        }
+        self.moving[1] |= sliding;
+        if let Some(drag) = &mut self.drag {
+            let mut cursor = POINT::default();
+            // SAFETY: plain cursor read.
+            let _ = unsafe { GetCursorPos(&mut cursor) };
+            if drag.ghost_shown {
+                let _ = self.surfaces.move_ghost(comp, cursor);
+            } else if let Some(item) = self.items.iter().find(|i| i.key == drag.key) {
+                drag.ghost_shown = self.surfaces.show_ghost(comp, device, item, cursor).is_ok();
+            }
+        }
         self.last_frame = self.animating().then_some(now);
         if self.surfaces.icons_arrived() {
             self.dirty[1] = true;
@@ -447,6 +499,7 @@ impl Dock {
                         status: &self.status,
                         motion: &self.motion,
                         tray: Some(&self.tray),
+                        drag: self.drag.as_ref().map(|d| DragView { key: &d.key, slides: &self.slides, pinned: d.pinned }),
                     };
                     self.painted += 1;
                     // ponytail: a failed repaint keeps the last frame on screen; the next change paints again.
@@ -497,17 +550,22 @@ impl Dock {
                 }
             }
         }
+        if piece == Piece::Apps && self.drag_pointer(message, x, y, scale) {
+            return;
+        }
         let action = match (piece, message) {
             (Piece::Apps, WM_MOUSEMOVE) => self.motion.apps_move(self.layout.hit_item(dip), &self.items),
             (Piece::Apps, WM_MOUSELEAVE) => self.motion.apps_leave(&self.items),
             (Piece::Apps, WM_LBUTTONDOWN) => {
                 if self.motion.apps_down(self.layout.hit_item(dip), &self.items) {
+                    self.press_at = Some((x, y));
                     // SAFETY: captures to this dock's window while the button is held.
                     unsafe { SetCapture(window) };
                 }
                 None
             }
             (Piece::Apps, WM_LBUTTONUP) => {
+                self.press_at = None;
                 // SAFETY: releases this thread's capture.
                 let _ = unsafe { ReleaseCapture() };
                 self.motion.apps_up(self.layout.hit_item(dip), &self.items)
@@ -576,6 +634,76 @@ impl Dock {
         if let Some(action) = action {
             self.act(action);
         }
+    }
+
+    /// The drag's part of an apps-pill message (`DragStart`/`DragMove`/`DragEnd`); true when it took the message.
+    fn drag_pointer(&mut self, message: u32, x: i32, y: i32, scale: f32) -> bool {
+        if self.drag.is_some() {
+            match message {
+                WM_MOUSEMOVE => self.drag_move(x as f32 / scale, y as f32 / scale),
+                WM_LBUTTONUP => self.drag_end(Some((x as f32 / scale, y as f32 / scale))),
+                WM_CAPTURECHANGED | WM_CANCELMODE | WM_HOTKEY => self.drag_end(None),
+                _ => return false,
+            }
+            return true;
+        }
+        // A held app moved past the system's drag distance (times the dock's scale): a drag, not a click.
+        let Some((x0, y0)) = self.press_at else { return false };
+        if message != WM_MOUSEMOVE {
+            return false;
+        }
+        let Some(key) = self.motion.pressed_key().filter(|k| !k.starts_with('#')).map(str::to_owned) else { return false };
+        // SAFETY: plain metric reads.
+        let (dx, dy) = unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) };
+        if ((x - x0).abs() as f32) < dx as f32 * scale && ((y - y0).abs() as f32) < dy as f32 * scale {
+            return false;
+        }
+        self.press_at = None;
+        self.motion.begin_drag();
+        self.slides.clear();
+        let pinned = self.items.iter().filter(|i| i.pinned).count();
+        self.drag = Some(Drag { key, drop: DockDrop::default(), pinned, ghost_shown: false });
+        // SAFETY: Esc cancels the drag; unregistered when it ends.
+        let _ = unsafe { RegisterHotKey(Some(self.hwnd(Piece::Apps)), ESCAPE_HOTKEY, MOD_NOREPEAT, u32::from(VK_ESCAPE.0)) };
+        self.drag_move(x as f32 / scale, y as f32 / scale);
+        true
+    }
+
+    /// Previews the drop under `(x, y)` DIPs: the others slide to their new slots (160 ms).
+    fn drag_move(&mut self, x: f32, y: f32) {
+        let Some(drag) = &mut self.drag else { return };
+        let drop = drop_at(&self.layout, &self.items, x, y);
+        self.dirty[1] = true;
+        if drop == drag.drop {
+            return;
+        }
+        let order = arranged(&self.items, &drag.key, &drop);
+        drag.pinned = pinned_count(&order);
+        drag.drop = drop;
+        for (key, target) in slide_targets(&self.layout, &self.items, &order) {
+            let slide = self.slides.entry(key).or_insert(Tween { from: 0.0, to: 0.0, value: 0.0, ..Tween::default() });
+            if slide.to != target {
+                slide.start(target, 0.16, 1.0, true);
+            }
+        }
+    }
+
+    /// Ends the drag: dropped at `at` (DIPs) reorders, `None` (Esc, lost capture) leaves the row as it was.
+    fn drag_end(&mut self, at: Option<(f32, f32)>) {
+        // The drag is over before the capture goes: releasing it sends WM_CAPTURECHANGED at once.
+        let Some(drag) = self.drag.take() else { return };
+        // SAFETY: undoes what `drag_pointer` set up.
+        unsafe {
+            let _ = UnregisterHotKey(Some(self.hwnd(Piece::Apps)), ESCAPE_HOTKEY);
+            let _ = ReleaseCapture();
+        }
+        self.surfaces.hide_ghost();
+        let drop = at.map(|(x, y)| drop_at(&self.layout, &self.items, x, y)).unwrap_or_default();
+        if let Some(change) = reorder(&self.items, &drag.key, &drop) {
+            self.reorders.push(change);
+        }
+        self.slides.clear();
+        self.dirty[1] = true;
     }
 
     /// Carries out what the dock does itself (`Dock::Click`) and reports every action to the owner.

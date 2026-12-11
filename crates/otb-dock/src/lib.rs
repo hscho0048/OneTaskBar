@@ -2,6 +2,7 @@
 
 pub mod actions;
 pub mod dock;
+pub mod drag;
 pub mod feeds;
 pub mod input;
 pub mod input_lang;

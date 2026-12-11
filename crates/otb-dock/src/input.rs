@@ -162,6 +162,20 @@ impl DockMotion {
         clicked.then_some(DockAction::Click(hit))
     }
 
+    /// The key of the apps button held down, if any.
+    pub fn pressed_key(&self) -> Option<&str> {
+        self.pressed_key.as_deref()
+    }
+
+    /// A held app became a drag (`Dock::DragStart`): its press and the hover are dropped, with no click to come.
+    pub fn begin_drag(&mut self) {
+        if let Some(key) = self.pressed_key.take() {
+            self.presses.remove(&key);
+        }
+        self.hover_key = None;
+        self.changed = true;
+    }
+
     pub fn apps_right_up(&self, hit: ItemHit) -> Option<DockAction> {
         match hit {
             ItemHit::App(i) => Some(DockAction::AppMenu(i)),

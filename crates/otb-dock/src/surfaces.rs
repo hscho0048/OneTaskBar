@@ -44,6 +44,8 @@ pub struct DockSurfaces {
     icons: DockIcons,
     /// Each piece's size in DIPs as last placed, for repaints that do not move it.
     bounds: [Rect; 3],
+    /// The dragged app's icon under the pointer (click-through), made on the first drag.
+    ghost: Option<Surface>,
 }
 
 fn index(piece: Piece) -> usize {
@@ -70,6 +72,7 @@ impl DockSurfaces {
             style,
             icons: DockIcons::default(),
             bounds: [Rect::from_xywh(0.0, 0.0, 0.0, 0.0); 3],
+            ghost: None,
         };
         dock.icons.set_wake(dock.apps.hwnd());
         Ok(dock)
@@ -179,6 +182,47 @@ impl DockSurfaces {
                 }),
             };
         })
+    }
+
+    /// Shows the dragged app's icon centred on `at` (screen pixels), 42 DIPs with the icon at 30 (`DragStart`).
+    pub fn show_ghost(&mut self, comp: &WinComp, device: &GraphicsDevice, item: &crate::state::DockItem, at: windows::Win32::Foundation::POINT) -> WinResult<()> {
+        if self.ghost.is_none() {
+            self.ghost = Some(Surface::new(comp, "One TaskBar \u{b7} drag", true, false)?);
+        }
+        let scale = self.apps.scale();
+        let size = (42.0 * scale + 0.5) as i32;
+        let (factory, generation) = (device.d2d_factory(), device.generation());
+        let Self { ghost, geom_cache, paint_cache, icons, .. } = self;
+        let Some(ghost) = ghost.as_mut() else { return Ok(()) };
+        ghost.place(comp, at.x - size / 2, at.y - size / 2, size, size)?;
+        let pixels = (30.0 * 1.08 * scale + 0.5) as u32;
+        ghost.draw(comp, |ctx| {
+            // SAFETY: valid device context scaled to DIPs by `Surface::draw`.
+            unsafe { ctx.Clear(Some(&to_d2d_color(Color::from_rgba8(0, 0, 0, 0)))) };
+            let dc = DrawCtx { ctx, factory, geom_cache, paint_cache, generation };
+            if let Some(bitmap) = icons.bitmap(&dc, item, pixels) {
+                let place = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F { left: 6.0, top: 6.0, right: 36.0, bottom: 36.0 };
+                // SAFETY: draw on the live context.
+                unsafe { ctx.DrawBitmap(&bitmap, Some(&place), 0.94, windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) };
+            }
+        })?;
+        ghost.show(comp)
+    }
+
+    /// Moves the ghost to stay centred on `at`.
+    pub fn move_ghost(&mut self, comp: &WinComp, at: windows::Win32::Foundation::POINT) -> WinResult<()> {
+        let scale = self.apps.scale();
+        let size = (42.0 * scale + 0.5) as i32;
+        match self.ghost.as_mut() {
+            Some(ghost) => ghost.place(comp, at.x - size / 2, at.y - size / 2, size, size),
+            None => Ok(()),
+        }
+    }
+
+    pub fn hide_ghost(&mut self) {
+        if let Some(ghost) = self.ghost.as_mut() {
+            ghost.hide();
+        }
     }
 
     /// Routes a piece's window messages (pointer input) to `handler`.

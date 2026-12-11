@@ -158,6 +158,9 @@ pub fn run(args: &[String]) -> i32 {
     let mut nudge: Option<(u64, i32, Instant)> = None;
     let mut nudge_seen = false;
     let mut still: Option<u64> = None;
+    // Fourth part: drag the first app past the third and drop it; the row must come back reordered.
+    let mut dragged = false;
+    let mut reordered: Option<Vec<String>> = None;
     let mut actions = Vec::new();
     let (mut frames, mut wakes) = (0u32, 0u32);
     let until = Instant::now() + Duration::from_secs(seconds);
@@ -190,7 +193,26 @@ pub fn run(args: &[String]) -> i32 {
             nudge = Some((dock.repaints(), volume, Instant::now()));
             audio.send(AudioCommand::SetVolume(nudged as u8));
         }
+        if self_test && nudge_seen && !dragged && started.elapsed() > Duration::from_millis(2600) {
+            dragged = true;
+            let (x0, x2) = (dock.layout().item_x(0) + 23.0, dock.layout().item_x(2) + 33.0);
+            let px = |dip: f32| (dip * scale) as i32;
+            let y = px(20.0);
+            dock.inject(Piece::Apps, WM_MOUSEMOVE, px(x0), y);
+            dock.inject(Piece::Apps, WM_LBUTTONDOWN, px(x0), y);
+            dock.inject(Piece::Apps, WM_MOUSEMOVE, px((x0 + x2) / 2.0), y);
+            dock.inject(Piece::Apps, WM_MOUSEMOVE, px(x2), y);
+            dock.inject(Piece::Apps, WM_LBUTTONUP, px(x2), y);
+        }
         let animating = dock.frame(&mut comp, &device);
+        for change in dock.take_reorders() {
+            println!("reorder: {} pinned={:?} -> {:?}", change.key, change.pinned, change.order);
+            // The owner's part: save, then give the dock its new row.
+            let mut row = sample_items();
+            row.sort_by_key(|i| change.order.iter().position(|k| *k == i.key).unwrap_or(usize::MAX));
+            let _ = dock.set_items(&mut comp, &device, row);
+            reordered = Some(change.order);
+        }
         if let Some((before, volume, at)) = nudge
             && before != u64::MAX
             && (dock.repaints() > before || at.elapsed() > Duration::from_secs(1))
@@ -212,7 +234,7 @@ pub fn run(args: &[String]) -> i32 {
         wakes += 1;
         let left = until.saturating_duration_since(Instant::now());
         let mut wait = dock.next_wake().map_or(left, |w| w.min(left));
-        if self_test && (wiggle.is_none() || nudge.is_none()) {
+        if self_test && (wiggle.is_none() || nudge.is_none() || !dragged) {
             // The test wakes itself to post its moves; the dock alone would sleep on.
             wait = wait.min(Duration::from_millis(100));
         }
@@ -226,7 +248,10 @@ pub fn run(args: &[String]) -> i32 {
     if self_test {
         let expected = [DockAction::Click(ItemHit::App(0)), DockAction::StatusClick(StatusHit::Clock)];
         println!("repaints from 50 moves inside one app: {still:?}");
-        let ok = expected.iter().all(|e| actions.contains(e)) && still == Some(0) && nudge_seen;
+        let explorer = r"c:\windows\explorer.exe";
+        let drag_ok = reordered.as_ref().is_some_and(|o| o.len() == 6 && o[2] == explorer);
+        println!("drag reorder: {}", if drag_ok { "ok" } else { "missing" });
+        let ok = expected.iter().all(|e| actions.contains(e)) && still == Some(0) && nudge_seen && drag_ok;
         println!("self-test: {}", if ok { "PASS" } else { "FAIL" });
         return if ok { 0 } else { 1 };
     }
