@@ -421,19 +421,9 @@ impl Quick {
             self.requests.push(QuickRequest::Page(page));
             return;
         }
-        let target = match key {
-            "windows" => "ms-settings:",
-            "capture" => "ms-screenclip:",
-            "manager" => "taskmgr.exe",
-            "night-light" => "ms-settings:nightlight",
-            "dnd" => "ms-settings:notifications",
-            "efficiency" => "ms-settings:powersleep",
-            "startup" => "ms-settings:startupapps",
-            "timer" | "stopwatch" => "ms-clock:",
-            _ => {
-                tracing::debug!(key, "quick shortcut not native yet");
-                return;
-            }
+        let Some(target) = shortcut_target(key) else {
+            tracing::debug!(key, "quick shortcut not native yet");
+            return;
         };
         open(target);
         self.close = true;
@@ -1095,6 +1085,21 @@ fn next_second() -> Instant {
     // SAFETY: reads the local time.
     let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
     Instant::now() + Duration::from_millis(1010 - u64::from(now.wMilliseconds))
+}
+
+/// What a shortcut key opens (a settings page, a tool, an app), `None` for keys that are not shortcuts.
+pub fn shortcut_target(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "windows" => "ms-settings:",
+        "capture" => "ms-screenclip:",
+        "manager" => "taskmgr.exe",
+        "night-light" => "ms-settings:nightlight",
+        "dnd" => "ms-settings:notifications",
+        "efficiency" => "ms-settings:powersleep",
+        "startup" => "ms-settings:startupapps",
+        "timer" | "stopwatch" => "ms-clock:",
+        _ => return None,
+    })
 }
 
 #[cfg(test)]

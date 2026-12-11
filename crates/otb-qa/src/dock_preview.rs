@@ -1033,12 +1033,23 @@ mod release_table {
         if !only.is_empty() {
             all.retain(|(name, _)| only.split(',').any(|o| o == *name));
         }
-        all
+        // `OTB_QA_REPEAT=n`: the list n times over (a second round shows what a first one left for good).
+        let rounds = std::env::var("OTB_QA_REPEAT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1).max(1);
+        all.iter().cycle().take(all.len() * rounds).copied().collect()
     }
 
     fn every() -> Vec<(&'static str, Make)> {
         use otb_launcher::PanelStyle::{Appear, Launcher, Rise};
         vec![
+            ("full-screen media", |c| {
+                entry(c, "fullscreen", 0.0, Appear, otb_launcher::fullscreen::Fullscreen::new(otb_launcher::fullscreen::FullscreenServices::default()), |f| {
+                    // SAFETY: plain monitor query.
+                    let primary = unsafe { windows::Win32::Graphics::Gdi::MonitorFromPoint(windows::Win32::Foundation::POINT::default(), windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY) };
+                    f.prepare(primary);
+                    // The sample track; `OTB_QA_FOLDED` shows the folded screen with the board.
+                    f.probe(std::env::var_os("OTB_QA_FOLDED").is_some());
+                })
+            }),
             ("widget gallery", |c| entry(c, "gallery", otb_launcher::gallery::RADIUS, Launcher, otb_launcher::gallery::Gallery::new(), |g| g.prepare(1, 0, None))),
             ("calendar", |c| entry(c, "calendar", 30.0, Rise, otb_launcher::Calendar::default(), |_| {})),
             ("quick settings", |c| entry(c, "quick", otb_launcher::quick::RADIUS, Appear, otb_launcher::Quick::new(store(), otb_launcher::QuickServices::default()), |_| {})),

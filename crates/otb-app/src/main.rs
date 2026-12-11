@@ -201,6 +201,9 @@ enum PanelIntent {
     Search(String),
     /// The calendar beside this window.
     Calendar(isize),
+    /// The full-screen media sheet on the pointer's monitor (the settings' "전체화면 미디어").
+    #[allow(dead_code)]
+    Fullscreen,
 }
 
 /// Windows' own "animation effects" (`SPI_GETCLIENTAREAANIMATION`); motion runs only with them.
@@ -468,6 +471,8 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     let (mut widget_media, mut widget_wifi) = widget_feeds(&widgets);
     // The widget gallery (`WidgetGallery`), from a widget's "위젯 추가": made on first use, released after it hides.
     let mut gallery: Option<otb_launcher::Panel<otb_launcher::gallery::Gallery>> = None;
+    // The full-screen media sheet (`FullscreenMedia`): made on first use, everything large let go as it hides.
+    let mut fullscreen: Option<otb_launcher::Panel<otb_launcher::fullscreen::Fullscreen>> = None;
     // The power menus act only in the real app (not under an isolated data folder).
     if std::env::var_os("ONETASKBAR_DATA_FOLDER").is_none() {
         otb_launcher::system_actions::allow();
@@ -1009,6 +1014,16 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             panel.frame(&mut comp, &device);
             animating |= panel.animating();
         }
+        if let Some(panel) = &mut fullscreen {
+            panel.frame(&mut comp, &device);
+            animating |= panel.animating();
+            for request in panel.content.take_requests() {
+                match request {
+                    otb_launcher::fullscreen::FullscreenRequest::Sound => intents_early.push(PanelIntent::Page(otb_launcher::detail::Page::Sound)),
+                    otb_launcher::fullscreen::FullscreenRequest::Search => intents_early.push(PanelIntent::Search(String::new())),
+                }
+            }
+        }
         if let Some(panel) = &mut gallery {
             panel.frame(&mut comp, &device);
             animating |= panel.animating();
@@ -1160,6 +1175,29 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                         panel.hide_now();
                     }
                 }
+                PanelIntent::Fullscreen => {
+                    if fullscreen.is_none() {
+                        let services = otb_launcher::fullscreen::FullscreenServices { media: quick_services.media.clone(), audio: quick_services.audio.clone(), dnd: quick_services.dnd.clone() };
+                        fullscreen = otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} 전체화면 미디어", 0.0, otb_launcher::PanelStyle::Appear, otb_launcher::fullscreen::Fullscreen::new(services))
+                            .inspect_err(|e| tracing::warn!(%e, "full-screen media"))
+                            .ok();
+                    }
+                    if let Some(panel) = &mut fullscreen {
+                        let mut cursor = windows::Win32::Foundation::POINT::default();
+                        // SAFETY: plain cursor and monitor queries.
+                        let under = unsafe {
+                            let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut cursor);
+                            windows::Win32::Graphics::Gdi::MonitorFromPoint(cursor, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY)
+                        };
+                        if !panel.visible() {
+                            panel.content.prepare(under);
+                        }
+                        panel.set_look(style, motion);
+                        if let Err(e) = panel.toggle(&mut comp, &device, otb_launcher::DockSide { monitor: under, ..dock_side(&settings) }) {
+                            tracing::warn!(%e, "full-screen media not shown");
+                        }
+                    }
+                }
                 PanelIntent::Overview => {
                     if overview.is_none() {
                         overview = otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} 데스크톱 전환", 0.0, otb_launcher::PanelStyle::Appear, otb_launcher::overview::Overview::new())
@@ -1294,7 +1332,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             pacer.wait_frame();
             continue;
         }
-        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(start_panel.as_ref().and_then(|p| p.next_wake())).chain(search_panel.as_ref().and_then(|p| p.next_wake())).chain(drawer.as_ref().and_then(|p| p.next_wake())).chain(detail.as_ref().and_then(|p| p.next_wake())).chain(overview.as_ref().and_then(|p| p.next_wake())).chain(gallery.as_ref().and_then(|p| p.next_wake())).chain(switcher.as_ref().and_then(|p| p.next_wake())).chain(banners.as_ref().and_then(|b| b.next_wake())).chain(buds_popup.as_ref().and_then(|p| p.next_wake())).chain(hud.as_ref().and_then(|h| h.next_wake())).chain(now_bar.as_ref().and_then(|b| b.next_wake())).chain(chips.as_ref().and_then(|c| c.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
+        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(start_panel.as_ref().and_then(|p| p.next_wake())).chain(search_panel.as_ref().and_then(|p| p.next_wake())).chain(drawer.as_ref().and_then(|p| p.next_wake())).chain(detail.as_ref().and_then(|p| p.next_wake())).chain(overview.as_ref().and_then(|p| p.next_wake())).chain(gallery.as_ref().and_then(|p| p.next_wake())).chain(fullscreen.as_ref().and_then(|p| p.next_wake())).chain(switcher.as_ref().and_then(|p| p.next_wake())).chain(banners.as_ref().and_then(|b| b.next_wake())).chain(buds_popup.as_ref().and_then(|p| p.next_wake())).chain(hud.as_ref().and_then(|h| h.next_wake())).chain(now_bar.as_ref().and_then(|b| b.next_wake())).chain(chips.as_ref().and_then(|c| c.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
         let mut wait = next.map_or(INFINITE, |w| w.min(Duration::from_secs(3600)).as_millis() as u32);
         if tray_pending.is_some() {
             // Waiting for the revealed taskbar's rescan.
@@ -1330,6 +1368,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     drop(detail);
     drop(overview);
     drop(gallery);
+    drop(fullscreen);
     drop(switcher);
     drop(banners);
     drop(buds_popup);

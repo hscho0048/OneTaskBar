@@ -205,10 +205,11 @@ pub fn current_position(media: &MediaState) -> f64 {
 
 pub struct MediaCard {
     ids: MediaIds,
-    /// The cover on the current device: (the picture it came from, the bitmap, its palette).
-    cover: Option<(usize, ID2D1Bitmap, Palette)>,
+    /// The cover on the current device: (the picture it came from, held so no other picture can take its address, the
+    /// bitmap, its palette).
+    cover: Option<(otb_winrt::media_cover::CoverImage, ID2D1Bitmap, Palette)>,
     /// A picture whose bitmap could not be made: not tried again until the device changes.
-    failed: Option<usize>,
+    failed: Option<otb_winrt::media_cover::CoverImage>,
     palette: Palette,
     wave_strength: f64,
     wave_from: f64,
@@ -331,16 +332,22 @@ impl MediaCard {
 
     /// The cover of `media` on this context (made once per picture) and its palette.
     fn take_cover(&mut self, ctx: &ID2D1DeviceContext, media: &MediaState) {
-        let key = media.cover.as_ref().map_or(0, |c| std::sync::Arc::as_ptr(&c.0) as usize);
-        if self.cover.as_ref().map_or(0, |c| c.0) == key || self.failed == Some(key) {
+        let key = media.cover.as_ref();
+        if self.cover.as_ref().map(|c| &c.0) == key || (key.is_some() && self.failed.as_ref() == key) {
             return;
         }
         self.cover = media.cover.as_ref().and_then(|c| {
             let bitmap = bitmap_of(ctx, &c.0)?;
-            Some((key, bitmap, Palette::read(&c.0)))
+            Some((c.clone(), bitmap, Palette::read(&c.0)))
         });
-        self.failed = (key != 0 && self.cover.is_none()).then_some(key);
+        self.failed = if self.cover.is_none() { key.cloned() } else { None };
         self.palette = self.cover.as_ref().map_or_else(Palette::neutral, |c| c.2);
+    }
+
+    /// The cover of `media` as a bitmap on this device (made once per track), for drawing it elsewhere.
+    pub fn cover_bitmap(&mut self, ctx: &ID2D1DeviceContext, media: &MediaState) -> Option<ID2D1Bitmap> {
+        self.take_cover(ctx, media);
+        self.cover.as_ref().map(|c| c.1.clone())
     }
 
     /// `ArtworkPalette.PlayerSurface`: the cover filling the shape under a tone made from it (176 to 196 alpha).

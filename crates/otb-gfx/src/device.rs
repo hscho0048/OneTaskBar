@@ -249,6 +249,9 @@ impl GraphicsDevice {
     pub fn trim(&self) {
         // SAFETY: immediate context and DXGI trim are valid on the live device.
         unsafe {
+            // Direct2D keeps the intermediate textures of the layers it drew (a full-screen sheet's are 20 MB each)
+            // until it is told to let them go.
+            self.d2d_device.ClearResources(0);
             if let Ok(ctx) = self.d3d_device.GetImmediateContext() {
                 ctx.ClearState();
                 ctx.Flush();

@@ -321,7 +321,7 @@ fn covered(widget: HWND) -> bool {
 }
 
 /// The PC's battery as the gauges show it (none without one).
-fn pc_level() -> Option<crate::tiles_clock::Level> {
+pub fn pc_level() -> Option<crate::tiles_clock::Level> {
     let mut power = windows::Win32::System::Power::SYSTEM_POWER_STATUS::default();
     // SAFETY: a plain power status read.
     let read = unsafe { windows::Win32::System::Power::GetSystemPowerStatus(&mut power) }.is_ok();

@@ -41,6 +41,15 @@ pub fn desktop_view() -> Option<HWND> {
     found
 }
 
+/// A bitmap from premultiplied BGRA pixels on `ctx` (a sheet's wallpaper).
+pub fn bitmap_on(ctx: &ID2D1DeviceContext, pixels: &[u8], width: u32, height: u32) -> WinResult<windows::Win32::Graphics::Direct2D::ID2D1Bitmap> {
+    use windows::Win32::Graphics::Direct2D::D2D1_BITMAP_PROPERTIES;
+    let props = D2D1_BITMAP_PROPERTIES { pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0 };
+    let target: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget = ctx;
+    // SAFETY: the pixels hold height rows of width x 4 bytes.
+    unsafe { target.CreateBitmap(windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U { width, height }, Some(pixels.as_ptr().cast()), width * 4, &props) }
+}
+
 /// A widget's drawing: the DIB the layered window takes and the render target bound to it.
 pub struct Canvas {
     memory: HDC,

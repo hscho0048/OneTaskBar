@@ -1103,6 +1103,11 @@ impl Painter<'_, '_> {
     }
 
     /// At `opacity` (an unavailable toggle, the dimmed edit body).
+    /// `body` drawn in its own units, scaled by `k` from (`dx`, `dy`), at `opacity` (the full-screen player).
+    pub fn zoomed(&mut self, dx: f32, dy: f32, k: f32, opacity: f32, body: impl FnOnce(&mut Self) -> WinResult<()>) -> WinResult<()> {
+        self.layer(Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: dx, M32: dy }, opacity, body)
+    }
+
     pub fn faded(&mut self, opacity: f32, body: impl FnOnce(&mut Self) -> WinResult<()>) -> WinResult<()> {
         if opacity >= 1.0 {
             return body(self);
