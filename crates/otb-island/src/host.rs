@@ -92,6 +92,9 @@ pub struct Island {
     hidden: [Option<(i64, i64)>; 2],
     /// While a running activity shows: when its time changes next.
     tick_at: Option<Instant>,
+    /// The notice on the island, and those pressed open for the owner to bring forward.
+    notice: Option<otb_winrt::notification_feed::NotificationItem>,
+    opened: Vec<otb_winrt::notification_feed::NotificationItem>,
 }
 
 /// What a place on the card does.
@@ -167,6 +170,8 @@ impl Island {
             found: otb_activity::watch::Found::default(),
             hidden: [None; 2],
             tick_at: None,
+            notice: None,
+            opened: Vec::new(),
         };
         let wake = Arc::clone(&waker);
         island.watcher = otb_activity::watch::ActivityWatcher::start(Arc::new(move || wake()));
@@ -221,11 +226,54 @@ impl Island {
         self.wake();
     }
 
+    /// A new Windows notification in place of its popup for 7 s (`ShowNotice`); false while the island cannot take
+    /// it (hidden, or its card open).
+    pub fn show_notice(&mut self, item: otb_winrt::notification_feed::NotificationItem) -> bool {
+        if !self.surface.visible() || !self.state.show_notice(Instant::now()) {
+            return false;
+        }
+        self.notice = Some(item);
+        self.wake();
+        true
+    }
+
+    /// The window's DPI scale (for the owner's band).
+    pub fn scale(&self) -> f32 {
+        self.surface.scale()
+    }
+
+    /// The pointer over `shape` (host DIPs) now.
+    fn pointer_on(&self, shape: Rect) -> bool {
+        let mut at = windows::Win32::Foundation::POINT::default();
+        let mut window = windows::Win32::Foundation::RECT::default();
+        // SAFETY: plain cursor and window reads.
+        let ok = unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut at).is_ok() && windows::Win32::UI::WindowsAndMessaging::GetWindowRect(self.surface.hwnd(), &mut window).is_ok() };
+        let s = self.surface.scale();
+        let (x, y) = ((at.x - window.left) as f32 / s + self.placed.left, (at.y - window.top) as f32 / s);
+        ok && x >= shape.left && x < shape.right && y >= shape.top && y < shape.bottom
+    }
+
+    /// Notices pressed open: the owner brings their senders forward.
+    pub fn take_opened(&mut self) -> Vec<otb_winrt::notification_feed::NotificationItem> {
+        std::mem::take(&mut self.opened)
+    }
+
     /// A press at `at` (host DIPs) (`Press`): a compact pill opens its card, a neighbour comes into the pill, the
     /// card's keys act on the session, anywhere else on the card folds it.
     pub fn press(&mut self, at: Point, now: Instant) {
         let inside = |r: Rect| at.x >= r.left && at.x < r.right && at.y >= r.top && at.y < r.bottom;
         match self.state.content.kind {
+            Kind::Notice => {
+                // The chevron at the top right folds it; anywhere else opens the sender.
+                let to = self.state.to;
+                let fold = at.x >= to.right - 40.0 && at.y < to.top + 28.0;
+                let item = self.notice.take();
+                self.state.present(self.state.resting(), None, now);
+                self.state.set_live(self.state.sources(), now);
+                if !fold && let Some(item) = item {
+                    self.opened.push(item);
+                }
+            }
             Kind::Compact => {
                 if let Some(i) = (0..self.state.neighbours.len()).find(|i| inside(satellite(self.state.to, *i, 1.0))) {
                     self.state.press_neighbour(i, now);
@@ -438,7 +486,9 @@ impl Island {
         self.read_signals(now);
         self.follow_card();
         if self.state.deadline().is_some_and(|at| now >= at) {
-            self.state.expire(now, false);
+            // The pointer on a notice keeps it.
+            let on = self.pointer_on(self.state.to);
+            self.state.expire(now, on);
             self.last_frame.get_or_insert(now);
         }
         let mut repaint = false;
@@ -510,7 +560,7 @@ impl Island {
         let elapsed = self.started.elapsed().as_secs_f64();
         let activities = self.activities();
         let (state, media) = (&self.state, &self.media);
-        let Self { surface, geom_cache, paint_cache, glyphs, formats, cover, spots, .. } = self;
+        let Self { surface, geom_cache, paint_cache, glyphs, formats, cover, spots, notice, .. } = self;
         let formats = formats.get_or_insert_with(|| TextFormatCache::new(write));
         let mut text = Text { write, formats };
         spots.clear();
@@ -528,7 +578,7 @@ impl Island {
                 *cover = media.cover.as_ref().and_then(|c| cover_bitmap(ctx, &c.0)).map(|b| (key, b));
             }
             let mut dc = DrawCtx { ctx, factory, geom_cache, paint_cache, generation };
-            let mut kit = Kit { glyphs, text: &mut text, cover: cover.as_ref().map(|c| &c.1), spots, activities: &activities };
+            let mut kit = Kit { glyphs, text: &mut text, cover: cover.as_ref().map(|c| &c.1), spots, activities: &activities, notice: notice.as_ref() };
             // ponytail: a failed draw keeps the last picture; the next change paints again.
             let _ = draw(&mut dc, &mut kit, state, media, scale, elapsed);
         })?;
@@ -589,6 +639,7 @@ struct Kit<'a, 'b> {
     cover: Option<&'a windows::Win32::Graphics::Direct2D::ID2D1Bitmap>,
     spots: &'a mut Vec<(Rect, Spot)>,
     activities: &'a [ActivityItem],
+    notice: Option<&'a otb_winrt::notification_feed::NotificationItem>,
 }
 
 /// DirectWrite for the island's words.
@@ -628,6 +679,7 @@ fn draw(dc: &mut DrawCtx<'_>, kit: &mut Kit<'_, '_>, state: &IslandState, media:
         Kind::Compact if content.source == Source::Media => draw_media_pill(dc, kit, box_, media, elapsed),
         Kind::Volume | Kind::Charge => draw_level(dc, kit.glyphs, kit.text, box_, &content, state.level_shown, elapsed),
         Kind::Card if content.source == Source::Media => draw_media_card(dc, kit, box_, media, elapsed),
+        Kind::Notice => draw_notice(dc, kit, box_),
         Kind::Compact => draw_activity_pill(dc, kit, box_, content.source),
         Kind::Card => draw_activity_card(dc, kit, box_, content.source),
         _ => Ok(()),
@@ -922,6 +974,32 @@ fn draw_activity_card(dc: &mut DrawCtx<'_>, kit: &mut Kit<'_, '_>, shape: Rect, 
         *r = Rect::from_ltrb(x0 + (r.left - x0) * k, y0 + (r.top - y0) * k, x0 + (r.right - x0) * k, y0 + (r.bottom - y0) * k);
     }
     out
+}
+
+/// A notification on the island (`DrawNotice`): the fold chevron at the top right, then the app, the title and up
+/// to two lines of text. ponytail: the app's logo (36) comes with the notification centre's icons.
+fn draw_notice(dc: &mut DrawCtx<'_>, kit: &mut Kit<'_, '_>, card: Rect) -> WinResult<()> {
+    let Some(item) = kit.notice else { return Ok(()) };
+    glyph(dc, kit.glyphs, "M5,9 L12,16 19,9", Point::new(card.right - 26.0, card.top + 14.0), 14.0, Color::WHITE, false)?;
+    let middle = card.top + 28.0 + (card.bottom - card.top - 28.0) / 2.0;
+    let (x, right, top) = (card.left + 16.0, card.right - 16.0, middle - 38.0);
+    let app = kit.text.formats.message(kit.text.write, 11.0, 400, TextAlign::Leading, false)?;
+    draw_text(dc.ctx, dc.paint_cache, dc.generation, &item.app_name, &app, Rect::from_ltrb(x, top, right, top + 16.0), Color::new(1.0, 1.0, 1.0, 0.8))?;
+    let title = kit.text.formats.message(kit.text.write, 14.0, 600, TextAlign::Leading, false)?;
+    draw_text(dc.ctx, dc.paint_cache, dc.generation, &item.title, &title, Rect::from_ltrb(x, top + 19.0, right, top + 39.0), Color::WHITE)?;
+    // Up to two lines (36 high), wrapped on this layout alone (the cached format stays single-line).
+    let body = kit.text.formats.message(kit.text.write, 12.0, 400, TextAlign::Leading, true)?;
+    let wide: Vec<u16> = item.body.encode_utf16().collect();
+    let brush = dc.paint_cache.brush(dc.ctx, dc.generation, Color::new(1.0, 1.0, 1.0, 0.9))?;
+    // SAFETY: a DirectWrite layout over a local buffer, drawn clipped to its two lines on the live context.
+    unsafe {
+        let layout = kit.text.write.CreateTextLayout(&wide, &body, right - x, 36.0)?;
+        layout.SetWordWrapping(windows::Win32::Graphics::DirectWrite::DWRITE_WORD_WRAPPING_WRAP)?;
+        dc.ctx.PushAxisAlignedClip(&rect(Rect::from_ltrb(x, top + 42.0, right, top + 78.0)), windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED);
+        dc.ctx.DrawTextLayout(windows_numerics::Vector2 { X: x, Y: top + 42.0 }, &layout, &brush, windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE);
+        dc.ctx.PopAxisAlignedClip();
+    }
+    Ok(())
 }
 
 /// The Clock app (`clock_app::Open`).

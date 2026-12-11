@@ -361,6 +361,11 @@ impl<B: NotificationBackend> NotificationFeedService<B> {
         self.bus.subscribe()
     }
 
+    /// A subscription whose new states also call `waker` (a window's loop asleep in its message wait).
+    pub fn subscribe_with_wake(&self, waker: crate::Waker) -> Subscription<NotificationState, NotificationCommand, NotificationWorkerDriver<B>> {
+        self.bus.subscribe_with_wake(Some(waker))
+    }
+
     pub fn send(&self, cmd: NotificationCommand) -> bool {
         self.bus.send(cmd)
     }

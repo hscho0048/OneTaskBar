@@ -161,7 +161,7 @@ pub fn run(args: &[String]) -> i32 {
     } else {
         None
     };
-    let mut island = if args.iter().any(|a| a == "--island" || a == "--island-card" || a == "--island-record") {
+    let mut island = if args.iter().any(|a| a == "--island" || a == "--island-card" || a == "--island-record" || a == "--island-notice") {
         let services = otb_island::host::IslandServices { audio: Some(Arc::clone(&audio)), media: Some(Arc::new(otb_winrt::media_session::MediaSessionService::new_winrt())) };
         let mut island = otb_island::host::Island::new(&comp, monitor, &services, true).ok();
         if let Some(island) = &mut island
@@ -176,6 +176,8 @@ pub fn run(args: &[String]) -> i32 {
     let mut island_step = 0u8;
     // `--island-card`: a sample track, its pill pressed open into the card at 2 s, folded at 4.5 s.
     let card = args.iter().any(|a| a == "--island-card");
+    // `--island-notice`: a sample Windows notification on the island at 1 s.
+    let notice = args.iter().any(|a| a == "--island-notice");
     // Paints at 7 s, when the island has come to rest: none may follow.
     let mut island_rest = 0u64;
     let mut island_resizes = 0u64;
@@ -311,6 +313,20 @@ pub fn run(args: &[String]) -> i32 {
                 let head = island.state.to;
                 island.press(otb_core::Point::new(head.left + 20.0, head.top + 20.0), Instant::now());
                 println!("island after a press on the card's head: {:?}", island.state.content.kind);
+            }
+            island.frame(&mut comp, &device);
+        } else if let Some(island) = &mut island
+            && notice
+        {
+            if island_step == 0 && started.elapsed() >= Duration::from_secs(1) {
+                island_step = 3;
+                let shown = island.show_notice(otb_winrt::notification_feed::NotificationItem {
+                    app_name: "Messages".into(),
+                    title: "Sample notice".into(),
+                    body: "A Windows notification shown on the island in place of its popup, for seven seconds.".into(),
+                    ..Default::default()
+                });
+                println!("island notice shown: {shown}");
             }
             island.frame(&mut comp, &device);
         } else if let Some(island) = &mut island {

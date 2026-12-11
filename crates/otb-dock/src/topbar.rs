@@ -559,9 +559,13 @@ pub struct TopBand {
 
 impl TopBand {
     pub fn reserve(bar: &TopBar, lease: &std::path::Path) -> Option<Self> {
+        Self::reserve_window(bar.right.hwnd(), bar.monitor, bar.right.scale(), lease)
+    }
+
+    /// The band for another top-edge window (the island's, `Island::Band`) on `monitor` at `scale`.
+    pub fn reserve_window(window: HWND, monitor: HMONITOR, scale: f32, lease: &std::path::Path) -> Option<Self> {
         use otb_guard::{AppBarLeaseEntry, GuardLeaseRegistry, LeaseStore, query_process_info};
         use windows::Win32::UI::Shell::{ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_SETPOS, APPBARDATA, SHAppBarMessage};
-        let window = bar.right.hwnd();
         let store = LeaseStore::new(lease);
         let me = std::process::id();
         let mut registry = store.load().ok().flatten().unwrap_or_else(|| GuardLeaseRegistry {
@@ -578,8 +582,8 @@ impl TopBand {
         }
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         // SAFETY: an initialised info block.
-        let _ = unsafe { GetMonitorInfoW(bar.monitor, &mut info) };
-        let band = (BAND * bar.right.scale() + 0.5) as i32;
+        let _ = unsafe { GetMonitorInfoW(monitor, &mut info) };
+        let band = (BAND * scale + 0.5) as i32;
         let mut data = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: window, uCallbackMessage: windows::Win32::UI::WindowsAndMessaging::WM_APP + 151, ..Default::default() };
         // SAFETY: registers this bar's own window as an appbar and reserves the band; removed in `Drop`.
         unsafe {

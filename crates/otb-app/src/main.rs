@@ -285,6 +285,17 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     } else {
         None
     };
+    // New Windows notifications go to the island in place of their popups (`ShowNotice`); the ones there at start
+    // are not new. Reading needs the user's earlier consent; this never asks for it.
+    let notices = island.as_ref().map(|_| Arc::new(otb_winrt::notification_feed::NotificationFeedService::new_winrt()));
+    let notice_sub = notices.as_ref().map(|service| {
+        let target = island.as_ref().map_or(0, |i| i.hwnd().0 as isize);
+        service.subscribe_with_wake(Arc::new(move || {
+            // SAFETY: a stale window only makes the post fail.
+            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(windows::Win32::Foundation::HWND(target as *mut _)), windows::Win32::UI::WindowsAndMessaging::WM_NULL, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0)) };
+        }))
+    });
+    let mut notices_seen: Option<std::collections::HashSet<u32>> = None;
     // The top status bar on the main dock's monitor (`TopStatusBar`, or Dex).
     let mut top_bar = if settings.top_bar {
         let services = DockServices { audio: Some(Arc::new(AudioService::new_win32())), wifi: Some(Arc::new(WifiService::new_win32())) };
@@ -310,6 +321,11 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     // Replace mode with the top bar: its band is reserved (lease first), so windows keep clear of it.
     let top_band = match (&replace, &top_bar) {
         (Some(lease), Some(bar)) => otb_dock::topbar::TopBand::reserve(bar, lease),
+        _ => None,
+    };
+    // Replace mode with the island and no top bar: the island holds the band (`Island::holdsBand`).
+    let island_band = match (&replace, &island, &top_bar) {
+        (Some(lease), Some(island), None) => otb_dock::topbar::TopBand::reserve_window(island.hwnd(), primary, island.scale(), lease),
         _ => None,
     };
     let mut takeover = replace.map(|lease| otb_dock::takeover::Takeover::new(lease, live_tray));
@@ -493,8 +509,26 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             reorders.extend(other.take_reorders());
         }
         if let Some(island) = &mut island {
+            if let Some(latest) = notice_sub.as_ref().and_then(|s| s.receiver().try_iter().last()) {
+                let ids: std::collections::HashSet<u32> = latest.items.iter().map(|i| i.id).collect();
+                if let Some(seen) = &notices_seen {
+                    for item in latest.items.iter().filter(|i| !seen.contains(&i.id)) {
+                        island.show_notice(item.clone());
+                    }
+                }
+                notices_seen = Some(ids);
+            }
             island.frame(&mut comp, &device);
             animating |= island.animating();
+            for opened in island.take_opened() {
+                // The sender comes forward (`popups->open`). ponytail: the toast's own launch arguments come with the
+                // notification centre.
+                if !opened.app_id.is_empty() {
+                    let target = windows::core::HSTRING::from(format!("shell:AppsFolder\\{}", opened.app_id));
+                    // SAFETY: opens the app with the shell.
+                    unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, windows::core::w!("open"), &target, None, None, windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL) };
+                }
+            }
         }
         if let Some(bar) = &mut top_bar {
             bar.frame(&mut comp, &device);
@@ -541,10 +575,12 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     }
     // The taskbar comes back before the dock goes.
     drop(taskbar_events);
-    // The band first, so the taskbars' restore finds no band left and removes the lease.
+    // The bands first, so the taskbars' restore finds no band left and removes the lease.
     drop(top_band);
+    drop(island_band);
     drop(takeover);
     drop(hook);
+    drop(notice_sub);
     drop(island);
     drop(top_bar);
     drop(others);
