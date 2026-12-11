@@ -1055,9 +1055,10 @@ fn open_clock() {
 
 /// Stops the recording that writes `file` (`StopRecording`): Game Bar's own Win+Alt+R for its captures.
 /// ponytail: ShareX's task and bringing the Snipping Tool or OBS forward are not here yet.
+/// Its key is a toggle: sent only while the file is still being written (checked here and now).
 fn stop_recording(file: &str) {
-    if file.to_lowercase().contains("\\captures\\") {
-        otb_shell::start_key_hook::system_chord_with_alt(u32::from(b'R'));
+    if !otb_activity::watch::stop_game_bar_recording(file, || otb_shell::start_key_hook::system_chord_with_alt(u32::from(b'R'))) {
+        tracing::info!("no recording to stop any more");
     }
 }
 

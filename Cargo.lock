@@ -352,6 +352,7 @@ dependencies = [
  "otb-theme",
  "otb-widgets",
  "otb-winrt",
+ "tracing",
  "windows",
  "windows-core",
  "windows-numerics",

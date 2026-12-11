@@ -311,10 +311,12 @@ impl ActivityChips {
             }
             STOP => {
                 self.fold();
-                // Game Bar's own captures stop with its Win+Alt+R. ponytail: ShareX, OBS and the Snipping Tool.
-                if item.file.to_lowercase().contains("\\captures\\") {
-                    otb_shell::start_key_hook::system_chord_with_alt(u32::from(b'R'));
+                // Game Bar's own captures stop with its Win+Alt+R, a toggle: sent only while the file is still being
+                // written. ponytail: ShareX, OBS and the Snipping Tool.
+                if !otb_activity::watch::stop_game_bar_recording(&item.file, || otb_shell::start_key_hook::system_chord_with_alt(u32::from(b'R'))) {
+                    tracing::info!("no recording to stop any more");
                 }
+                self.dirty = true;
             }
             _ if id >= CHIPS => self.toggle((id - CHIPS) as usize),
             _ => {}

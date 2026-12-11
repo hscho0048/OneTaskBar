@@ -149,6 +149,27 @@ fn look(path: &Path, dated: bool, deeper: u32, now: i64, newest: &mut Option<(St
 }
 
 /// The newest video still being written in `folders` (`Scan`).
+/// Stops a Game Bar recording with `send` (its Win+Alt+R, which turns recording on as well as off): only when
+/// `file` is a Game Bar capture still being written at this moment, checked here and now; afterwards it watches 2 s
+/// for the file to be let go and only logs if it is not (a second key would start a new recording). True when sent.
+pub fn stop_game_bar_recording(file: &str, send: impl FnOnce()) -> bool {
+    if !file.to_lowercase().contains("\\captures\\") || !held(Path::new(file)) {
+        return false;
+    }
+    send();
+    let path = PathBuf::from(file);
+    let _ = std::thread::Builder::new().name("otb-recording-stop".into()).spawn(move || {
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            if !held(&path) {
+                return;
+            }
+        }
+        tracing::warn!("the recording is still written 2 s after the stop key; not sent again");
+    });
+    true
+}
+
 pub fn scan(folders: &[Folder], now: i64) -> Option<(String, i64)> {
     let mut newest = None;
     for folder in folders {
@@ -278,6 +299,15 @@ fn watching(stop: HANDLE, out: &Mutex<Found>, changed: &(dyn Fn() + Send + Sync)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stop_key_is_sent_only_for_a_capture_still_being_written() {
+        let mut sent = 0;
+        assert!(!stop_game_bar_recording("C:\\Videos\\clip.mp4", || sent += 1), "not a Game Bar capture");
+        let gone = std::env::temp_dir().join("otb-stop-test").join("Captures").join("gone.mp4");
+        assert!(!stop_game_bar_recording(&gone.to_string_lossy(), || sent += 1), "a capture no longer written");
+        assert_eq!(sent, 0, "the toggle is never sent then");
+    }
 
     #[test]
     fn a_timer_counts_down_from_its_start_and_a_stopwatch_up() {
