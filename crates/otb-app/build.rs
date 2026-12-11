@@ -1,4 +1,4 @@
-//! The exe's resources (`native/res/app.rc.in`): the application manifest (per-monitor v2 DPI, Windows 10+, common
+//! The exe's resources (the C++ app's `res/app.rc.in`, in the archive tag): the application manifest (per-monitor v2 DPI, Windows 10+, common
 //! controls 6), the icon and the version block whose product version is "<version> <build code>" (the packaging checks
 //! it). `OTB_BUILD_CODE` sets the build code (default A1A4). Compiled with the Windows SDK's rc.exe (`RC` to name one);
 //! without it the exe builds without resources and says so.
