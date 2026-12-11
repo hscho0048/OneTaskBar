@@ -162,6 +162,8 @@ pub struct DockSettings {
     pub native_alt_tab: bool,
     /// New notifications pop up (`NotificationPopups`).
     pub notification_popups: bool,
+    /// Galaxy Buds connecting pops up its card (`BudsConnectionPopups`).
+    pub buds_popups: bool,
     /// Windows shows its own toasts in replace mode (`NativeNotifications`).
     pub native_notifications: bool,
     /// The sound a new notification plays, when the setting is on.
@@ -271,6 +273,7 @@ impl DockSettings {
             native_task_view: flag("NativeTaskView", false),
             native_alt_tab: flag("NativeAltTab", false),
             notification_popups: flag("NotificationPopups", true),
+            buds_popups: flag("BudsConnectionPopups", true),
             native_notifications: flag("NativeNotifications", false),
             notification_sound: flag("NotificationSoundEnabled", false)
                 .then(|| settings.get("NotificationSoundFile").and_then(Value::as_str).map(str::to_owned))

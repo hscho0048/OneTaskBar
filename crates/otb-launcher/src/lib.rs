@@ -2,6 +2,7 @@
 
 pub mod activity_chips;
 pub mod banners;
+pub mod buds_popup;
 pub mod calendar;
 pub mod detail;
 pub mod drawer;

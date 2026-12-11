@@ -288,6 +288,67 @@ fn low_energy() -> Vec<BluetoothPeer> {
     devices
 }
 
+/// The paired devices connected now (the watcher's starting point).
+pub fn connected_addresses() -> Vec<u64> {
+    let mut found = BTreeMap::new();
+    collect(&mut found, false, 0);
+    found.into_values().filter(|p| p.connected).map(|p| p.address).collect()
+}
+
+/// The name of the device at `address` when it is paired and connected.
+pub fn connected_paired_name(address: u64) -> Option<String> {
+    let mut info = BLUETOOTH_DEVICE_INFO { dwSize: size_of::<BLUETOOTH_DEVICE_INFO>() as u32, Address: BLUETOOTH_ADDRESS { Anonymous: windows::Win32::Devices::Bluetooth::BLUETOOTH_ADDRESS_0 { ullLong: address } }, ..Default::default() };
+    // SAFETY: a device query by address into a sized block.
+    let found = unsafe { BluetoothGetDeviceInfo(None, &mut info) } == ERROR_SUCCESS.0;
+    (found && (info.fAuthenticated.as_bool() || info.fRemembered.as_bool()) && info.fConnected.as_bool()).then(|| wide_text(&info.szName))
+}
+
+/// `DEVPKEY_Bluetooth_Battery` on a device node.
+const BATTERY: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0x104ea319_6ee2_4701_bd47_8ddbf425bbe5), pid: 2 };
+
+/// The battery Windows reports for the connected device called `name` (its BTHENUM / BTHLE nodes, matched by name
+/// as `BudsDeviceData.Battery` does): 0-100, `None` when no node says.
+pub fn device_battery(name: &str) -> Option<u8> {
+    let wanted = plain(name);
+    let flags = CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT;
+    for filter in [windows::core::w!("BTHLE"), windows::core::w!("BTHENUM")] {
+        let mut size = 0u32;
+        // SAFETY: the id list is read into a buffer of the size Windows gave; each id is NUL-terminated in it.
+        unsafe {
+            if CM_Get_Device_ID_List_SizeW(&mut size, filter, flags) != CR_SUCCESS || !(2..=262_144).contains(&size) {
+                continue;
+            }
+            let mut buffer = vec![0u16; size as usize];
+            if CM_Get_Device_ID_ListW(filter, &mut buffer, flags) != CR_SUCCESS {
+                continue;
+            }
+            for id in buffer.split(|&c| c == 0).filter(|id| !id.is_empty()).take(256) {
+                let mut wide: Vec<u16> = id.to_vec();
+                wide.push(0);
+                let mut instance = 0u32;
+                if CM_Locate_DevNodeW(&mut instance, PCWSTR(wide.as_ptr()), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS {
+                    continue;
+                }
+                let mut kind = DEVPROPTYPE::default();
+                let mut value = [0u8; 8];
+                let mut length = value.len() as u32;
+                if CM_Get_DevNode_PropertyW(instance, &BATTERY, &mut kind, Some(value.as_mut_ptr()), &mut length, 0) != CR_SUCCESS || length == 0 {
+                    continue;
+                }
+                let percent = if length >= 4 { i32::from_le_bytes([value[0], value[1], value[2], value[3]]) } else { i32::from(value[0]) };
+                let mut node = node_text(instance, &FRIENDLY_NAME);
+                if node.is_empty() {
+                    node = node_text(instance, &DESCRIPTION);
+                }
+                if (0..=100).contains(&percent) && plain(&node) == wanted {
+                    return Some(percent as u8);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Every radio's handle, each closed after `body`.
 fn each_radio(mut body: impl FnMut(HANDLE)) -> bool {
     let search = BLUETOOTH_FIND_RADIO_PARAMS { dwSize: size_of::<BLUETOOTH_FIND_RADIO_PARAMS>() as u32 };

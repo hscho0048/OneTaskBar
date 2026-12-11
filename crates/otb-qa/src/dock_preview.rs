@@ -298,6 +298,11 @@ pub fn run(args: &[String]) -> i32 {
     // removed in Windows.
     let mut banners = args.iter().any(|a| a == "--banner").then(otb_launcher::banners::Banners::new);
     let mut banner_shown = false;
+    // `--buds`: the Galaxy Buds card at 1 s with a sample connection (the model's picture when Samsung Settings has it).
+    let mut buds = args.iter().any(|a| a == "--buds").then(|| {
+        otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} Galaxy Buds", otb_launcher::buds_popup::RADIUS, otb_launcher::PanelStyle::Rise, otb_launcher::buds_popup::BudsPopup::new()).ok()
+    }).flatten();
+    let mut buds_shown = false;
     let mut quick_rest = 0u64;
     let mut calendar_rest = 0u64;
     // `--topbar`: the top status bar along the top as well.
@@ -540,6 +545,16 @@ pub fn run(args: &[String]) -> i32 {
             let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(dock.hwnd(Piece::Start), &mut start) };
             row.set_line(Some(otb_launcher::now_bar::NowBarDock { monitor, start }), now_bar.as_ref().and_then(|b| b.capsule_right()));
             row.frame(&mut comp, &device);
+        }
+        if let Some(panel) = &mut buds {
+            if !buds_shown && started.elapsed() >= Duration::from_secs(1) {
+                buds_shown = true;
+                let info = otb_launcher::buds_popup::BudsInfo { name: "Galaxy Buds3 Pro".into(), detail: "연결됨 · 배터리 80%".into(), source: None };
+                panel.content.accept(info, true, false);
+                let _ = panel.open(&mut comp, &device, dock_side);
+                println!("buds popup open: {}", panel.visible());
+            }
+            panel.frame(&mut comp, &device);
         }
         if let Some(popups) = &mut banners {
             if !banner_shown && started.elapsed() >= Duration::from_secs(1) {
@@ -851,6 +866,9 @@ pub fn run(args: &[String]) -> i32 {
             wait = wait.min(w);
         }
         if (overview_release && overview_step < 6) || (overview.is_some() && overview_step < 2) {
+            wait = wait.min(Duration::from_millis(50));
+        }
+        if buds.is_some() && !buds_shown {
             wait = wait.min(Duration::from_millis(50));
         }
         if banners.is_some() && !banner_shown {

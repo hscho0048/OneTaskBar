@@ -148,6 +148,15 @@ impl BudsConnectionDebouncer {
         }
     }
 
+    /// The address waiting to settle, once its time has come.
+    pub fn pending_address(&self, now: Instant) -> Option<u64> {
+        self.pending.filter(|(_, due)| now >= *due).map(|(a, _)| a)
+    }
+
+    pub fn clear_pending(&mut self) {
+        self.pending = None;
+    }
+
     pub fn take_ready(
         &mut self,
         now: Instant,
@@ -174,6 +183,191 @@ impl BudsConnectionDebouncer {
             model: buds_model_name(device_name),
             detail,
         })
+    }
+}
+
+/// The watcher (`BudsWatcher`): a hidden top-level window (device-node changes are broadcast only to those) told of
+/// the radio's ACL connections (`GUID_BLUETOOTH_HCI_EVENT`); a Buds device that connects is reported 400 ms later
+/// with its battery, unless do-not-disturb or a full-screen app holds notifications. Events only: nothing is polled.
+pub struct BudsWatcher {
+    window: windows::Win32::Foundation::HWND,
+}
+
+mod watch {
+    use std::cell::RefCell;
+
+    use windows::Win32::Devices::Bluetooth::{BLUETOOTH_FIND_RADIO_PARAMS, BLUETOOTH_RADIO_INFO, BluetoothFindFirstRadio, BluetoothFindRadioClose, BluetoothGetRadioInfo};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DBT_CUSTOMEVENT, DBT_DEVICEQUERYREMOVE, DBT_DEVICEREMOVECOMPLETE, DBT_DEVNODES_CHANGED, DBT_DEVTYP_HANDLE, DEV_BROADCAST_HANDLE, DEV_BROADCAST_HDR, DefWindowProcW,
+        DEVICE_NOTIFY_WINDOW_HANDLE, HDEVNOTIFY, KillTimer, RegisterDeviceNotificationW, SetTimer, UnregisterDeviceNotification, WM_DEVICECHANGE, WM_TIMER,
+    };
+
+    use super::{BudsConnectionDebouncer, BudsConnectionNotice, validate_dev_broadcast_handle_len};
+
+    /// `GUID_BLUETOOTH_HCI_EVENT` (bthdef.h).
+    const HCI_EVENT: windows::core::GUID = windows::core::GUID::from_u128(0xfc240062_1541_49be_b463_84c4dcd7bf7f);
+    const SETTLE: usize = 1;
+
+    /// `BTH_HCI_EVENT_INFO`.
+    #[repr(C)]
+    struct HciEventInfo {
+        address: u64,
+        connection_type: u8,
+        connected: u8,
+    }
+
+    #[derive(Default)]
+    pub(super) struct State {
+        pub radio: Option<HANDLE>,
+        pub notification: Option<HDEVNOTIFY>,
+        pub debounce: BudsConnectionDebouncer,
+        pub ready: Vec<BudsConnectionNotice>,
+    }
+
+    thread_local! {
+        pub(super) static STATE: RefCell<State> = RefCell::new(State::default());
+    }
+
+    /// Registers for the radio's connection events (again after the radio came back).
+    pub(super) fn register(window: HWND) {
+        unregister();
+        // The devices connected now are not news.
+        for peer in crate::bluetooth::connected_addresses() {
+            STATE.with(|s| s.borrow_mut().debounce.on_hci_event(peer, true, std::time::Instant::now() - std::time::Duration::from_secs(3600)));
+        }
+        STATE.with(|s| s.borrow_mut().debounce.clear_pending());
+        let search = BLUETOOTH_FIND_RADIO_PARAMS { dwSize: size_of::<BLUETOOTH_FIND_RADIO_PARAMS>() as u32 };
+        let mut radio = HANDLE::default();
+        // SAFETY: finds the first radio (kept open for the registration, closed in `unregister`).
+        let Ok(find) = (unsafe { BluetoothFindFirstRadio(&search, &mut radio) }) else { return };
+        // SAFETY: closes the find handle only.
+        let _ = unsafe { BluetoothFindRadioClose(find) };
+        let mut filter = DEV_BROADCAST_HANDLE {
+            dbch_size: size_of::<DEV_BROADCAST_HANDLE>() as u32,
+            dbch_devicetype: DBT_DEVTYP_HANDLE.0,
+            dbch_handle: radio,
+            dbch_eventguid: HCI_EVENT,
+            ..Default::default()
+        };
+        // SAFETY: the filter is read during the call; the window outlives the registration.
+        let notification = unsafe { RegisterDeviceNotificationW(HANDLE(window.0), (&mut filter as *mut DEV_BROADCAST_HANDLE).cast(), DEVICE_NOTIFY_WINDOW_HANDLE) }.ok();
+        tracing::debug!(watching = notification.is_some(), "Buds connections");
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            (s.radio, s.notification) = (Some(radio), notification);
+        });
+    }
+
+    pub(super) fn unregister() {
+        let (radio, notification) = STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            (s.radio.take(), s.notification.take())
+        });
+        // SAFETY: ends the registration and closes the radio opened in `register`.
+        unsafe {
+            if let Some(n) = notification {
+                let _ = UnregisterDeviceNotification(n);
+            }
+            if let Some(r) = radio {
+                let _ = CloseHandle(r);
+            }
+        }
+    }
+
+    pub(super) unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        if message == WM_TIMER && w.0 == SETTLE {
+            // SAFETY: the window's own timer.
+            let _ = unsafe { KillTimer(Some(window), SETTLE) };
+            super::report();
+            return LRESULT(0);
+        }
+        if message == WM_DEVICECHANGE {
+            if w.0 == DBT_CUSTOMEVENT as usize && l.0 != 0 {
+                // SAFETY: Windows passes a DEV_BROADCAST_HDR; its size is checked before the handle form is read.
+                let header = unsafe { &*(l.0 as *const DEV_BROADCAST_HANDLE) };
+                let needed = std::mem::offset_of!(DEV_BROADCAST_HANDLE, dbch_data) + size_of::<HciEventInfo>();
+                if header.dbch_devicetype == DBT_DEVTYP_HANDLE.0 && header.dbch_eventguid == HCI_EVENT && validate_dev_broadcast_handle_len(header.dbch_size, needed) {
+                    // SAFETY: the size covers the event's data after the header.
+                    let info = unsafe { &*(header.dbch_data.as_ptr() as *const HciEventInfo) };
+                    let _ = info.connection_type;
+                    let connects = info.connected != 0;
+                    STATE.with(|s| s.borrow_mut().debounce.on_hci_event(info.address, connects, std::time::Instant::now()));
+                    if connects {
+                        // SAFETY: a timer on this window.
+                        unsafe { SetTimer(Some(window), SETTLE, 400, None) };
+                    }
+                }
+            } else if w.0 == DBT_DEVNODES_CHANGED as usize {
+                // A radio that went away or came back: registered again only when there is none or it no longer answers.
+                let radio = STATE.with(|s| s.borrow().radio);
+                let mut info = BLUETOOTH_RADIO_INFO { dwSize: size_of::<BLUETOOTH_RADIO_INFO>() as u32, ..Default::default() };
+                // SAFETY: a query on the open radio.
+                if radio.is_none_or(|r| unsafe { BluetoothGetRadioInfo(r, &mut info) } != 0) {
+                    register(window);
+                }
+            } else if (w.0 == DBT_DEVICEQUERYREMOVE as usize || w.0 == DBT_DEVICEREMOVECOMPLETE as usize) && l.0 != 0 {
+                // SAFETY: Windows passes a DEV_BROADCAST_HDR.
+                let header = unsafe { &*(l.0 as *const DEV_BROADCAST_HDR) };
+                if header.dbch_devicetype == DBT_DEVTYP_HANDLE {
+                    unregister();
+                }
+            }
+            return LRESULT(1);
+        }
+        // SAFETY: default handling for everything else.
+        unsafe { DefWindowProcW(window, message, w, l) }
+    }
+}
+
+/// The settled connection: a paired, connected Buds device, its battery, and whether notifications may show now.
+fn report() {
+    use windows::Win32::UI::Shell::{QUNS_ACCEPTS_NOTIFICATIONS, SHQueryUserNotificationState};
+    let now = Instant::now();
+    let pending = watch::STATE.with(|s| s.borrow().debounce.pending_address(now));
+    let Some(address) = pending else { return };
+    let Some(name) = crate::bluetooth::connected_paired_name(address) else {
+        watch::STATE.with(|s| s.borrow_mut().debounce.clear_pending());
+        return;
+    };
+    let dnd = crate::dnd::DndBackend::read_state(&mut crate::dnd::QuietHoursDndBackend::default());
+    // SAFETY: a plain state query.
+    let accepts = unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| s == QUNS_ACCEPTS_NOTIFICATIONS);
+    let battery = is_buds_name(&name).then(|| crate::bluetooth::device_battery(&name)).flatten();
+    let notice = watch::STATE.with(|s| s.borrow_mut().debounce.take_ready(now, &name, battery, &dnd, accepts));
+    if let Some(notice) = notice {
+        tracing::debug!("Buds connected");
+        watch::STATE.with(|s| s.borrow_mut().ready.push(notice));
+    }
+}
+
+impl BudsWatcher {
+    /// Starts watching on this thread (its window and the notices live here); `None` without a window.
+    pub fn start() -> Option<Self> {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, RegisterClassW, WINDOW_EX_STYLE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP};
+        let class = windows::core::w!("OneTaskBarNativeBuds");
+        // SAFETY: registers this module's class (once; a second time fails harmlessly) and makes its hidden window.
+        let window = unsafe {
+            let module = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).ok()?;
+            let kind = WNDCLASSW { lpfnWndProc: Some(watch::procedure), hInstance: module.into(), lpszClassName: class, ..Default::default() };
+            RegisterClassW(&kind);
+            CreateWindowExW(WS_EX_TOOLWINDOW | WINDOW_EX_STYLE(0), class, windows::core::w!(""), WS_POPUP, 0, 0, 0, 0, None, None, Some(module.into()), None).ok()?
+        };
+        watch::register(window);
+        Some(Self { window })
+    }
+
+    /// The Buds connections settled since the last look.
+    pub fn take_connected(&self) -> Vec<BudsConnectionNotice> {
+        watch::STATE.with(|s| std::mem::take(&mut s.borrow_mut().ready))
+    }
+}
+
+impl Drop for BudsWatcher {
+    fn drop(&mut self) {
+        watch::unregister();
+        // SAFETY: the watcher's own window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.window) };
     }
 }
 

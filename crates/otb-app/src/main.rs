@@ -326,6 +326,11 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     let popups_muted = (replace.is_some() && settings.native_notifications) || !settings.notification_popups;
     let mut banners = (!popups_muted).then(otb_launcher::banners::Banners::new);
     let mut cue_at: Option<std::time::Instant> = None;
+    // The Galaxy Buds card (`BudsPopup`): a Buds device connecting (the watcher, replace mode only, as C++) or
+    // Samsung's own notice about it; with NotificationPopups and BudsConnectionPopups on and the C# app not running.
+    let buds_on = settings.notification_popups && settings.buds_popups;
+    let buds_watcher = (replace.is_some() && buds_on).then(otb_system::buds_watcher::BudsWatcher::start).flatten();
+    let mut buds_popup: Option<otb_launcher::Panel<otb_launcher::buds_popup::BudsPopup>> = None;
     let notices = (!popups_muted).then(|| Arc::new(otb_winrt::notification_feed::NotificationFeedService::new_winrt()));
     let notice_sub = notices.as_ref().map(|service| {
         let target = control.hwnd().0 as isize;
@@ -367,6 +372,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     // The Alt+Tab strip (`WindowSwitcher`), fed by the keyboard hook in replace mode unless NativeAltTab.
     let mut switcher: Option<otb_launcher::Panel<otb_launcher::switcher::Switcher>> = None;
     let mut intents_early: Vec<PanelIntent> = Vec::new();
+    let mut buds_infos: Vec<(otb_launcher::buds_popup::BudsInfo, bool)> = Vec::new();
     // The quick settings pages (`DetailPanel`): the sound page from the players' output keys.
     let mut detail: Option<otb_launcher::Panel<otb_launcher::detail::Detail>> = None;
     let quick_services = otb_launcher::QuickServices {
@@ -659,7 +665,16 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
         if let Some(latest) = notice_sub.as_ref().and_then(|s| s.receiver().try_iter().last())
             && let Some(popups) = &mut banners
         {
-            let shown = popups.observe(&mut comp, &device, dock_side(&settings), &latest, |item| island.as_mut().is_some_and(|i| i.show_notice(item.clone())));
+            let mut samsung: Vec<otb_launcher::buds_popup::BudsInfo> = Vec::new();
+            let shown = popups.observe(&mut comp, &device, dock_side(&settings), &latest, |item| {
+                // Samsung's Buds notice goes to the Buds card (`popups->buds`), then the island (`popups->island`).
+                if buds_on && let Some(info) = otb_launcher::buds_popup::samsung_buds_notice(item) {
+                    samsung.push(info);
+                    return true;
+                }
+                island.as_mut().is_some_and(|i| i.show_notice(item.clone()))
+            });
+            buds_infos.extend(samsung.into_iter().map(|info| (info, false)));
             // `NotificationAudio.Notify`: one cue per burst (750 ms apart).
             if !shown.is_empty()
                 && let Some(file) = &settings.notification_sound
@@ -667,6 +682,55 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             {
                 cue_at = Some(std::time::Instant::now());
                 otb_system::play_chosen_sound(true, Some(std::path::Path::new(file)), "notification", &otb_system::WaveSoundPlayer);
+            }
+        }
+        if let Some(watcher) = &buds_watcher {
+            buds_infos.extend(watcher.take_connected().into_iter().map(|n| (otb_launcher::buds_popup::BudsInfo { name: n.device_name, detail: otb_i18n::t(&n.detail), source: None }, true)));
+        }
+        for (info, connection) in std::mem::take(&mut buds_infos) {
+            if otb_storage::csharp_running() {
+                continue;
+            }
+            let shown = buds_popup.as_ref().is_some_and(|p| p.visible());
+            // The island takes it in place of the card (`card->island`).
+            if !shown
+                && let Some(i) = &mut island
+            {
+                let item = otb_winrt::notification_feed::NotificationItem { id: u32::MAX - 7, app_id: "OneTaskBar.Buds".into(), app_name: "Bluetooth".into(), title: info.name.clone(), body: info.detail.clone(), ..Default::default() };
+                if i.show_notice(item) {
+                    continue;
+                }
+            }
+            if buds_popup.is_none() {
+                buds_popup = otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} Galaxy Buds", otb_launcher::buds_popup::RADIUS, otb_launcher::PanelStyle::Rise, otb_launcher::buds_popup::BudsPopup::new())
+                    .inspect_err(|e| tracing::warn!(%e, "Buds popup"))
+                    .ok();
+            }
+            if let Some(panel) = &mut buds_popup
+                && panel.content.accept(info, connection, shown)
+            {
+                panel.set_look(settings.theme_style(otb_theme::WindowsLook::read()), settings.animations && system_animations());
+                let result = if shown { panel.place_again(&mut comp, &device, dock_side(&settings)) } else { panel.open(&mut comp, &device, dock_side(&settings)) };
+                if let Err(e) = result {
+                    tracing::warn!(%e, "Buds popup not shown");
+                }
+                panel.repaint();
+            }
+        }
+        if let Some(panel) = &mut buds_popup {
+            panel.frame(&mut comp, &device);
+            animating |= panel.animating();
+            for request in panel.content.take_requests() {
+                match request {
+                    otb_launcher::buds_popup::BudsRequest::Bluetooth => intents_early.push(PanelIntent::Page(otb_launcher::detail::Page::Bluetooth)),
+                    otb_launcher::buds_popup::BudsRequest::Open(item) => {
+                        if !item.app_id.is_empty() {
+                            let target = windows::core::HSTRING::from(format!("shell:AppsFolder\\{}", item.app_id));
+                            // SAFETY: opens the app with the shell.
+                            unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, windows::core::w!("open"), &target, None, None, windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL) };
+                        }
+                    }
+                }
             }
         }
         if let Some(popups) = &mut banners {
@@ -1069,7 +1133,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             pacer.wait_frame();
             continue;
         }
-        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(start_panel.as_ref().and_then(|p| p.next_wake())).chain(search_panel.as_ref().and_then(|p| p.next_wake())).chain(drawer.as_ref().and_then(|p| p.next_wake())).chain(detail.as_ref().and_then(|p| p.next_wake())).chain(overview.as_ref().and_then(|p| p.next_wake())).chain(switcher.as_ref().and_then(|p| p.next_wake())).chain(banners.as_ref().and_then(|b| b.next_wake())).chain(now_bar.as_ref().and_then(|b| b.next_wake())).chain(chips.as_ref().and_then(|c| c.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
+        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(start_panel.as_ref().and_then(|p| p.next_wake())).chain(search_panel.as_ref().and_then(|p| p.next_wake())).chain(drawer.as_ref().and_then(|p| p.next_wake())).chain(detail.as_ref().and_then(|p| p.next_wake())).chain(overview.as_ref().and_then(|p| p.next_wake())).chain(switcher.as_ref().and_then(|p| p.next_wake())).chain(banners.as_ref().and_then(|b| b.next_wake())).chain(buds_popup.as_ref().and_then(|p| p.next_wake())).chain(now_bar.as_ref().and_then(|b| b.next_wake())).chain(chips.as_ref().and_then(|c| c.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
         let mut wait = next.map_or(INFINITE, |w| w.min(Duration::from_secs(3600)).as_millis() as u32);
         if tray_pending.is_some() {
             // Waiting for the revealed taskbar's rescan.
@@ -1106,6 +1170,8 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     drop(overview);
     drop(switcher);
     drop(banners);
+    drop(buds_popup);
+    drop(buds_watcher);
     drop(calendar);
     otb_launcher::panel::shutdown_hook();
     drop(top_bar);
