@@ -2,6 +2,11 @@
 //! (`native/src/system/PinnedTray.cpp`, `PinnedTrayRead.cpp`). It never opens the overflow, changes pinning,
 //! installs a shell hook or registers another notification icon.
 //!
+//! An auto-hidden taskbar exposes no buttons to UI Automation (measured: none at all while it is down). A scan that
+//! finds none on an offscreen taskbar keeps the last list ([`keep_previous`]); so with auto-hide the icons appear
+//! once the taskbar has shown at least once. The real fix is the replace mode, which covers Explorer's taskbar in
+//! place instead of hiding it.
+//!
 //! One MTA worker owns every COM object. UIA events only mark the state dirty; [`TrayMonitor`] decides when a
 //! scan runs, so a hidden dock does no provider work and there is no 1 s polling.
 
@@ -33,7 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Interface, Ref, Result as WinResult, implement, w};
 use windows::Win32::System::Com::SAFEARRAY;
 
-use crate::pinned_tray::{MAX_TRAY_BUTTONS, TrayMonitor, accept_tray_button, rect_contains, sort_by_taskbar_axis};
+use crate::pinned_tray::{keep_previous, MAX_TRAY_BUTTONS, TrayMonitor, accept_tray_button, rect_contains, sort_by_taskbar_axis};
 use crate::tray_pixels::{FrameCapture, TrayIconImage};
 
 /// Posted to every subscribed window when the item list changed (`PinnedTraySource::kChanged`).
@@ -253,8 +258,9 @@ fn label(element: &IUIAutomationElement) -> String {
     unsafe { element.CurrentName() }.map(|b| b.to_string()).unwrap_or_default()
 }
 
-fn read_entries(automation: &IUIAutomation, window: HWND) -> Vec<Entry> {
-    let read = || -> WinResult<Vec<Entry>> {
+/// The pinned tray buttons, and whether the taskbar itself is offscreen (auto-hidden).
+fn read_entries(automation: &IUIAutomation, window: HWND) -> (Vec<Entry>, bool) {
+    let read = || -> WinResult<(Vec<Entry>, bool)> {
         // SAFETY: UIA calls on the worker's MTA with live COM objects and initialised out-values.
         unsafe {
             let root = automation.ElementFromHandle(window)?;
@@ -304,7 +310,7 @@ fn read_entries(automation: &IUIAutomation, window: HWND) -> Vec<Entry> {
                 });
             }
             sort_by_taskbar_axis(&mut result, &root_box, |e| e.bounds);
-            Ok(result)
+            Ok((result, root_offscreen))
         }
     };
     read().unwrap_or_default()
@@ -482,36 +488,43 @@ fn worker(shared: &Arc<Shared>) {
 
         let scan = visible && !source.0.is_null() && shared.state.lock().monitor.should_refresh(Instant::now());
         if scan {
-            let mut next = read_entries(&automation, source);
-            for entry in &mut next {
-                if let Some(old) = entries.iter().find(|o| o.item.key == entry.item.key) {
-                    entry.item.image = old.item.image.clone();
-                    if same_rect(&old.bounds, &entry.bounds) {
-                        entry.hash = old.hash;
-                    }
-                }
-            }
-            entries = next;
-            register_handlers(&automation, root.as_ref(), &entries, &handler);
-            let mut captured = false;
-            if !entries.is_empty() && capture.read(source) {
-                captured = true;
-                for entry in &mut entries {
-                    let hash = capture.frame.hash(&entry.bounds);
-                    if hash != 0 && hash != entry.hash {
-                        let image = capture.frame.extract(&entry.bounds);
-                        // A transient empty capture must not turn an existing status icon blank.
-                        if image.width != 0 {
-                            entry.item.image = image;
-                            entry.hash = hash;
+            let (mut next, hidden) = read_entries(&automation, source);
+            // An auto-hidden taskbar exposes no buttons: keep the last list (and pictures) instead of emptying it.
+            if keep_previous(hidden, next.len()) {
+                let mut st = shared.state.lock();
+                st.monitor.mark_refreshed(Instant::now());
+                st.counts.scans += 1;
+            } else {
+                for entry in &mut next {
+                    if let Some(old) = entries.iter().find(|o| o.item.key == entry.item.key) {
+                        entry.item.image = old.item.image.clone();
+                        if same_rect(&old.bounds, &entry.bounds) {
+                            entry.hash = old.hash;
                         }
                     }
                 }
+                entries = next;
+                register_handlers(&automation, root.as_ref(), &entries, &handler);
+                let mut captured = false;
+                if !entries.is_empty() && capture.read(source) {
+                    captured = true;
+                    for entry in &mut entries {
+                        let hash = capture.frame.hash(&entry.bounds);
+                        if hash != 0 && hash != entry.hash {
+                            let image = capture.frame.extract(&entry.bounds);
+                            // A transient empty capture must not turn an existing status icon blank.
+                            if image.width != 0 {
+                                entry.item.image = image;
+                                entry.hash = hash;
+                            }
+                        }
+                    }
+                }
+                let mut st = shared.state.lock();
+                st.monitor.mark_refreshed(Instant::now());
+                st.counts.scans += 1;
+                st.counts.captures += u32::from(captured);
             }
-            let mut st = shared.state.lock();
-            st.monitor.mark_refreshed(Instant::now());
-            st.counts.scans += 1;
-            st.counts.captures += u32::from(captured);
         }
 
         for (key, context) in commands {
@@ -574,5 +587,81 @@ mod tests {
         source.invoke("missing", false);
         assert_eq!(source.counts().scans, 0, "a hidden dock never scans");
         drop(source);
+    }
+}
+
+#[cfg(test)]
+mod diagnosis {
+    use super::*;
+    use crate::pinned_tray::{is_pinned_tray_peer, rect_contains};
+    use windows::Win32::UI::Accessibility::{CUIAutomation8, TreeScope_Descendants};
+
+    /// For 20 s, prints once a second how many buttons the taskbar exposes and how many pinned tray icons the
+    /// source holds, so revealing an auto-hidden taskbar (pointer to the screen edge) shows whether it rescans.
+    /// Run with `cargo test -p otb-system watch_live_tray -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "reads the live Explorer taskbar for 20 s"]
+    fn watch_live_tray() {
+        let source = PinnedTraySource::start();
+        source.set_host_visible(true);
+        for second in 1..=20 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let counts = source.counts();
+            println!("{second:>2}s: icons={} scans={} captures={}", source.items().len(), counts.scans, counts.captures);
+        }
+    }
+
+    /// Why each button of the live taskbar was kept or dropped (`read_entries`' filter), with the taskbar's state.
+    /// Read-only; run with `cargo test -p otb-system diagnose_live_tray -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "reads the live Explorer taskbar"]
+    fn diagnose_live_tray() {
+        let _com = otb_winrt::ComApartment::mta();
+        // SAFETY: read-only UIA and window queries on live handles.
+        unsafe {
+            let window = FindWindowW(w!("Shell_TrayWnd"), None).expect("taskbar window");
+            let automation: IUIAutomation =
+                windows::Win32::System::Com::CoCreateInstance(&CUIAutomation8, None, windows::Win32::System::Com::CLSCTX_INPROC_SERVER)
+                    .expect("UIA");
+            let root = automation.ElementFromHandle(window).expect("root");
+            let condition = automation.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(UIA_ButtonControlTypeId.0)).expect("cond");
+            let all = root.FindAll(TreeScope_Descendants, &condition).expect("find");
+            let root_offscreen = root.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false);
+            let mut root_box = RECT::default();
+            let _ = GetWindowRect(window, &mut root_box);
+            let classic = FindWindowExW(Some(window), None, w!("TrayNotifyWnd"), None).ok().and_then(|h| {
+                let mut r = RECT::default();
+                GetWindowRect(h, &mut r).ok().map(|()| r)
+            });
+            let visible = windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(window).as_bool();
+            println!("taskbar rect={root_box:?} visible={visible} root_offscreen={root_offscreen} classic={classic:?}");
+            let count = all.Length().unwrap_or(0);
+            let (mut peers, mut not_peer, mut offscreen, mut outside, mut kept) = (0, 0, 0, 0, 0);
+            for i in 0..count {
+                let Ok(e) = all.GetElement(i) else { continue };
+                let id = e.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default();
+                let class = e.CurrentClassName().map(|b| b.to_string()).unwrap_or_default();
+                let away = e.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false);
+                let bounds = e.CurrentBoundingRectangle().unwrap_or_default();
+                let in_classic = classic.is_some_and(|c| rect_contains(&c, &bounds));
+                if !is_pinned_tray_peer(&id, &class, in_classic) {
+                    not_peer += 1;
+                    continue;
+                }
+                peers += 1;
+                let reason = if !root_offscreen && away {
+                    offscreen += 1;
+                    "offscreen"
+                } else if !rect_contains(&root_box, &bounds) {
+                    outside += 1;
+                    "outside-root"
+                } else {
+                    kept += 1;
+                    "kept"
+                };
+                println!("  peer class={class} offscreen={away} bounds={bounds:?} -> {reason}");
+            }
+            println!("buttons={count} not_peer={not_peer} peers={peers} offscreen={offscreen} outside_root={outside} kept={kept}");
+        }
     }
 }

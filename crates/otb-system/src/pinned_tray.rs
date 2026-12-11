@@ -31,6 +31,12 @@ pub fn is_pinned_tray_peer(automation_id: &str, class_name: &str, allow_classic:
     allow_classic && class_name == "ToolbarWindow32" && !automation_id.contains("Chevron")
 }
 
+/// Whether a scan's result should be dropped for the previous list: an auto-hidden (offscreen) taskbar exposes no
+/// buttons at all, which is not the same as the user having removed every icon (then the taskbar is on screen).
+pub fn keep_previous(root_offscreen: bool, found: usize) -> bool {
+    root_offscreen && found == 0
+}
+
 /// Most buttons one scan keeps (`PinnedTrayRead.cpp:81`).
 pub const MAX_TRAY_BUTTONS: usize = 512;
 
@@ -162,6 +168,13 @@ mod tests {
 
     fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT {
         RECT { left: l, top: t, right: r, bottom: b }
+    }
+
+    #[test]
+    fn hidden_taskbar_with_no_buttons_keeps_the_last_list() {
+        assert!(keep_previous(true, 0), "auto-hidden taskbar: no buttons is not an empty tray");
+        assert!(!keep_previous(false, 0), "visible taskbar with none: the user removed them");
+        assert!(!keep_previous(true, 3), "buttons found: take them");
     }
 
     #[test]
