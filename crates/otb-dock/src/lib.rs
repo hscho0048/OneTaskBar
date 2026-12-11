@@ -2,6 +2,7 @@
 
 pub mod actions;
 pub mod dock;
+pub mod feeds;
 pub mod input;
 pub mod layout;
 pub mod paint;

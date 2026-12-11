@@ -371,6 +371,11 @@ impl<B: AudioBackend> AudioService<B> {
         }
     }
 
+    /// Subscribes and calls `waker` after each new state (see [`otb_winrt::Waker`]).
+    pub fn subscribe_with_wake(&self, waker: otb_winrt::Waker) -> Subscription<AudioState, AudioCommand, AudioWorkerDriver<B>> {
+        self.bus.subscribe_with_wake(Some(waker))
+    }
+
     pub fn subscribe(&self) -> Subscription<AudioState, AudioCommand, AudioWorkerDriver<B>> {
         self.bus.subscribe()
     }
@@ -469,6 +474,7 @@ mod live_tests {
         let mut backend = Win32AudioBackend::default();
         backend.attach(tx);
         let state = backend.read_state();
+        println!("volume={} muted={}", state.volume, state.muted);
         assert!(state.available, "no default render endpoint");
         assert!(backend.bound.is_some(), "volume callback registered");
         let (vol, _, _) = backend.read_default_endpoint_with_id().expect("endpoint");

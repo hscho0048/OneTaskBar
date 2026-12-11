@@ -14,6 +14,7 @@ otb-i18n = { path = "../otb-i18n" }
 otb-storage = { path = "../otb-storage" }
 otb-guard = { path = "../otb-guard" }
 otb-system = { path = "../otb-system" }
+otb-winrt = { path = "../otb-winrt" }
 otb-shell = { path = "../otb-shell" }
 otb-gfx = { path = "../otb-gfx" }
 otb-theme = { path = "../otb-theme" }

@@ -9,10 +9,14 @@ use otb_dock::dock::Dock;
 use otb_dock::input::{DockAction, MotionStyle};
 use otb_dock::layout::{ClockMode, DockInputs, ItemHit, PowerSlot, StatusHit};
 use otb_dock::state::{DockItem, Pin};
-use otb_dock::status::{StatusScene, wifi_bars};
+use std::sync::Arc;
+
+use otb_dock::feeds::DockServices;
+use otb_dock::status::StatusScene;
+use otb_system::{AudioCommand, AudioService, WifiService};
 use otb_dock::surfaces::{DockMetrics, Piece};
 use otb_gfx::{ComApartment, FramePacer, GraphicsDevice, WinComp};
-use otb_theme::{ThemeStyle, WifiMark};
+use otb_theme::ThemeStyle;
 use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint};
 use windows::Win32::UI::HiDpi::{
@@ -94,16 +98,11 @@ pub fn run(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let (battery, charger) = otb_widgets::battery_pill::system_battery_level();
-    dock.set_status(StatusScene {
-        wifi: Some((true, WifiMark { bars: wifi_bars(Some(60)), generation: 6, traffic: 1 })),
-        volume: 70,
-        battery,
-        charger,
-        input_label: "\u{d55c}".into(),
-        notices: 3,
-        ..Default::default()
-    });
+    // Real audio and Wi-Fi (the battery is the dock's own); the input letter and notices are sample values.
+    let audio = Arc::new(AudioService::new_win32());
+    let services = DockServices { audio: Some(Arc::clone(&audio)), wifi: Some(Arc::new(WifiService::new_win32())) };
+    dock.set_services(services);
+    dock.set_status(StatusScene { input_label: "\u{d55c}".into(), notices: 3, ..Default::default() });
     if let Err(e) = dock.set_items(&mut comp, &device, sample_items()).and_then(|()| dock.show(&mut comp, &device)) {
         eprintln!("show failed: {e}");
         return 1;
@@ -130,6 +129,10 @@ pub fn run(args: &[String]) -> i32 {
     // Self-test, second part: once the click motion has settled, 50 moves inside the first app must repaint nothing.
     let started = Instant::now();
     let mut wiggle: Option<u64> = None;
+    // Third part: with the loop asleep, a volume change (1 %, put back) must wake it and repaint the status pill.
+    let mut nudge: Option<(u64, i32, Instant)> = None;
+    let mut nudge_seen = false;
+    let mut still: Option<u64> = None;
     let mut actions = Vec::new();
     let (mut frames, mut wakes) = (0u32, 0u32);
     let until = Instant::now() + Duration::from_secs(seconds);
@@ -154,7 +157,24 @@ pub fn run(args: &[String]) -> i32 {
                 dock.inject(Piece::Apps, WM_MOUSEMOVE, ((x0 + (i % 20) as f32) * scale) as i32, (20.0 * scale) as i32);
             }
         }
+        if self_test && wiggle.is_some() && nudge.is_none() && started.elapsed() > Duration::from_millis(2000) {
+            // The second part ends here, before the volume change repaints anything.
+            still = wiggle.map(|before| dock.repaints() - before);
+            let volume = dock.status().volume;
+            let nudged = if volume > 50 { volume - 1 } else { volume + 1 };
+            nudge = Some((dock.repaints(), volume, Instant::now()));
+            audio.send(AudioCommand::SetVolume(nudged as u8));
+        }
         let animating = dock.frame(&comp, &device);
+        if let Some((before, volume, at)) = nudge
+            && before != u64::MAX
+            && (dock.repaints() > before || at.elapsed() > Duration::from_secs(1))
+        {
+            nudge_seen = dock.repaints() > before;
+            println!("volume change woke the dock: {} after {} ms", nudge_seen, at.elapsed().as_millis());
+            audio.send(AudioCommand::SetVolume(volume as u8));
+            nudge = Some((u64::MAX, volume, at));
+        }
         for action in dock.take_actions() {
             println!("action: {action:?}");
             actions.push(action);
@@ -167,7 +187,7 @@ pub fn run(args: &[String]) -> i32 {
         wakes += 1;
         let left = until.saturating_duration_since(Instant::now());
         let mut wait = dock.next_wake().map_or(left, |w| w.min(left));
-        if self_test && wiggle.is_none() {
+        if self_test && (wiggle.is_none() || nudge.is_none()) {
             // The test wakes itself to post its moves; the dock alone would sleep on.
             wait = wait.min(Duration::from_millis(100));
         }
@@ -180,9 +200,8 @@ pub fn run(args: &[String]) -> i32 {
     println!("animation frames: {frames}, idle wakes: {wakes}");
     if self_test {
         let expected = [DockAction::Click(ItemHit::App(0)), DockAction::StatusClick(StatusHit::Clock)];
-        let still = wiggle.map(|before| dock.repaints() - before);
         println!("repaints from 50 moves inside one app: {still:?}");
-        let ok = expected.iter().all(|e| actions.contains(e)) && still == Some(0);
+        let ok = expected.iter().all(|e| actions.contains(e)) && still == Some(0) && nudge_seen;
         println!("self-test: {}", if ok { "PASS" } else { "FAIL" });
         return if ok { 0 } else { 1 };
     }

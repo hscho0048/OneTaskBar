@@ -24,7 +24,7 @@ pub use notification_images::{
     find_toast_images, safe_within,
 };
 pub use radios::{RadioBackend, RadioCommand, RadioKind, RadioState, RadiosService, WinRtRadioBackend};
-pub use service::{BusCmd, ComApartment, ServiceBus, Subscription, WorkerDriver};
+pub use service::{BusCmd, ComApartment, ServiceBus, Subscription, Waker, WorkerDriver};
 pub use wallpaper_preset::{
     WallpaperBackend, WallpaperError, WinRtWallpaperBackend, apply_wallpaper_preset,
 };

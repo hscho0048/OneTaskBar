@@ -18,7 +18,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{HMONITOR, ScreenToClient};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetCursorPos, WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    GetClientRect, GetCursorPos, WM_CANCELMODE, WM_POWERBROADCAST, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_RBUTTONUP,
 };
 use windows::core::Result as WinResult;
@@ -28,6 +28,7 @@ use crate::input::{DockAction, DockMotion, MotionStyle};
 use crate::layout::{DockInputs, DockLayout, ItemHit, StatusHit};
 use crate::paint::{DockScene, StartGlyph};
 use crate::state::DockItem;
+use crate::feeds::{DockServices, Feeds};
 use crate::status::{StatusScene, clock_text};
 use crate::surfaces::{DockMetrics, DockSurfaces, Piece};
 
@@ -61,6 +62,11 @@ fn route(surfaces: &mut DockSurfaces, piece: Piece, queue: &Queue) {
                     tracking = unsafe { TrackMouseEvent(&mut track) }.is_ok();
                 }
                 WM_MOUSELEAVE => tracking = false,
+                // Power source and battery notices (registered by the feeds on the status window).
+                WM_POWERBROADCAST => {
+                    queue.borrow_mut().push((piece, msg, 0, 0));
+                    return Some(LRESULT(1));
+                }
                 WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE => {}
                 _ => return None,
             }
@@ -114,6 +120,9 @@ pub struct Dock {
     last_frame: Option<Instant>,
     /// Piece repaints so far (for measurements).
     painted: u64,
+    services: DockServices,
+    /// Live while shown (subscriptions, power notices, foreground hook); dropped while hidden.
+    feeds: Option<Feeds>,
     /// Every action, for the owner: app, search and desktops clicks are already carried out; status clicks,
     /// menus, the overflow key and the start piece are the owner's to do.
     outbox: Vec<DockAction>,
@@ -152,6 +161,8 @@ impl Dock {
             moving: [false; 3],
             last_frame: None,
             painted: 0,
+            services: DockServices::default(),
+            feeds: None,
             outbox: Vec::new(),
         })
     }
@@ -164,9 +175,37 @@ impl Dock {
         self.hwnds[slot(piece)]
     }
 
-    /// Places, paints and shows the pieces; starts the clock.
+    /// The audio and Wi-Fi services to follow while shown. With services set, their values replace the Wi-Fi and
+    /// volume given to [`Dock::set_status`]; the battery is always the dock's own.
+    pub fn set_services(&mut self, services: DockServices) {
+        self.services = services;
+        if self.feeds.is_some() {
+            self.feeds = Some(Feeds::start(&self.services, self.hwnd(Piece::Status)));
+        }
+    }
+
+    fn read_battery(&mut self) {
+        let (battery, charger) = otb_widgets::battery_pill::system_battery_level();
+        if (battery, charger) != (self.status.battery, self.status.charger) {
+            self.status.battery = battery;
+            self.status.charger = charger;
+            self.dirty[2] = true;
+        }
+    }
+
+    /// Places, paints and shows the pieces; starts the clock and the feeds.
     pub fn show(&mut self, comp: &mut WinComp, device: &GraphicsDevice) -> WinResult<()> {
         self.refresh_clock();
+        if self.feeds.is_none() {
+            let feeds = Feeds::start(&self.services, self.hwnd(Piece::Status));
+            // The snapshots each subscription queued, before the first paint.
+            feeds.poll(&mut self.status);
+            if let Some(window) = feeds.take_foreground() {
+                self.foreground = window;
+            }
+            self.feeds = Some(feeds);
+            self.read_battery();
+        }
         let scene = DockScene {
             items: &self.items,
             foreground: self.foreground,
@@ -182,11 +221,12 @@ impl Dock {
         Ok(())
     }
 
-    /// Hides the pieces; the clock stops until the next [`Dock::show`].
+    /// Hides the pieces; the clock and the feeds stop until the next [`Dock::show`].
     pub fn hide(&mut self) {
         self.surfaces.hide();
         self.visible = false;
         self.clock_due = None;
+        self.feeds = None;
     }
 
     /// Replaces the row (pins merged with windows). Re-lays the pills when the row's shape changed, drops pictures
@@ -285,6 +325,10 @@ impl Dock {
         self.queue.borrow_mut().push((piece, message, x, y));
     }
 
+    pub fn status(&self) -> &StatusScene {
+        &self.status
+    }
+
     /// How many piece repaints the dock has made.
     pub fn repaints(&self) -> u64 {
         self.painted
@@ -307,6 +351,14 @@ impl Dock {
         self.scratch = events;
         if self.clock_due.is_some_and(|due| Instant::now() >= due) {
             self.refresh_clock();
+        }
+        if let Some(feeds) = &self.feeds {
+            if feeds.poll(&mut self.status) {
+                self.dirty[2] = true;
+            }
+            if let Some(window) = feeds.take_foreground() {
+                self.set_foreground(window);
+            }
         }
         let now = Instant::now();
         // The first frame after a rest steps one nominal frame, not the time spent resting.
@@ -403,6 +455,10 @@ impl Dock {
                 // SAFETY: releases this thread's capture.
                 let _ = unsafe { ReleaseCapture() };
                 up
+            }
+            (Piece::Status, WM_POWERBROADCAST) => {
+                self.read_battery();
+                None
             }
             (Piece::Status, WM_CAPTURECHANGED | WM_CANCELMODE) => {
                 self.motion.status_cancel();

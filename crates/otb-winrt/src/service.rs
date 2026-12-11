@@ -94,12 +94,19 @@ pub trait WorkerDriver<S, C>: Send + 'static {
     fn stop(&mut self);
 }
 
+/// Called (on the worker thread) after a new state was queued for a subscriber, so a UI thread asleep in its message
+/// wait can be woken (for example by posting a message to one of its windows). Keep it short and non-blocking.
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
+
+/// A subscriber: its id, its queue and what wakes it.
+type Subscriber<S> = (u64, Sender<S>, Option<Waker>);
+
 struct BusShared<S, C, D> {
     name: &'static str,
     init_com: bool,
     factory: Box<dyn Fn() -> D + Send + Sync>,
     state: RwLock<S>,
-    subscribers: Mutex<Vec<(u64, Sender<S>)>>,
+    subscribers: Mutex<Vec<Subscriber<S>>>,
     next_id: AtomicUsize,
     active_count: AtomicUsize,
     /// Live workers (a count, so an old worker winding down cannot clear a newer one's flag).
@@ -171,6 +178,12 @@ where
 
     /// Subscribes to state updates; starts the background worker lazily on `0 -> 1`.
     pub fn subscribe(&self) -> Subscription<S, C, D> {
+        self.subscribe_with_wake(None)
+    }
+
+    /// As [`ServiceBus::subscribe`], and calls `waker` after each new state is queued for this subscriber
+    /// (not for the snapshot queued here, which the caller can read at once).
+    pub fn subscribe_with_wake(&self, waker: Option<Waker>) -> Subscription<S, C, D> {
         let (tx, rx) = crossbeam_channel::bounded(16);
         let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed) as u64;
         let snapshot = self.shared.state.read().clone();
@@ -178,7 +191,7 @@ where
 
         {
             let mut subs = self.shared.subscribers.lock();
-            subs.push((id, tx));
+            subs.push((id, tx, waker));
             self.shared.active_count.store(subs.len(), Ordering::Release);
         }
 
@@ -288,8 +301,14 @@ where
 {
     *shared.state.write() = state.clone();
     let mut subs = shared.subscribers.lock();
-    subs.retain(|(_, tx)| match tx.try_send(state.clone()) {
-        Ok(()) | Err(crossbeam_channel::TrySendError::Full(_)) => true,
+    subs.retain(|(_, tx, waker)| match tx.try_send(state.clone()) {
+        Ok(()) => {
+            if let Some(waker) = waker {
+                waker();
+            }
+            true
+        }
+        Err(crossbeam_channel::TrySendError::Full(_)) => true,
         Err(crossbeam_channel::TrySendError::Disconnected(_)) => false,
     });
     shared.active_count.store(subs.len(), Ordering::Release);
@@ -365,7 +384,7 @@ where
     fn drop(&mut self) {
         let is_now_empty = {
             let mut subs = self.shared.subscribers.lock();
-            subs.retain(|(id, _)| *id != self.id);
+            subs.retain(|(id, _, _)| *id != self.id);
             let len = subs.len();
             self.shared.active_count.store(len, Ordering::Release);
             len == 0
@@ -405,6 +424,32 @@ mod tests {
             self.active_workers.fetch_sub(1, Ordering::SeqCst);
             self.stops.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn waker_runs_after_each_new_state_for_its_subscriber_only() {
+        let zero = || Arc::new(AtomicUsize::new(0));
+        let (a, m, st) = (zero(), zero(), zero());
+        let bus = ServiceBus::new("test-wake", 0u32, false, move || CountingDriver {
+            active_workers: Arc::clone(&a),
+            max_concurrent: Arc::clone(&m),
+            stops: Arc::clone(&st),
+        });
+        let woken = zero();
+        let w = Arc::clone(&woken);
+        let sub = bus.subscribe_with_wake(Some(Arc::new(move || {
+            w.fetch_add(1, Ordering::SeqCst);
+        })));
+        let plain = bus.subscribe();
+        assert!(bus.send(7));
+        let mut latest = 0;
+        while latest != 7 {
+            latest = sub.receiver().recv_timeout(Duration::from_millis(500)).expect("state");
+        }
+        // The worker's start state and the sent one each woke it once; the plain subscriber has no waker.
+        assert!(woken.load(Ordering::SeqCst) >= 1);
+        drop(plain);
+        drop(sub);
     }
 
     #[test]

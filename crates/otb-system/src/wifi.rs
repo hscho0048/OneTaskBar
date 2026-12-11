@@ -407,6 +407,11 @@ impl<B: WifiBackend> WifiService<B> {
         }
     }
 
+    /// Subscribes and calls `waker` after each new state (see [`otb_winrt::Waker`]).
+    pub fn subscribe_with_wake(&self, waker: otb_winrt::Waker) -> Subscription<WifiState, WifiCommand, WifiWorkerDriver<B>> {
+        self.bus.subscribe_with_wake(Some(waker))
+    }
+
     pub fn subscribe(&self) -> Subscription<WifiState, WifiCommand, WifiWorkerDriver<B>> {
         self.bus.subscribe()
     }
