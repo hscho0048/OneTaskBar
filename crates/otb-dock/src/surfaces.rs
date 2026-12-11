@@ -5,7 +5,7 @@
 use otb_core::{Color, Rect};
 use otb_gfx::{GraphicsDevice, Surface, WinComp};
 use otb_theme::{
-    CornerShape, DrawCtx, GeometryCache, PaintCache, ThemeStyle, build_contour, draw_glass_plate, to_d2d_color,
+    CornerShape, DrawCtx, GeometryCache, PaintCache, ThemeStyle, build_contour, draw_dock_plate, to_d2d_color,
 };
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::ID2D1Geometry;
@@ -231,7 +231,7 @@ impl DockSurfaces {
             unsafe { ctx.Clear(Some(&to_d2d_color(Color::from_rgba8(0, 0, 0, 0)))) };
             let mut dc = DrawCtx { ctx, factory, geom_cache, paint_cache, generation };
             if !dex {
-                let _ = draw_glass_plate(&mut dc, style, bounds, shape, true);
+                let _ = draw_dock_plate(&mut dc, style, bounds, shape);
             }
             // ponytail: a failed glyph/icon draw leaves the bare plate; nothing to recover per frame.
             let _ = match piece {

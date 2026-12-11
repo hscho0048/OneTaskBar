@@ -153,6 +153,36 @@ fn inputs_from(settings: &DockSettings, screen_width: f32) -> DockInputs {
     }
 }
 
+/// Windows' app colour mode (`WindowsDark`): dark unless `AppsUseLightTheme` says light.
+fn windows_dark() -> bool {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    let mut value = 1u32;
+    let mut size = size_of::<u32>() as u32;
+    // SAFETY: reads one DWORD into a local of the stated size.
+    let read = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, windows::core::w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"), windows::core::w!("AppsUseLightTheme"), RRF_RT_REG_DWORD, None, Some((&mut value as *mut u32).cast()), Some(&mut size))
+    };
+    read.is_ok() && value == 0
+}
+
+/// The dock's material style from `settings.json` (`style::Reload`): UI version, Fluid, the app and dock colour modes
+/// (`UITheme`, `SeparateDockTheme`/`DockTheme`: 0 follow Windows, 1 light, 2 dark) and `DockOutline`.
+fn theme_style(store: &DataStore) -> ThemeStyle {
+    let value = store.load_value("settings.json").ok().flatten().filter(|v| v.is_object()).unwrap_or_else(|| serde_json::json!({}));
+    let Ok(s) = serde_json::from_value::<otb_core::Settings>(value) else { return ThemeStyle::default() };
+    let follow = |mode: i32| mode == 2 || (mode != 1 && windows_dark());
+    let version = s.effective_ui_version(true);
+    let dark = follow(s.ui_theme);
+    ThemeStyle {
+        version,
+        fluid: version >= 100,
+        dark,
+        dock_dark: if s.separate_dock_theme { follow(s.dock_theme) } else { dark },
+        dock_outline: s.dock_outline,
+        ..ThemeStyle::default()
+    }
+}
+
 /// The dock and the loop: pump, frame, then one paced frame while something moves, else sleep until a message or
 /// the clock.
 fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::core::Result<()> {
@@ -199,7 +229,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             None => tracing::warn!("start key hook not installed"),
         }
     }
-    let mut dock = Dock::new(&comp, ThemeStyle::default(), monitor, metrics, inputs, motion)?;
+    let mut dock = Dock::new(&comp, theme_style(&store), monitor, metrics, inputs, motion)?;
     dock.set_seconds(settings.seconds);
     dock.set_services(DockServices { audio: Some(Arc::new(AudioService::new_win32())), wifi: Some(Arc::new(WifiService::new_win32())) });
     let tray_source = Arc::new(PinnedTraySource::start());

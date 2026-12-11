@@ -14,6 +14,7 @@ workspace = true
 
 [dependencies]
 otb-core = { path = "../otb-core" }
+serde_json.workspace = true
 otb-i18n = { path = "../otb-i18n" }
 otb-search = { path = "../otb-search" }
 otb-storage = { path = "../otb-storage" }

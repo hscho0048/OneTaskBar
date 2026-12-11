@@ -360,6 +360,34 @@ pub fn draw_glass_plate(
     stroke_g2_with_brush(dc, rect, shape, 0.85, &rim_iface)
 }
 
+/// The dock pieces' plate (`material::DockPlate`, `Material.cpp:129-156`): a dark dock or Fluid takes the glass plate
+/// without the panel edge; a light dock a pale vertical tint (30 %) with the 9.5 lens rim; then the optional 1 px
+/// outline (`DockOutline`). The user's own dock background (`dock_look`) comes with the dock look settings.
+pub fn draw_dock_plate(dc: &mut DrawCtx<'_>, style: ThemeStyle, rect: Rect, shape: CornerShape) -> WinResult<()> {
+    if style.fluid || style.dock_dark {
+        draw_glass_plate(dc, style, rect, shape, false)?;
+    } else {
+        let face: ID2D1Brush = build_linear_gradient(dc.ctx, &light_dock_stops(), (0.0, 0.0), (0.0, rect.height()), 1.0)?.cast()?;
+        dc.geom_cache.bind_generation(dc.generation);
+        let geom = dc.geom_cache.get_or_build(dc.factory, rect, shape)?;
+        let _tx = TransformGuard::translate(dc.ctx, rect.left, rect.top);
+        // SAFETY: `geom` is origin-aligned and `_tx` places it; the gradient runs in the same local space.
+        unsafe { dc.ctx.FillGeometry(&geom, &face, None) };
+        drop(_tx);
+        if style.glass95() {
+            // In the stroke's local space, as `draw_glass_plate`'s rim.
+            let (w, h) = (rect.width(), rect.height());
+            let rim: ID2D1Brush = build_linear_gradient(dc.ctx, &lens_rim_stops(), (w * 0.16, 0.0), (w * 0.746, h), 1.0)?.cast()?;
+            stroke_g2_with_brush(dc, rect, shape, 0.85, &rim)?;
+        }
+    }
+    if style.dock_outline {
+        let line = if style.dock_dark { Color::from_rgba8(255, 255, 255, 0x66) } else { Color::from_rgba8(0, 0, 0, 0x48) };
+        stroke_shape(dc, rect, shape, line, 1.0)?;
+    }
+    Ok(())
+}
+
 /// Draws a Glass95/Fluid card film fill + rim with G2 corners (`Material.cpp:159-217`).
 pub fn draw_card(
     dc: &mut DrawCtx<'_>,
