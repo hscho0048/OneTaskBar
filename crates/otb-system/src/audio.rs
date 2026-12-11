@@ -45,6 +45,51 @@ pub enum AudioCommand {
     SetVolume(u8),
     SetMuted(bool),
     ToggleMute,
+    /// Windows' default output for every role (the sound page's choice), by its endpoint id.
+    SetDefaultEndpoint(String),
+}
+
+/// An MMDevice render endpoint id as Core Audio gives them (`{0.0.0.00000000}.{guid}`): only such an id is handed to
+/// the undocumented policy interface.
+pub fn is_render_endpoint_id(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix("{0.0.0.00000000}.{") else { return false };
+    let Some(guid) = rest.strip_suffix('}') else { return false };
+    guid.len() == 36 && guid.char_indices().all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { c == '-' } else { c.is_ascii_hexdigit() })
+}
+
+/// The undocumented `IPolicyConfig` (Windows 7 and later) the C# and C++ apps use: ten methods, then
+/// `SetDefaultEndpoint`.
+mod policy {
+    #![allow(non_snake_case)]
+    use windows::core::{HRESULT, PCWSTR};
+
+    pub const CLSID_POLICY_CONFIG_CLIENT: windows::core::GUID = windows::core::GUID::from_u128(0x870AF99C_171D_4F9E_AF0D_E63DF40C2BC9);
+
+    #[windows_core::interface("F8679F50-850A-41CF-9C72-430F290290C8")]
+    pub unsafe trait IPolicyConfig: windows_core::IUnknown {
+        fn Reserved0(&self) -> HRESULT;
+        fn Reserved1(&self) -> HRESULT;
+        fn Reserved2(&self) -> HRESULT;
+        fn Reserved3(&self) -> HRESULT;
+        fn Reserved4(&self) -> HRESULT;
+        fn Reserved5(&self) -> HRESULT;
+        fn Reserved6(&self) -> HRESULT;
+        fn Reserved7(&self) -> HRESULT;
+        fn Reserved8(&self) -> HRESULT;
+        fn Reserved9(&self) -> HRESULT;
+        fn SetDefaultEndpoint(&self, id: PCWSTR, role: i32) -> HRESULT;
+    }
+
+    /// The device for the console, multimedia and communications roles; true when all three took it.
+    pub fn set_default(id: &str) -> bool {
+        use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+        // SAFETY: the policy object on this (COM) worker thread; the id outlives the calls.
+        unsafe {
+            let Ok(config) = CoCreateInstance::<_, IPolicyConfig>(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL) else { return false };
+            let wide = windows::core::HSTRING::from(id);
+            (0..3).all(|role| config.SetDefaultEndpoint(PCWSTR(wide.as_ptr()), role).is_ok())
+        }
+    }
 }
 
 pub trait AudioBackend: Send + 'static {
@@ -241,6 +286,13 @@ impl AudioBackend for Win32AudioBackend {
     }
 
     fn apply(&mut self, cmd: AudioCommand, current: &AudioState) {
+        if let AudioCommand::SetDefaultEndpoint(id) = &cmd {
+            // Only an endpoint id Windows itself listed goes to the undocumented interface.
+            if is_render_endpoint_id(id) && current.endpoints.iter().any(|e| e.id == *id) && !policy::set_default(id) {
+                tracing::warn!("Windows kept the default output as it was");
+            }
+            return;
+        }
         let Some((vol, _)) = self.read_default_endpoint() else {
             return;
         };
@@ -257,6 +309,7 @@ impl AudioBackend for Win32AudioBackend {
                 AudioCommand::ToggleMute => {
                     let _ = vol.SetMute(!current.muted, std::ptr::null());
                 }
+                AudioCommand::SetDefaultEndpoint(_) => {}
             }
         }
     }
@@ -407,6 +460,11 @@ impl AudioBackend for FakeAudioBackend {
             AudioCommand::SetVolume(v) => guard.volume = v.min(100),
             AudioCommand::SetMuted(m) => guard.muted = m,
             AudioCommand::ToggleMute => guard.muted = !guard.muted,
+            AudioCommand::SetDefaultEndpoint(id) => {
+                for e in &mut guard.endpoints {
+                    e.is_default = e.id == id;
+                }
+            }
         }
     }
 
@@ -418,6 +476,14 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn only_render_endpoint_ids_reach_the_policy_interface() {
+        assert!(is_render_endpoint_id("{0.0.0.00000000}.{8f6c2a1e-1b2c-4d5e-9f00-0123456789ab}"));
+        assert!(!is_render_endpoint_id("{0.0.1.00000000}.{8f6c2a1e-1b2c-4d5e-9f00-0123456789ab}"), "a capture device");
+        assert!(!is_render_endpoint_id("{0.0.0.00000000}.{not-a-guid}"));
+        assert!(!is_render_endpoint_id(""));
+    }
 
     #[test]
     fn audio_service_controls_volume_and_stops_when_idle() {

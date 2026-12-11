@@ -76,6 +76,8 @@ pub enum QuickRequest {
     Power,
     /// A toggle changed this `settings.json` key; the owner applies it.
     Preference(String),
+    /// The sound page takes the panel's place (the player's output key).
+    Sound,
 }
 
 /// The live sources quick settings watches while open.
@@ -1019,10 +1021,7 @@ impl PanelContent for Quick {
                     media.send(MediaCommand::PlayPause);
                 }
             }
-            MEDIA_OUTPUT => {
-                open("ms-settings:sound");
-                self.close = true;
-            }
+            MEDIA_OUTPUT => self.requests.push(QuickRequest::Sound),
             MEDIA_ART => tracing::debug!(id, "quick key not native yet"),
             _ => {}
         }

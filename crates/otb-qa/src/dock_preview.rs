@@ -235,6 +235,21 @@ pub fn run(args: &[String]) -> i32 {
         otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} search", otb_launcher::search::RADIUS, otb_launcher::PanelStyle::Launcher, otb_launcher::search::Search::new(otb_storage::DataStore::from_env())).ok()
     }).flatten();
     let mut search_step = 0u8;
+    // `--sound`: the sound page at 1 s with two sample outputs (nothing is switched).
+    let mut sound_page = args.iter().any(|a| a == "--sound").then(|| {
+        let mut page = otb_launcher::detail::Detail::new(None);
+        page.probe(otb_system::audio::AudioState {
+            available: true,
+            volume: 46,
+            endpoints: vec![
+                otb_system::audio::AudioEndpointInfo { id: "a".into(), name: "Speakers (Realtek(R) Audio)".into(), is_default: true },
+                otb_system::audio::AudioEndpointInfo { id: "b".into(), name: "Galaxy Buds2 Pro".into(), is_default: false },
+            ],
+            ..Default::default()
+        });
+        otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} page", otb_launcher::detail::RADIUS, otb_launcher::PanelStyle::Rise, page).ok()
+    }).flatten();
+    let mut sound_step = 0u8;
     let mut quick_rest = 0u64;
     let mut calendar_rest = 0u64;
     // `--topbar`: the top status bar along the top as well.
@@ -478,6 +493,14 @@ pub fn run(args: &[String]) -> i32 {
             row.set_line(Some(otb_launcher::now_bar::NowBarDock { monitor, start }), now_bar.as_ref().and_then(|b| b.capsule_right()));
             row.frame(&mut comp, &device);
         }
+        if let Some(panel) = &mut sound_page {
+            if sound_step == 0 && started.elapsed() >= Duration::from_secs(1) {
+                sound_step = 1;
+                let _ = panel.open(&mut comp, &device, dock_side);
+                println!("sound page open: {}", panel.visible());
+            }
+            panel.frame(&mut comp, &device);
+        }
         if let Some(panel) = &mut search_panel {
             if search_step == 0 && started.elapsed() >= Duration::from_secs(1) {
                 search_step = 1;
@@ -666,7 +689,7 @@ pub fn run(args: &[String]) -> i32 {
             actions.push(action);
         }
         // The island moves in step with the display, as in the app's loop.
-        if animating || island.as_ref().is_some_and(|i| i.animating()) || calendar.as_ref().is_some_and(|c| c.animating()) || quick.as_ref().is_some_and(|q| q.animating()) || notice_panel.as_ref().is_some_and(|n| n.animating()) || now_bar.as_ref().is_some_and(|b| b.animating()) || start_panel.as_ref().is_some_and(|s| s.animating()) || search_panel.as_ref().is_some_and(|s| s.animating()) {
+        if animating || island.as_ref().is_some_and(|i| i.animating()) || calendar.as_ref().is_some_and(|c| c.animating()) || quick.as_ref().is_some_and(|q| q.animating()) || notice_panel.as_ref().is_some_and(|n| n.animating()) || now_bar.as_ref().is_some_and(|b| b.animating()) || start_panel.as_ref().is_some_and(|s| s.animating()) || search_panel.as_ref().is_some_and(|s| s.animating()) || sound_page.as_ref().is_some_and(|s| s.animating()) {
             frames += 1;
             pacer.wait_frame();
             continue;
@@ -709,6 +732,9 @@ pub fn run(args: &[String]) -> i32 {
         }
         if let Some(w) = search_panel.as_ref().and_then(|s| s.next_wake()) {
             wait = wait.min(w);
+        }
+        if sound_page.is_some() && sound_step < 1 {
+            wait = wait.min(Duration::from_millis(50));
         }
         if search_panel.is_some() && search_step < 1 {
             wait = wait.min(Duration::from_millis(50));
