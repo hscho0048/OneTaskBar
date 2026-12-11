@@ -401,6 +401,7 @@ dependencies = [
  "otb-theme",
  "otb-widgets",
  "otb-winrt",
+ "serde_json",
  "windows",
 ]
 

@@ -355,6 +355,8 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     }
     let mut now_line: Option<(isize, i32, i32, bool)> = None;
     let mut activity_watch: Option<otb_activity::watch::ActivityWatcher> = None;
+    // The live activities beside the Now Bar on the same line (`ActivityChips`).
+    let mut chips = now_bar.is_some().then(|| otb_launcher::activity_chips::ActivityChips::new(&comp).inspect_err(|e| tracing::warn!(%e, "activity chips")).ok()).flatten();
     // A full-screen app on the dock's monitor (the Now Bar leaves with the dock).
     let mut now_concealed = false;
     let dock_side = |settings: &DockSettings| otb_launcher::DockSide {
@@ -466,6 +468,10 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             if now_line != Some(line) {
                 now_line = Some(line);
                 bar.set_dock((!hidden).then_some(otb_launcher::now_bar::NowBarDock { monitor, start }));
+            }
+            if let Some(row) = &mut chips {
+                row.set_line((!hidden).then_some(otb_launcher::now_bar::NowBarDock { monitor, start }), bar.capsule_right());
+                bar.set_waiting(row.waiting());
             }
         }
         let events = control::take_events();
@@ -584,7 +590,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
         }
         // The activities (the Clock's timer and stopwatch, a recording) are watched once, for the island and the dock's
         // chips alike, and only while one of them shows (19a6a4a).
-        let shows_activities = island.as_ref().is_some_and(|i| i.visible());
+        let shows_activities = island.as_ref().is_some_and(|i| i.visible()) || chips.as_ref().is_some_and(|c| c.wanted());
         if shows_activities && activity_watch.is_none() {
             let target = dock.hwnd(otb_dock::surfaces::Piece::Apps).0 as isize;
             activity_watch = otb_activity::watch::ActivityWatcher::start(Arc::new(move || {
@@ -594,8 +600,17 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
         } else if !shows_activities {
             activity_watch = None;
         }
-        if let (Some(watch), Some(island)) = (&activity_watch, &mut island) {
-            island.set_activities(watch.found());
+        if let Some(watch) = &activity_watch {
+            let found = watch.found();
+            if let Some(island) = &mut island {
+                island.set_activities(found.clone());
+            }
+            if let Some(row) = &mut chips {
+                row.set_activities(found);
+            }
+        }
+        if let Some(row) = &mut chips {
+            row.frame(&mut comp, &device);
         }
         if let Some(island) = &mut island {
             if let Some(latest) = notice_sub.as_ref().and_then(|s| s.receiver().try_iter().last()) {
@@ -790,7 +805,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             pacer.wait_frame();
             continue;
         }
-        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(now_bar.as_ref().and_then(|b| b.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
+        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(now_bar.as_ref().and_then(|b| b.next_wake())).chain(chips.as_ref().and_then(|c| c.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
         let mut wait = next.map_or(INFINITE, |w| w.min(Duration::from_secs(3600)).as_millis() as u32);
         if tray_pending.is_some() {
             // Waiting for the revealed taskbar's rescan.
@@ -816,6 +831,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     drop(hook);
     drop(notice_sub);
     drop(island);
+    drop(chips);
     drop(now_bar);
     drop(quick);
     drop(notice_panel);

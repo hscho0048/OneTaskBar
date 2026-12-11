@@ -220,6 +220,10 @@ pub fn run(args: &[String]) -> i32 {
     // `--now-bar`: the sample track in the Now Bar beside the dock's start piece at 1 s, opened at 3 s, folded at 6 s.
     let mut now_bar = args.iter().any(|a| a == "--now-bar").then(|| otb_launcher::now_bar::NowBar::new(&comp, None, None).ok()).flatten();
     let mut now_step = 0u8;
+    // `--chips`: sample activities (a timer, a stopwatch, a recording) beside the Now Bar at 1 s; the first opens
+    // into its card at 4 s.
+    let mut chips = args.iter().any(|a| a == "--chips").then(|| otb_launcher::activity_chips::ActivityChips::new(&comp).ok()).flatten();
+    let mut chips_step = 0u8;
     let mut quick_rest = 0u64;
     let mut calendar_rest = 0u64;
     // `--topbar`: the top status bar along the top as well.
@@ -437,7 +441,31 @@ pub fn run(args: &[String]) -> i32 {
                 bar.press_capsule();
                 println!("now bar folded: {}, paints so far: {}", !bar.expanded(), bar.painted());
             }
+            if let Some(row) = &chips {
+                bar.set_waiting(row.waiting());
+            }
             bar.frame(&mut comp, &device);
+        }
+        if let Some(row) = &mut chips {
+            let at = started.elapsed();
+            if chips_step == 0 && at >= Duration::from_millis(1200) {
+                chips_step = 1;
+                use otb_activity::recordings::{ActivityItem, ActivityKind};
+                row.probe(vec![
+                    ActivityItem { kind: ActivityKind::Timer, running: true, seconds: 45.0, total: 180.0, ..Default::default() },
+                    ActivityItem { kind: ActivityKind::Stopwatch, running: true, seconds: 83.4, ..Default::default() },
+                    ActivityItem { kind: ActivityKind::Recording, running: true, seconds: 34.0, file: "C:\\Videos\\Captures\\clip.mp4".into(), ..Default::default() },
+                ]);
+            } else if chips_step == 1 && at >= Duration::from_secs(4) {
+                chips_step = 2;
+                row.press_chip(0);
+                println!("activity chip opened: {}", row.opened());
+            }
+            let mut start = windows::Win32::Foundation::RECT::default();
+            // SAFETY: plain window read.
+            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(dock.hwnd(Piece::Start), &mut start) };
+            row.set_line(Some(otb_launcher::now_bar::NowBarDock { monitor, start }), now_bar.as_ref().and_then(|b| b.capsule_right()));
+            row.frame(&mut comp, &device);
         }
         if let Some(panel) = &mut notice_panel {
             if notice_step == 0 && started.elapsed() >= Duration::from_secs(1) {
@@ -632,6 +660,12 @@ pub fn run(args: &[String]) -> i32 {
         }
         if let Some(w) = now_bar.as_ref().and_then(|b| b.next_wake()) {
             wait = wait.min(w);
+        }
+        if let Some(w) = chips.as_ref().and_then(|r| r.next_wake()) {
+            wait = wait.min(w);
+        }
+        if chips.is_some() && chips_step < 2 {
+            wait = wait.min(Duration::from_millis(50));
         }
         if now_bar.is_some() && now_step < 3 {
             wait = wait.min(Duration::from_millis(50));
