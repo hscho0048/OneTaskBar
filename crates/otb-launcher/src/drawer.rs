@@ -3,7 +3,9 @@
 //! (`apps-layout.json`, else the catalog by name) in up to six columns scrolled by the wheel, folders opening in
 //! place, the search field (typing hands over to search) and the app count below.
 //!
-//! ponytail: the app and folder menus, dragging tiles, folder renaming and the arrival motion come later.
+//! A right click on a tile opens its menu (`DrawerWindow.AppMenu`, the shared tile menu with hiding and new folders).
+//!
+//! ponytail: dragging tiles, typing a folder's name in place and the arrival motion come later.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -56,6 +58,9 @@ pub struct Drawer {
     requests: Vec<DrawerRequest>,
     close: bool,
     blink_at: Option<Instant>,
+    /// A tile's menu to show (the tile and the screen point), then the one showing.
+    ask: Option<(usize, windows::Win32::Foundation::POINT)>,
+    tile_menu: Option<crate::tile_menu::TileMenu>,
 }
 
 /// Every app (not folder) in `nodes`, folders' included.
@@ -79,6 +84,8 @@ impl Drawer {
             requests: Vec::new(),
             close: false,
             blink_at: None,
+            ask: None,
+            tile_menu: None,
         }
     }
 
@@ -137,6 +144,20 @@ impl Drawer {
             p.paragraph(&name, 12.0, 400, TextAlign::Center, Rect::from_ltrb(cell.left + 4.0, icon.bottom + 8.0, cell.right - 4.0, icon.bottom + 42.0), ink)
         })
     }
+    /// The app screen as stored now (else the catalog by name) and the hidden apps; an open folder that is gone closes.
+    fn reload_tiles(&mut self) {
+        self.tiles = self.store.load_typed::<Vec<StartNode>>("apps-layout.json").ok().flatten().unwrap_or_default();
+        if self.tiles.is_empty() {
+            // No app screen saved yet: the catalog by name.
+            let mut apps: Vec<otb_storage::CatalogApp> = self.store.load_typed("apps.json").ok().flatten().unwrap_or_default();
+            apps.sort_by_key(|a| a.name.to_lowercase());
+            self.tiles = apps.into_iter().map(|a| StartNode { key: a.app_id.to_lowercase(), name: Some(a.name), app_id: Some(a.app_id), ..Default::default() }).collect();
+        }
+        self.hidden = self.store.hidden_apps().unwrap_or_default();
+        if self.folder.as_ref().is_some_and(|key| !self.tiles.iter().any(|t| &t.key == key)) {
+            self.folder = None;
+        }
+    }
 }
 
 impl PanelContent for Drawer {
@@ -161,18 +182,46 @@ impl PanelContent for Drawer {
     }
 
     fn load(&mut self) {
-        self.tiles = self.store.load_typed::<Vec<StartNode>>("apps-layout.json").ok().flatten().unwrap_or_default();
-        if self.tiles.is_empty() {
-            // No app screen saved yet: the catalog by name.
-            let mut apps: Vec<otb_storage::CatalogApp> = self.store.load_typed("apps.json").ok().flatten().unwrap_or_default();
-            apps.sort_by_key(|a| a.name.to_lowercase());
-            self.tiles = apps.into_iter().map(|a| StartNode { key: a.app_id.to_lowercase(), name: Some(a.name), app_id: Some(a.app_id), ..Default::default() }).collect();
-        }
-        self.hidden = self.store.hidden_apps().unwrap_or_default();
+        self.reload_tiles();
         (self.show_hidden, self.folder, self.scroll, self.close) = (false, None, 0.0, false);
         otb_widgets::text_field_host::set_focus(&mut self.field.borrow_mut(), HWND(self.window as *mut _), true, now_ms());
         self.field.borrow_mut().clear(now_ms());
         self.blink_at = Some(Instant::now() + Duration::from_millis(u64::from(TextField::blink_milliseconds())));
+    }
+
+    /// A right click on a tile: its menu.
+    fn context(&mut self, id: i32) {
+        let index = (id - TILES) as usize;
+        if id >= TILES && index < self.current().len() {
+            let mut at = windows::Win32::Foundation::POINT::default();
+            // SAFETY: plain cursor read.
+            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut at) };
+            self.ask = Some((index, at));
+        }
+    }
+
+    fn take_menu(&mut self) -> Option<(Vec<otb_widgets::glass_menu::GlassMenuItem>, windows::Win32::Foundation::POINT)> {
+        let (index, at) = self.ask.take()?;
+        let node = self.current().get(index)?.clone();
+        let hidden = |key: &str| self.hidden.iter().any(|h| h.eq_ignore_ascii_case(key));
+        let name = |n: &StartNode| n.name.clone().unwrap_or_default();
+        let place = crate::tile_menu::TilePlace { file: "apps-layout.json", top: &self.tiles, open_folder: self.folder.as_deref(), drawer: true, hidden: &hidden, name: &name };
+        let (items, menu) = crate::tile_menu::TileMenu::build(&self.store, &place, &node);
+        self.tile_menu = Some(menu);
+        Some((items, at))
+    }
+
+    fn menu_chosen(&mut self, id: i32) {
+        let Some(menu) = self.tile_menu.take() else { return };
+        match menu.apply(&self.store, id) {
+            crate::tile_menu::TileChange::None => {}
+            // ponytail: the folder opens; typing its name in place comes with the folder name field.
+            crate::tile_menu::TileChange::Rename(folder) => {
+                self.reload_tiles();
+                self.folder = Some(folder);
+            }
+            _ => self.reload_tiles(),
+        }
     }
 
     fn left(&mut self) {

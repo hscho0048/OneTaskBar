@@ -9,6 +9,8 @@ pub mod drawer;
 pub mod hud;
 pub mod overview;
 pub mod switcher;
+pub mod system_actions;
+pub mod tile_menu;
 pub mod search;
 pub mod start;
 pub mod media_card;

@@ -55,9 +55,25 @@ pub enum StartRequest {
     Search(String),
     /// One TaskBar's settings.
     Settings,
-    /// The power menu.
-    Power,
 }
+
+/// A menu Start shows next: the power key's, or a tile's.
+enum Ask {
+    Power(windows::Win32::Foundation::POINT),
+    Tile(usize, windows::Win32::Foundation::POINT),
+}
+
+fn cursor() -> windows::Win32::Foundation::POINT {
+    let mut at = windows::Win32::Foundation::POINT::default();
+    // SAFETY: plain cursor read.
+    let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut at) };
+    at
+}
+
+const POWER_LOCK: i32 = 1;
+const POWER_SLEEP: i32 = 2;
+const POWER_SHUT_DOWN: i32 = 3;
+const POWER_RESTART: i32 = 4;
 
 /// The file the shell starts for a tile: `shell:AppsFolder\<AUMID>` for a packaged app, else its target or program.
 pub fn tile_file(node: &StartNode) -> String {
@@ -101,6 +117,11 @@ pub struct Start {
     requests: Vec<StartRequest>,
     close: bool,
     blink_at: Option<Instant>,
+    ask: Option<Ask>,
+    /// The tile menu showing, until its choice.
+    tile_menu: Option<crate::tile_menu::TileMenu>,
+    /// The power menu is showing.
+    power_menu: bool,
 }
 
 impl Start {
@@ -117,6 +138,17 @@ impl Start {
             requests: Vec::new(),
             close: false,
             blink_at: None,
+            ask: None,
+            tile_menu: None,
+            power_menu: false,
+        }
+    }
+
+    /// The pins as stored now (after a menu changed them); an open folder that is gone closes.
+    fn reload_tiles(&mut self) {
+        self.tiles = self.store.load_typed::<Vec<StartNode>>("start-pins.json").ok().flatten().unwrap_or_default();
+        if self.folder.as_ref().is_some_and(|key| !self.tiles.iter().any(|t| &t.key == key)) {
+            self.folder = None;
         }
     }
 
@@ -224,7 +256,7 @@ impl PanelContent for Start {
     }
 
     fn load(&mut self) {
-        self.tiles = self.store.load_typed::<Vec<StartNode>>("start-pins.json").ok().flatten().unwrap_or_default();
+        self.reload_tiles();
         let catalog: Vec<otb_storage::CatalogApp> = self.store.load_typed("apps.json").ok().flatten().unwrap_or_default();
         self.names = catalog.into_iter().map(|a| (a.app_id, a.name)).collect();
         (self.folder, self.page, self.close) = (None, 0, false);
@@ -374,7 +406,7 @@ impl PanelContent for Start {
                 self.requests.push(StartRequest::Settings);
                 self.close = true;
             }
-            _ if id == TOOLS + 3 => self.requests.push(StartRequest::Power),
+            _ if id == TOOLS + 3 => self.ask = Some(Ask::Power(cursor())),
             TILES.. => {
                 let Some(node) = self.current().get((id - TILES) as usize).cloned() else { return };
                 if node.is_folder() {
@@ -390,6 +422,60 @@ impl PanelContent for Start {
 
     fn wants_close(&mut self) -> bool {
         std::mem::take(&mut self.close)
+    }
+
+    /// A right click on a tile: its menu (`Context`).
+    fn context(&mut self, id: i32) {
+        if id >= TILES && ((id - TILES) as usize) < self.current().len() {
+            self.ask = Some(Ask::Tile((id - TILES) as usize, cursor()));
+        }
+    }
+
+    fn take_menu(&mut self) -> Option<(Vec<otb_widgets::glass_menu::GlassMenuItem>, windows::Win32::Foundation::POINT)> {
+        use otb_widgets::glass_menu::GlassMenuItem;
+        match self.ask.take()? {
+            // The C# power menu: lock, sleep, shut down, restart.
+            Ask::Power(at) => {
+                self.power_menu = true;
+                let item = |id, text: &str, glyph| GlassMenuItem { glyph: Some(glyph), ..GlassMenuItem::action(id, otb_i18n::t(text)) };
+                Some((vec![item(POWER_LOCK, "잠금", "lock"), item(POWER_SLEEP, "절전", "moon"), item(POWER_SHUT_DOWN, "전원 끄기", "power"), item(POWER_RESTART, "다시 시작", "rotation")], at))
+            }
+            Ask::Tile(index, at) => {
+                let node = self.current().get(index)?.clone();
+                let names = &self.names;
+                let name = |n: &StartNode| n.app_id.as_ref().and_then(|id| names.get(id)).cloned().or_else(|| n.name.clone()).unwrap_or_default();
+                let place = crate::tile_menu::TilePlace { file: "start-pins.json", top: &self.tiles, open_folder: self.folder.as_deref(), drawer: false, hidden: &|_| false, name: &name };
+                let (items, menu) = crate::tile_menu::TileMenu::build(&self.store, &place, &node);
+                self.tile_menu = Some(menu);
+                Some((items, at))
+            }
+        }
+    }
+
+    fn menu_chosen(&mut self, id: i32) {
+        if std::mem::take(&mut self.power_menu) {
+            use crate::system_actions::{PowerAction, run};
+            let action = match id {
+                POWER_LOCK => PowerAction::Lock,
+                POWER_SLEEP => PowerAction::Sleep,
+                POWER_SHUT_DOWN => PowerAction::ShutDown,
+                POWER_RESTART => PowerAction::Restart,
+                _ => return,
+            };
+            self.close = true;
+            run(action);
+            return;
+        }
+        let Some(menu) = self.tile_menu.take() else { return };
+        match menu.apply(&self.store, id) {
+            crate::tile_menu::TileChange::None => {}
+            // ponytail: the folder opens; typing its name in place (`EditName`) comes with the folder name field.
+            crate::tile_menu::TileChange::Rename(folder) => {
+                self.reload_tiles();
+                (self.folder, self.page) = (Some(folder), 0);
+            }
+            _ => self.reload_tiles(),
+        }
     }
 }
 

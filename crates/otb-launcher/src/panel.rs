@@ -891,7 +891,9 @@ impl<C: PanelContent> Panel<C> {
         }
         if let Some((items, at)) = self.content.take_menu() {
             // After the panel is drawn: blocks in the menu's own loop until a choice or a press elsewhere, the panel open
-            // under it.
+            // under it. ponytail: while it shows the owner's loop waits (the dock's clock, the island, the shell
+            // notices catch up when it goes), as C++'s modal menus; a frame callback inside the menu's loop if that
+            // ever shows.
             let look = self.look;
             let host = self.menu.get_or_insert_with(|| otb_widgets::glass_menu_host::GlassMenuHost::new(device, look));
             let chosen = host.run(comp, device, items, at);
