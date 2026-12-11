@@ -98,9 +98,20 @@ pub struct TrayView {
     requests: Vec<(String, bool)>,
     /// On a vertical dock the cells stack down the status column.
     vertical: bool,
+    /// The cells' size across the pill: the dock's 44, the top bar's 26 (0 means the dock's).
+    cross: f32,
 }
 
 impl TrayView {
+    fn cross(&self) -> f32 {
+        if self.cross > 0.0 { self.cross } else { HEIGHT }
+    }
+
+    /// The cells' size across a band other than the dock's (the top bar's 26).
+    pub fn set_cross(&mut self, cross: f32) {
+        self.cross = cross;
+    }
+
     pub fn set_source(&mut self, source: Option<Arc<PinnedTraySource>>) {
         self.detach();
         self.source = source;
@@ -108,7 +119,7 @@ impl TrayView {
     }
 
     /// Follows the source for the status window `host` (dock shown).
-    pub(crate) fn attach(&mut self, host: usize) {
+    pub fn attach(&mut self, host: usize) {
         if let Some(source) = &self.source {
             source.subscribe(host);
             source.set_host_visible(true);
@@ -118,7 +129,7 @@ impl TrayView {
     }
 
     /// Stops following (dock hidden).
-    pub(crate) fn detach(&mut self) {
+    pub fn detach(&mut self) {
         if let Some(source) = &self.source
             && self.host != 0
         {
@@ -158,7 +169,7 @@ impl TrayView {
     }
 
     /// Takes the source's current items; keeps the pictures of unchanged ones. True when they changed.
-    pub(crate) fn update(&mut self) -> bool {
+    pub fn update(&mut self) -> bool {
         // Without a source the list is whatever was shown last (cleared with the source by `set_source`).
         let Some(source) = &self.source else {
             return false;
@@ -196,13 +207,14 @@ impl TrayView {
 
     fn hit(&self, x: f32, y: f32) -> Option<usize> {
         let (along, across) = if self.vertical { (y - self.start, x) } else { (x - self.start, y) };
-        (along >= 0.0 && along < self.slots as f32 * CELL && (0.0..HEIGHT).contains(&across)).then(|| (along / CELL) as usize)
+        (along >= 0.0 && along < self.slots as f32 * CELL && (0.0..self.cross()).contains(&across)).then(|| (along / CELL) as usize)
     }
 
     /// Cell `index` on the pill (`PinnedTrayView::Cell`).
     fn cell(&self, index: usize) -> Rect {
         let at = self.start + index as f32 * CELL;
-        if self.vertical { Rect::from_ltrb(0.0, at, HEIGHT, at + CELL) } else { Rect::from_ltrb(at, 0.0, at + CELL, HEIGHT) }
+        let cross = self.cross();
+        if self.vertical { Rect::from_ltrb(0.0, at, cross, at + CELL) } else { Rect::from_ltrb(at, 0.0, at + CELL, cross) }
     }
 
     fn cancel(&mut self) {
@@ -304,7 +316,8 @@ impl TrayView {
                 slot.ink = neutral(image).then_some(key);
             }
             if let Some(bitmap) = &slot.bitmap {
-                let factor = 18.0 / image.width.max(image.height) as f32;
+                // 16 in a band of 26 or less, 18 on the dock (`PinnedTrayView::Draw`).
+                let factor = if self.cross() <= 26.0 { 16.0 } else { 18.0 } / image.width.max(image.height) as f32;
                 let (w, h) = (image.width as f32 * factor, image.height as f32 * factor);
                 let opacity = if Some(i) == self.down { 0.6 } else { 1.0 };
                 // SAFETY: draw on the live context.

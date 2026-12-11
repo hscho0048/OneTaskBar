@@ -304,7 +304,8 @@ impl Takeover {
             owner_start_time_100ns: query_process_info(me).map_or(0, |i| i.2),
             saved_taskbar_state: changes_state.then_some(original),
             windows: entries,
-            appbars: Vec::new(),
+            // Bands reserved by the bars (the top bar's) share the lease; they stay as they are.
+            appbars: LeaseStore::new(&self.lease).load().ok().flatten().map(|r| r.appbars).unwrap_or_default(),
         };
         if let Err(error) = LeaseStore::new(&self.lease).save_atomic(&registry) {
             tracing::warn!(%error, "takeover lease not written: taskbar left alone");
@@ -377,7 +378,18 @@ impl Takeover {
             tracing::info!(original, "taskbar state restored");
         }
         if !self.held.is_empty() {
-            let _ = std::fs::remove_file(&self.lease);
+            // The taskbars' part of the lease goes; a band still reserved keeps its entry.
+            let store = LeaseStore::new(&self.lease);
+            match store.load().ok().flatten() {
+                Some(mut registry) if !registry.appbars.is_empty() => {
+                    registry.windows.clear();
+                    registry.saved_taskbar_state = None;
+                    let _ = store.save_atomic(&registry);
+                }
+                _ => {
+                    let _ = std::fs::remove_file(&self.lease);
+                }
+            }
             tracing::info!("taskbars restored");
         }
         self.held.clear();

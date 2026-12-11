@@ -200,6 +200,13 @@ fn secondary_dock(comp: &mut WinComp, device: &GraphicsDevice, settings: &DockSe
     Ok(dock)
 }
 
+/// The monitor a full-screen app took (the window in front), so only the docks and bar there go away.
+fn fullscreen_monitor() -> usize {
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+    // SAFETY: plain foreground and monitor lookups.
+    unsafe { MonitorFromWindow(windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow(), MONITOR_DEFAULTTONEAREST) }.0 as usize
+}
+
 /// The dock and the loop: pump, frame, then one paced frame while something moves, else sleep until a message or
 /// the clock.
 fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::core::Result<()> {
@@ -243,7 +250,10 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     dock.set_seconds(settings.seconds);
     dock.set_services(DockServices { audio: Some(Arc::new(AudioService::new_win32())), wifi: Some(Arc::new(WifiService::new_win32())) });
     let tray_source = Arc::new(PinnedTraySource::start());
-    dock.set_tray_source(Some(Arc::clone(&tray_source)));
+    // The pinned tray sits on the dock, or on the top bar while there is one (set below).
+    if !settings.top_bar {
+        dock.set_tray_source(Some(Arc::clone(&tray_source)));
+    }
     let loaded = load_dock_pins(&store);
     dock.set_pins(loaded.pins.clone(), &loaded.order);
     dock.show(&mut comp, &device)?;
@@ -263,10 +273,11 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     let mut top_bar = if settings.top_bar {
         let services = DockServices { audio: Some(Arc::new(AudioService::new_win32())), wifi: Some(Arc::new(WifiService::new_win32())) };
         let mut bar = otb_dock::topbar::TopBar::new(&comp, monitor, services).inspect_err(|e| tracing::warn!(%e, "top bar")).ok();
-        if let Some(bar) = &mut bar
-            && let Err(e) = bar.show(&mut comp, &device)
-        {
-            tracing::warn!(%e, "top bar not shown");
+        if let Some(bar) = &mut bar {
+            bar.set_tray_source(Some(Arc::clone(&tray_source)));
+            if let Err(e) = bar.show(&mut comp, &device) {
+                tracing::warn!(%e, "top bar not shown");
+            }
         }
         bar
     } else {
@@ -280,6 +291,11 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     if settings.replace_live_tray && !live_tray {
         tracing::info!("side dock: DockReplaceLiveTray ignored, auto-hide kept");
     }
+    // Replace mode with the top bar: its band is reserved (lease first), so windows keep clear of it.
+    let top_band = match (&replace, &top_bar) {
+        (Some(lease), Some(bar)) => otb_dock::topbar::TopBand::reserve(bar, lease),
+        _ => None,
+    };
     let mut takeover = replace.map(|lease| otb_dock::takeover::Takeover::new(lease, live_tray));
     if let Some(hold) = &mut takeover
         && !hold.take()
@@ -292,6 +308,9 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     // Replace mode keeping Windows' auto-hide: the taskbar is down, so a tray click reveals it first.
     let tray_needs_reveal = |hold: &Option<otb_dock::takeover::Takeover>| hold.is_some() && !live_tray && otb_dock::takeover::windows_auto_hide();
     dock.set_tray_reveal(tray_needs_reveal(&takeover));
+    if let Some(bar) = &mut top_bar {
+        bar.set_tray_reveal(tray_needs_reveal(&takeover));
+    }
     // A tray click waiting for the revealed taskbar's buttons: (key, context menu, scans before, since).
     let mut tray_pending: Option<(String, bool, u32, std::time::Instant)> = None;
     // While revealed: when to look whether the tray is still in use.
@@ -304,11 +323,8 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     // A full-screen app in front: the dock and its reveal strip go away (feeds stopped) until it leaves.
     let _fullscreen_watch = control::FullscreenWatch::start(control.hwnd());
     let mut concealed = false;
-    if control::fullscreen_now() {
-        dock.conceal(&mut comp, &device, true)?;
-        concealed = true;
-        tracing::info!("full screen at start: dock concealed");
-    }
+    // Full screen at start goes through the same path as a notice (below).
+    let mut fullscreen_pending = control::fullscreen_now().then_some(true);
 
     let pacer = FramePacer::new();
     let mut msg = MSG::default();
@@ -323,23 +339,24 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                 DispatchMessageW(&msg);
             }
         }
-        if let Some(fullscreen) = control::take_fullscreen()
+        if let Some(fullscreen) = fullscreen_pending.take().or_else(control::take_fullscreen)
             && fullscreen != concealed
         {
             concealed = fullscreen;
-            dock.conceal(&mut comp, &device, fullscreen)?;
-            // ponytail: every dock hides for a full-screen app; per monitor needs the full-screen window's monitor.
-            for (_, other) in &mut others {
-                other.conceal(&mut comp, &device, fullscreen)?;
+            // Only what is on the full-screen app's monitor goes away; all comes back when it ends.
+            let on = fullscreen.then(fullscreen_monitor);
+            dock.conceal(&mut comp, &device, on == Some(monitor.0 as usize))?;
+            for (at, other) in &mut others {
+                other.conceal(&mut comp, &device, on == Some(*at))?;
             }
             if let Some(bar) = &mut top_bar {
-                if fullscreen {
+                if on == Some(monitor.0 as usize) {
                     bar.hide();
-                } else {
+                } else if !bar.visible() {
                     bar.show(&mut comp, &device)?;
                 }
             }
-            tracing::info!(fullscreen, "dock concealed for a full-screen app");
+            tracing::info!(fullscreen, "docks concealed on the full-screen app's monitor");
         }
         let events = control::take_events();
         if events & control::TASKBAR_CREATED != 0 {
@@ -385,11 +402,18 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             }
             if takeover.as_ref().is_none_or(|h| !h.revealed()) {
                 dock.set_tray_reveal(tray_needs_reveal(&takeover));
+                if let Some(bar) = &mut top_bar {
+                    bar.set_tray_reveal(tray_needs_reveal(&takeover));
+                }
             }
         }
         // Tray clicks with the taskbar down (`AppControl::ShowTray`): reveal, wait for its buttons (a rescan, 1 s at
         // most), click, then hold it again once the tray's flyout or menu is done with.
-        for (key, context) in dock.take_tray_requests() {
+        let mut tray_requests = dock.take_tray_requests();
+        if let Some(bar) = &mut top_bar {
+            tray_requests.extend(bar.take_tray_requests());
+        }
+        for (key, context) in tray_requests {
             let revealed = takeover.as_mut().is_some_and(|hold| hold.reveal(true));
             if revealed {
                 tray_pending = Some((key, context, tray_source.counts().scans, std::time::Instant::now()));
@@ -490,6 +514,8 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     }
     // The taskbar comes back before the dock goes.
     drop(taskbar_events);
+    // The band first, so the taskbars' restore finds no band left and removes the lease.
+    drop(top_band);
     drop(takeover);
     drop(hook);
     drop(top_bar);

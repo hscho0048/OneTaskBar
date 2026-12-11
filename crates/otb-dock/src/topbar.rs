@@ -4,8 +4,8 @@
 //! are light or dark by the wallpaper behind each piece.
 //!
 //! The values come from the dock's feeds (audio, Wi-Fi, power, input language by events, no 700 ms IME polling);
-//! the ink is read from the screen only when something behind may have changed (shown, settings or wallpaper,
-//! foreground after a pause), never on a timer. Not here yet: the media chip and its card, notification app icons,
+//! the ink is read from the strip just below the bar only when something behind may have changed (shown, settings
+//! or wallpaper, foreground after a pause), never on a timer. Not here yet: the media chip and its card, notification app icons,
 //! the full-screen black band, the charge animation, the pinned tray and the replace mode's reserved band.
 
 use std::cell::RefCell;
@@ -21,7 +21,7 @@ use otb_widgets::text::{TextAlign, draw_text, measure_text_width};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP};
 use windows::core::Result as WinResult;
 
 use crate::feeds::{DockServices, Feeds};
@@ -60,11 +60,16 @@ pub struct TopLayout {
     pub time_width: f32,
     pub parts: Vec<(TopHit, f32, f32)>,
     pub right_width: f32,
+    /// Where the pinned tray starts on the right piece.
+    pub tray_at: f32,
 }
 
 impl TopLayout {
-    pub fn compute(time_width: f32, date_width: f32, language_width: f32, battery: bool) -> Self {
+    /// `tray(at, available)` lays the pinned tray out after the chevron and returns its length (the room it gets is
+    /// what the screen `width` leaves, 24 to 288).
+    pub fn compute(time_width: f32, date_width: f32, language_width: f32, battery: bool, width: f32, tray: impl FnOnce(f32, f32) -> f32) -> Self {
         let pill = 8.0 + time_width + 8.0 + date_width + 8.0;
+        let status = 8.0 + 15.0 + 5.0 + 14.0 + if battery { 7.0 + 46.0 } else { 0.0 } + 4.0 + 6.0;
         let mut parts = Vec::new();
         let mut x = 0.0;
         let mut add = |hit, w: f32| {
@@ -76,8 +81,14 @@ impl TopLayout {
         // The bell alone until notification apps are shown.
         add(TopHit::Notices, 7.0 + 12.0 + 7.0 + 6.0);
         add(TopHit::Tray, 11.0 + 4.0);
-        add(TopHit::Status, 8.0 + 15.0 + 5.0 + 14.0 + if battery { 7.0 + 46.0 } else { 0.0 } + 4.0 + 6.0);
-        Self { pill, time_width, parts, right_width: x + 4.0 }
+        let tray_at = x;
+        x += tray(tray_at, (width - pill - tray_at - status - 100.0).clamp(24.0, 288.0));
+        let mut add = |hit, w: f32| {
+            parts.push((hit, x, w));
+            x += w;
+        };
+        add(TopHit::Status, status);
+        Self { pill, time_width, parts, right_width: x + 4.0, tray_at }
     }
 
     /// The right piece's part under `x` DIPs.
@@ -100,6 +111,8 @@ pub struct TopBar {
     monitor: HMONITOR,
     services: DockServices,
     feeds: Option<Feeds>,
+    /// The pinned tray, here instead of on the dock while the bar is up (`SetPinnedTray`).
+    tray: crate::tray_view::TrayView,
     status: StatusScene,
     time: String,
     date: String,
@@ -136,15 +149,12 @@ impl TopBar {
                         tracking = unsafe { TrackMouseEvent(&mut track) }.is_ok();
                     }
                     WM_MOUSELEAVE => tracking = false,
-                    WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {}
+                    WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_CAPTURECHANGED | otb_system::PINNED_TRAY_CHANGED => {}
                     _ => return None,
                 }
                 sink.borrow_mut().push((is_left, msg, x, y));
                 Some(LRESULT(0))
             })));
-            // The ink read off the screen must not see the bar itself (Windows 10 2004 and later).
-            // SAFETY: a display affinity on this piece's own window; refused on older systems, which is harmless.
-            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetWindowDisplayAffinity(hwnd, windows::Win32::UI::WindowsAndMessaging::WDA_EXCLUDEFROMCAPTURE) };
             Ok(surface)
         };
         let left = make(true, "One TaskBar \u{b7} top bar left")?;
@@ -162,7 +172,12 @@ impl TopBar {
             time: String::new(),
             date: String::new(),
             clock_due: None,
-            layout: TopLayout::compute(0.0, 0.0, 0.0, false),
+            layout: TopLayout::compute(0.0, 0.0, 0.0, false, 0.0, |_, _| 0.0),
+            tray: {
+                let mut tray = crate::tray_view::TrayView::default();
+                tray.set_cross(BAND);
+                tray
+            },
             hover: None,
             down: None,
             light: [true; 2],
@@ -177,17 +192,26 @@ impl TopBar {
         })
     }
 
-    /// Lets screenshots see the bar (previews and checks); its own ink reads then see it too.
-    #[doc(hidden)]
-    pub fn allow_capture(&self) {
-        for piece in [&self.left, &self.right] {
-            // SAFETY: resets the display affinity of this bar's own window.
-            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetWindowDisplayAffinity(piece.hwnd(), windows::Win32::UI::WindowsAndMessaging::WDA_NONE) };
-        }
-    }
-
     pub fn visible(&self) -> bool {
         self.visible
+    }
+
+    /// The pinned tray moves here from the dock while the bar is up.
+    pub fn set_tray_source(&mut self, source: Option<Arc<otb_system::PinnedTraySource>>) {
+        self.tray.set_source(source);
+        if self.visible {
+            self.tray.attach(self.right.hwnd().0 as usize);
+        }
+        self.dirty = true;
+    }
+
+    /// With the taskbar hidden, tray clicks are handed to the owner (as on the dock).
+    pub fn set_tray_reveal(&mut self, needed: bool) {
+        self.tray.set_defer(needed);
+    }
+
+    pub fn take_tray_requests(&mut self) -> Vec<(String, bool)> {
+        self.tray.take_requests()
     }
 
     pub fn take_actions(&mut self) -> Vec<TopAction> {
@@ -197,6 +221,7 @@ impl TopBar {
     /// Shows the bar: feeds on, clock read, laid out and placed, the ink read.
     pub fn show(&mut self, comp: &mut WinComp, device: &GraphicsDevice) -> WinResult<()> {
         if !self.visible {
+            self.tray.attach(self.right.hwnd().0 as usize);
             let feeds = Feeds::start(&self.services, self.right.hwnd());
             feeds.poll(&mut self.status);
             self.feeds = Some(feeds);
@@ -215,6 +240,7 @@ impl TopBar {
     /// Hidden (`Conceal`): nothing runs while it is away.
     pub fn hide(&mut self) {
         self.visible = false;
+        self.tray.detach();
         self.feeds = None;
         self.clock_due = None;
         self.left.hide();
@@ -268,15 +294,16 @@ impl TopBar {
         self.clock_due = Some(Instant::now() + Duration::from_millis(u64::from(60 - now.wSecond.min(59)) * 1000 - u64::from(now.wMilliseconds)));
     }
 
-    /// Reads the screen behind both pieces on a worker (a 32x2 shrink, `Luminance`); the result arrives by
-    /// `WM_NULL` and is taken in [`TopBar::frame`].
+    /// Reads the screen just below both pieces on a worker (a 32x2 shrink of the 2 px strip under each, `Luminance`):
+    /// the bar itself is never in it, and that strip is the wallpaper or the caption the band sits on. C++ read the
+    /// band itself (plan §9.1). The result arrives by `WM_NULL` and is taken in [`TopBar::frame`].
     fn read_ink(&mut self) {
         self.ink_at = None;
         let areas = [&self.left, &self.right].map(|piece| {
             let mut r = RECT::default();
             // SAFETY: plain window read.
             let _ = unsafe { GetWindowRect(piece.hwnd(), &mut r) };
-            r
+            RECT { top: r.bottom, bottom: r.bottom + 2, ..r }
         });
         let out = Arc::clone(&self.ink_read);
         let wake = self.right.hwnd().0 as isize;
@@ -308,13 +335,16 @@ impl TopBar {
         let normal = formats.message(write, 11.5, 400, TextAlign::Leading, false)?;
         let small = formats.message(write, 11.0, 400, TextAlign::Center, false)?;
         let language = if self.status.input_label.is_empty() { "EN" } else { self.status.input_label.as_str() };
+        let wide = (info.rcMonitor.right - info.rcMonitor.left) as f32 / s;
+        let tray = &mut self.tray;
         self.layout = TopLayout::compute(
             measure_text_width(write, &semibold, &self.time),
             measure_text_width(write, &normal, &self.date),
             measure_text_width(write, &small, language),
             self.status.battery.is_some(),
+            wide,
+            |at, available| tray.layout(at, available, false),
         );
-        let wide = (info.rcMonitor.right - info.rcMonitor.left) as f32 / s;
         let px = |dip: f32| (dip * s + 0.5) as i32;
         let (top, band) = (info.rcMonitor.top, px(BAND));
         self.left.place(comp, info.rcMonitor.left + px(6.0), top, px(self.layout.pill + 8.0), band)?;
@@ -326,7 +356,7 @@ impl TopBar {
 
     fn paint(&mut self, comp: &WinComp, device: &GraphicsDevice) -> WinResult<()> {
         let (factory, generation, write) = (device.d2d_factory(), device.generation(), device.write_factory());
-        let (layout, status, light, hover) = (&self.layout, &self.status, self.light, self.hover);
+        let (layout, status, light, hover, tray) = (&self.layout, &self.status, self.light, self.hover, &self.tray);
         let (time, date) = (&self.time, &self.date);
         let Self { left, right, icons, geom_cache, paint_cache, .. } = self;
         icons.bind(generation);
@@ -364,6 +394,8 @@ impl TopBar {
             let mut dc = DrawCtx { ctx, factory, geom_cache, paint_cache, generation };
             let dark = !light[1];
             let _ = (|| -> WinResult<()> {
+                let formats = crate::status::formats(icons, write);
+                tray.draw(&mut dc, write, formats, words(1, 1.0))?;
                 for &(hit, x, w) in &layout.parts {
                     let over = hover == Some(hit);
                     match hit {
@@ -414,8 +446,41 @@ impl TopBar {
     /// Handles the pieces' pointer messages, the feeds, the clock and the ink; repaints what changed.
     pub fn frame(&mut self, comp: &mut WinComp, device: &GraphicsDevice) {
         let events = std::mem::take(&mut *self.queue.borrow_mut());
-        for (is_left, message, x, _y) in events {
+        for (is_left, message, x, y) in events {
             let scale = self.right.scale();
+            if !is_left {
+                if message == otb_system::PINNED_TRAY_CHANGED {
+                    if self.tray.update() {
+                        self.dirty = true;
+                    }
+                    continue;
+                }
+                match self.tray.pointer(message, x as f32 / scale, y as f32 / scale) {
+                    crate::tray_view::TrayPointer::Pass => {}
+                    crate::tray_view::TrayPointer::Repaint => {
+                        self.dirty = true;
+                        continue;
+                    }
+                    crate::tray_view::TrayPointer::Taken => {
+                        self.dirty = true;
+                        // SAFETY: capture while an icon is held; released on its button-up.
+                        unsafe {
+                            if message == WM_LBUTTONDOWN {
+                                windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(self.right.hwnd());
+                            } else {
+                                let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+                            }
+                        }
+                        continue;
+                    }
+                    crate::tray_view::TrayPointer::More => {
+                        // SAFETY: releases this thread's capture.
+                        let _ = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture() };
+                        self.outbox.push(TopAction::Open(TopHit::Tray));
+                        continue;
+                    }
+                }
+            }
             let at = if is_left { Some(TopHit::Clock).filter(|_| (x as f32 / scale) < self.layout.pill + 4.0) } else { self.layout.hit_right(x as f32 / scale) };
             match message {
                 WM_MOUSEMOVE | WM_MOUSELEAVE => {
@@ -484,6 +549,73 @@ impl TopBar {
     }
 }
 
+/// The top band reserved for the bar in replace mode (`TopBar::Reserve`): windows keep clear of it. Fail closed:
+/// the band goes into the guard's lease first (so a crash gives it back, `ABM_REMOVE`), and without that record it
+/// is not reserved. Given back (and its record removed) on drop.
+pub struct TopBand {
+    window: HWND,
+    lease: std::path::PathBuf,
+}
+
+impl TopBand {
+    pub fn reserve(bar: &TopBar, lease: &std::path::Path) -> Option<Self> {
+        use otb_guard::{AppBarLeaseEntry, GuardLeaseRegistry, LeaseStore, query_process_info};
+        use windows::Win32::UI::Shell::{ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_SETPOS, APPBARDATA, SHAppBarMessage};
+        let window = bar.right.hwnd();
+        let store = LeaseStore::new(lease);
+        let me = std::process::id();
+        let mut registry = store.load().ok().flatten().unwrap_or_else(|| GuardLeaseRegistry {
+            owner_pid: me,
+            owner_start_time_100ns: query_process_info(me).map_or(0, |i| i.2),
+            ..GuardLeaseRegistry::default()
+        });
+        registry.appbars.retain(|a| a.hwnd != window.0 as usize);
+        registry.appbars.push(AppBarLeaseEntry { hwnd: window.0 as usize, edge: ABE_TOP });
+        if let Err(error) = store.save_atomic(&registry) {
+            tracing::warn!(%error, "top band lease not written: band not reserved");
+            return None;
+        }
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // SAFETY: an initialised info block.
+        let _ = unsafe { GetMonitorInfoW(bar.monitor, &mut info) };
+        let band = (BAND * bar.right.scale() + 0.5) as i32;
+        let mut data = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: window, uCallbackMessage: windows::Win32::UI::WindowsAndMessaging::WM_APP + 151, ..Default::default() };
+        // SAFETY: registers this bar's own window as an appbar and reserves the band; removed in `Drop`.
+        unsafe {
+            if SHAppBarMessage(ABM_NEW, &mut data) == 0 {
+                let band = Self { window, lease: lease.to_path_buf() };
+                drop(band);
+                return None;
+            }
+            data.uEdge = ABE_TOP;
+            data.rc = RECT { left: info.rcMonitor.left, top: info.rcMonitor.top, right: info.rcMonitor.right, bottom: info.rcMonitor.top + band };
+            SHAppBarMessage(ABM_QUERYPOS, &mut data);
+            data.rc.bottom = data.rc.top + band;
+            SHAppBarMessage(ABM_SETPOS, &mut data);
+        }
+        tracing::info!(band, "top band reserved");
+        Some(Self { window, lease: lease.to_path_buf() })
+    }
+}
+
+impl Drop for TopBand {
+    fn drop(&mut self) {
+        use windows::Win32::UI::Shell::{ABM_REMOVE, APPBARDATA, SHAppBarMessage};
+        let mut data = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: self.window, ..Default::default() };
+        // SAFETY: removes this bar's own appbar registration (harmless when it was never made).
+        unsafe { SHAppBarMessage(ABM_REMOVE, &mut data) };
+        let store = otb_guard::LeaseStore::new(&self.lease);
+        if let Ok(Some(mut registry)) = store.load() {
+            registry.appbars.retain(|a| a.hwnd != self.window.0 as usize);
+            if registry.is_empty() {
+                let _ = std::fs::remove_file(&self.lease);
+            } else {
+                let _ = store.save_atomic(&registry);
+            }
+        }
+    }
+}
+
 /// The mean luminance (0 dark .. 1 light) of the screen in `area`, shrunk to 32x2 (`LiquidReadability.Sample`).
 fn luminance(area: RECT) -> Option<f64> {
     use windows::Win32::Graphics::Gdi::{
@@ -533,13 +665,19 @@ mod tests {
 
     #[test]
     fn the_bar_lays_out_its_parts_from_their_measured_words() {
-        let l = TopLayout::compute(30.0, 70.0, 12.0, true);
+        let l = TopLayout::compute(30.0, 70.0, 12.0, true, 1920.0, |at, available| {
+            assert_eq!((at, available), (33.0 + 28.0 + 32.0 + 15.0, 288.0), "the tray after the chevron, at most 288");
+            0.0
+        });
         assert_eq!(l.pill, 8.0 + 30.0 + 8.0 + 70.0 + 8.0);
         let widths: Vec<f32> = l.parts.iter().map(|p| p.2).collect();
         assert_eq!(widths, [33.0, 28.0, 32.0, 15.0, 8.0 + 15.0 + 5.0 + 14.0 + 53.0 + 10.0]);
         assert_eq!(l.right_width, widths.iter().sum::<f32>() + 4.0);
         assert_eq!((l.hit_right(1.0), l.hit_right(40.0), l.hit_right(l.right_width - 6.0)), (Some(TopHit::Capture), Some(TopHit::Language), Some(TopHit::Status)));
-        assert_eq!(TopLayout::compute(30.0, 70.0, 12.0, false).parts[4].2, 8.0 + 15.0 + 5.0 + 14.0 + 10.0, "no battery");
+        assert_eq!(TopLayout::compute(30.0, 70.0, 12.0, false, 1920.0, |_, _| 0.0).parts[4].2, 8.0 + 15.0 + 5.0 + 14.0 + 10.0, "no battery");
+        // Two tray icons push the status capsule along.
+        let tray = TopLayout::compute(30.0, 70.0, 12.0, true, 1920.0, |_, _| 48.0);
+        assert_eq!((tray.tray_at, tray.parts[4].1), (108.0, 108.0 + 48.0));
         assert_eq!((clock_text(0, 5), clock_text(13, 7), clock_text(12, 0)), ("12:05".into(), "1:07".into(), "12:00".into()));
     }
 }

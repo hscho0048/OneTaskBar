@@ -153,10 +153,6 @@ pub fn run(args: &[String]) -> i32 {
     let mut topbar = if args.iter().any(|a| a == "--topbar") {
         let services = DockServices { audio: Some(Arc::clone(&audio)), wifi: Some(Arc::new(WifiService::new_win32())) };
         let mut bar = otb_dock::topbar::TopBar::new(&comp, monitor, services).ok();
-        if let Some(bar) = &bar {
-            // So a screenshot of the preview shows it.
-            bar.allow_capture();
-        }
         if let Some(bar) = &mut bar
             && let Err(e) = bar.show(&mut comp, &device)
         {
