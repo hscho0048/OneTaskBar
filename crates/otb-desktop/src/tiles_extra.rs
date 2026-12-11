@@ -206,6 +206,61 @@ pub fn storage(tile: &WidgetTile, p: &mut TilePainter<'_, '_>, scheme: &TileSche
     Ok(())
 }
 
+/// The apps a tile of this size shows (6 x 2 when four wide, 2 x 2 when two rows, else a row).
+pub fn apps_room(columns: u32, rows: u32) -> usize {
+    (if columns >= 4 { 6 } else { 2 }) * (if rows >= 2 { 2 } else { 1 })
+}
+
+/// Press spots of the apps tile: the `i`th app.
+pub const SPOT_APP: i32 = 40;
+
+/// `AppsTile`: the dock's pinned apps in its order (the host gives them, cut to the room); a press opens one.
+pub fn apps(tile: &WidgetTile, p: &mut TilePainter<'_, '_>, scheme: &TileScheme) -> WinResult<()> {
+    let (w, h) = (tile.width(), tile.height());
+    if tile.apps.is_empty() {
+        return p.paragraph(&otb_i18n::t("독에 고정한 앱이 여기에 나옵니다"), 12.0, 400, TextAlign::Center, Rect::from_ltrb(12.0, h / 2.0 - 18.0, w - 12.0, h), scheme.muted);
+    }
+    let across = if tile.columns >= 4 { 6 } else { 2 };
+    let down = if tile.rows >= 2 { 2 } else { 1 };
+    let side = if tile.rows >= 2 { 52.0 } else { 44.0 };
+    let margin_x = if tile.columns >= 4 { 18.0 } else { 22.0 };
+    let margin_y = if tile.rows >= 2 { 24.0 } else { 0.0 };
+    let (cell_w, cell_h) = ((w - margin_x * 2.0) / across as f32, (h - margin_y * 2.0) / down as f32);
+    for (i, icon) in tile.apps.iter().take(across * down).enumerate() {
+        let x = margin_x + (i % across) as f32 * cell_w + (cell_w - side) / 2.0;
+        let y = margin_y + (i / across) as f32 * cell_h + (cell_h - side) / 2.0;
+        let r = Rect::from_ltrb(x, y, x + side, y + side);
+        // ponytail: the icon as decoded; C++ themed it into the squircle when that look is on.
+        match icon {
+            // SAFETY: draws a bitmap made on this canvas.
+            Some(bitmap) => unsafe {
+                p.dc.ctx.DrawBitmap(
+                    bitmap,
+                    Some(&windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F { left: r.left, top: r.top, right: r.right, bottom: r.bottom }),
+                    1.0,
+                    windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                    None,
+                    None,
+                )
+            },
+            None => p.named("apps", Point::new(x + side / 2.0, y + side / 2.0), side * 0.6, scheme.ink)?,
+        }
+        p.spot(SPOT_APP + i as i32, r);
+    }
+    Ok(())
+}
+
+/// `PhotoTile`: a picture from the Pictures folder (the host picks another every ten minutes).
+pub fn photo(tile: &WidgetTile, p: &mut TilePainter<'_, '_>, scheme: &TileScheme) -> WinResult<()> {
+    let (w, h) = (tile.width(), tile.height());
+    if let Some(bitmap) = &tile.photo {
+        return p.cover(bitmap, Rect::from_ltrb(0.0, 0.0, w, h), 28.0);
+    }
+    p.named("photo", Point::new(w / 2.0, h / 2.0 - 14.0), 40.0, scheme.ink)?;
+    let text = otb_i18n::t(if tile.preview { "사진 폴더의 사진" } else { "사진 폴더가 비어 있습니다" });
+    p.label(&text, 12.0, 400, TextAlign::Center, Rect::from_ltrb(8.0, h / 2.0 + 18.0, w - 8.0, h / 2.0 + 44.0), scheme.muted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

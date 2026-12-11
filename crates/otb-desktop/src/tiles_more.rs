@@ -30,9 +30,11 @@ pub fn draw(tile: &mut WidgetTile, family: &str, p: &mut TilePainter<'_, '_>, sc
         "todo" => crate::tiles_action::todo(tile, p, scheme),
         "weather" => crate::tiles_weather::weather(tile, p, scheme),
         "rain" => crate::tiles_weather::rain(tile, p, scheme),
+        "apps" => crate::tiles_extra::apps(tile, p, scheme),
+        "photo" => crate::tiles_extra::photo(tile, p, scheme),
         "gauges" => crate::tiles_clock::gauges(tile, p, scheme, &tile.levels.clone(), tile.ring),
         _ => {
-            // ponytail: until each family is ported its title shows in place of its content.
+            // A kind this build does not know (a newer data file): its title.
             let title = crate::catalog::find(family).map_or(family, |k| k.title);
             p.label(&otb_i18n::t(title), 13.0, 600, TextAlign::Center, otb_core::Rect::from_ltrb(0.0, 0.0, tile.width(), tile.height()), scheme.muted)
         }

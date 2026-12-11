@@ -65,6 +65,11 @@ pub struct WidgetTile {
     pub list_last: i32,
     /// The weather as the host last read it (`otb_system::weather::Weather`).
     pub weather: crate::tiles_weather::WeatherView,
+    /// The dock's pinned apps in its order, each with its icon once decoded (made on this widget's canvas).
+    pub apps: Vec<Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap>>,
+    /// The photo, decoded and scaled on a worker and made on this widget's canvas; `preview` in the gallery.
+    pub photo: Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap>,
+    pub preview: bool,
 }
 
 impl WidgetTile {

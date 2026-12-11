@@ -4,6 +4,7 @@ pub mod card;
 pub mod catalog;
 pub mod holidays;
 pub mod host;
+pub mod photos;
 pub mod picture;
 pub mod scheme;
 pub mod screens;
