@@ -394,6 +394,13 @@ fn run(shared: &Arc<Shared>) {
     }
 }
 
+/// Properties watched for change events. Only scalar ones: windows-rs 0.62 passes the event's `VARIANT newValue` to
+/// the implementation by value and drops (clears) it, while UI Automation clears its own copy too. A heap value
+/// (BoundingRectangle's SAFEARRAY, Name's BSTR) is then freed twice: `STATUS_HEAP_CORRUPTION` as soon as an
+/// auto-hidden taskbar slid in. Moves and renames are picked up by structure events and the fallback scan instead.
+const WATCHED_ROOT: [UIA_PROPERTY_ID; 1] = [UIA_IsOffscreenPropertyId];
+const WATCHED_ITEM: [UIA_PROPERTY_ID; 1] = [UIA_IsOffscreenPropertyId];
+
 fn register_handlers(automation: &IUIAutomation, root: Option<&IUIAutomationElement>, entries: &[Entry], events: &EventsHandler) {
     // SAFETY: handler registration with live elements and a live handler object.
     unsafe {
@@ -402,23 +409,15 @@ fn register_handlers(automation: &IUIAutomation, root: Option<&IUIAutomationElem
             return;
         };
         let _ = automation.AddStructureChangedEventHandler(root, TreeScope_Subtree, None, &events.structure);
-        let geometry = [UIA_BoundingRectanglePropertyId, UIA_IsOffscreenPropertyId];
-        let _ = automation.AddPropertyChangedEventHandlerNativeArray(
-            root,
-            TreeScope_Element,
-            None,
-            &events.property,
-            &geometry,
-        );
-        // App titles and the Windows clock must not trigger a full notification-area scan.
-        let per_item = [UIA_NamePropertyId, UIA_BoundingRectanglePropertyId, UIA_IsOffscreenPropertyId];
+        let _ = automation.AddPropertyChangedEventHandlerNativeArray(root, TreeScope_Element, None, &events.property, &WATCHED_ROOT);
+        // Per icon only, so app titles and the Windows clock never trigger a full notification-area scan.
         for entry in entries {
             let _ = automation.AddPropertyChangedEventHandlerNativeArray(
                 &entry.element,
                 TreeScope_Element,
                 None,
                 &events.property,
-                &per_item,
+                &WATCHED_ITEM,
             );
         }
     }
@@ -579,6 +578,16 @@ mod tests {
             println!("{:?} {}x{}", item.name, item.image.width, item.image.height);
         }
         assert!(counts.scans >= 1, "no scan within 8 s");
+    }
+
+    /// Regression for the double-freed `VARIANT` (see `WATCHED_ROOT`): only properties whose values hold no heap
+    /// memory may be watched.
+    #[test]
+    fn watched_properties_carry_no_heap_values() {
+        let heap = [UIA_NamePropertyId, UIA_BoundingRectanglePropertyId, UIA_AutomationIdPropertyId, UIA_ClassNamePropertyId];
+        for id in WATCHED_ROOT.iter().chain(WATCHED_ITEM.iter()) {
+            assert!(!heap.contains(id), "{id:?} carries a BSTR or SAFEARRAY");
+        }
     }
 
     #[test]
