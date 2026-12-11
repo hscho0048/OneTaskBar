@@ -229,6 +229,12 @@ pub fn run(args: &[String]) -> i32 {
         otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} start", otb_launcher::start::RADIUS, otb_launcher::PanelStyle::Launcher, otb_launcher::start::Start::new(otb_storage::DataStore::from_env())).ok()
     }).flatten();
     let mut start_step = 0u8;
+    // `--search TEXT`: the search window at 1 s with that question typed.
+    let search_query = args.iter().position(|a| a == "--search").map(|i| args.get(i + 1).cloned().unwrap_or_default());
+    let mut search_panel = search_query.is_some().then(|| {
+        otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} search", otb_launcher::search::RADIUS, otb_launcher::PanelStyle::Launcher, otb_launcher::search::Search::new(otb_storage::DataStore::from_env())).ok()
+    }).flatten();
+    let mut search_step = 0u8;
     let mut quick_rest = 0u64;
     let mut calendar_rest = 0u64;
     // `--topbar`: the top status bar along the top as well.
@@ -472,6 +478,18 @@ pub fn run(args: &[String]) -> i32 {
             row.set_line(Some(otb_launcher::now_bar::NowBarDock { monitor, start }), now_bar.as_ref().and_then(|b| b.capsule_right()));
             row.frame(&mut comp, &device);
         }
+        if let Some(panel) = &mut search_panel {
+            if search_step == 0 && started.elapsed() >= Duration::from_secs(1) {
+                search_step = 1;
+                if let Err(e) = panel.open(&mut comp, &device, dock_side) {
+                    eprintln!("search failed: {e}");
+                }
+                panel.content.set_query(search_query.as_deref().unwrap_or_default());
+                panel.repaint();
+                println!("search open: {}, apps: {}", panel.visible(), panel.content.app_count());
+            }
+            panel.frame(&mut comp, &device);
+        }
         if let Some(panel) = &mut start_panel {
             let at = started.elapsed();
             if start_step == 0 && at >= Duration::from_secs(1) {
@@ -648,7 +666,7 @@ pub fn run(args: &[String]) -> i32 {
             actions.push(action);
         }
         // The island moves in step with the display, as in the app's loop.
-        if animating || island.as_ref().is_some_and(|i| i.animating()) || calendar.as_ref().is_some_and(|c| c.animating()) || quick.as_ref().is_some_and(|q| q.animating()) || notice_panel.as_ref().is_some_and(|n| n.animating()) || now_bar.as_ref().is_some_and(|b| b.animating()) || start_panel.as_ref().is_some_and(|s| s.animating()) {
+        if animating || island.as_ref().is_some_and(|i| i.animating()) || calendar.as_ref().is_some_and(|c| c.animating()) || quick.as_ref().is_some_and(|q| q.animating()) || notice_panel.as_ref().is_some_and(|n| n.animating()) || now_bar.as_ref().is_some_and(|b| b.animating()) || start_panel.as_ref().is_some_and(|s| s.animating()) || search_panel.as_ref().is_some_and(|s| s.animating()) {
             frames += 1;
             pacer.wait_frame();
             continue;
@@ -688,6 +706,12 @@ pub fn run(args: &[String]) -> i32 {
         }
         if let Some(w) = start_panel.as_ref().and_then(|s| s.next_wake()) {
             wait = wait.min(w);
+        }
+        if let Some(w) = search_panel.as_ref().and_then(|s| s.next_wake()) {
+            wait = wait.min(w);
+        }
+        if search_panel.is_some() && search_step < 1 {
+            wait = wait.min(Duration::from_millis(50));
         }
         if start_panel.is_some() && start_step < 1 {
             wait = wait.min(Duration::from_millis(50));

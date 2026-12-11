@@ -186,6 +186,8 @@ enum PanelIntent {
     Quick,
     Notices,
     Start,
+    /// The search window with this question typed.
+    Search(String),
     /// The calendar beside this window.
     Calendar(isize),
 }
@@ -339,6 +341,8 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     let mut notice_panel: Option<otb_launcher::Panel<otb_launcher::Notices>> = None;
     // The Start menu (`StartMenu`), made at its first opening.
     let mut start_panel: Option<otb_launcher::Panel<otb_launcher::start::Start>> = None;
+    // The search window (`SearchPanel`): from Start's field, made at its first opening.
+    let mut search_panel: Option<otb_launcher::Panel<otb_launcher::search::Search>> = None;
     let quick_services = otb_launcher::QuickServices {
         audio: Some(Arc::new(AudioService::new_win32())),
         wifi: Some(Arc::new(WifiService::new_win32())),
@@ -724,8 +728,19 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                 match request {
                     // ponytail: the app drawer and the search window come with their panels; Windows' own meanwhile.
                     otb_launcher::start::StartRequest::AllApps => otb_shell::start_key_hook::system_start(),
-                    otb_launcher::start::StartRequest::Search(_) => otb_shell::start_key_hook::system_chord(u32::from(b'S')),
+                    otb_launcher::start::StartRequest::Search(text) => intents.push(PanelIntent::Search(text)),
                     other => tracing::debug!(?other, "start request"),
+                }
+            }
+        }
+        if let Some(panel) = &mut search_panel {
+            panel.frame(&mut comp, &device);
+            animating |= panel.animating();
+            for request in panel.content.take_requests() {
+                match request {
+                    // ponytail: the app drawer comes next; Windows' Start meanwhile.
+                    otb_launcher::search::SearchRequest::AppScreen => otb_shell::start_key_hook::system_start(),
+                    other => tracing::debug!(?other, "search request"),
                 }
             }
         }
@@ -817,6 +832,25 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                         }
                     }
                 }
+                PanelIntent::Search(text) => {
+                    if search_panel.is_none() {
+                        search_panel = otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} search", otb_launcher::search::RADIUS, otb_launcher::PanelStyle::Launcher, otb_launcher::search::Search::new(DataStore::from_env()))
+                            .inspect_err(|e| tracing::warn!(%e, "search"))
+                            .ok();
+                    }
+                    if let Some(panel) = &mut search_panel {
+                        start_panel.iter_mut().for_each(|p| p.hide_now());
+                        quick.iter_mut().for_each(|q| q.hide_now());
+                        notice_panel.iter_mut().for_each(|n| n.hide_now());
+                        panel.set_look(style, motion);
+                        panel.set_owned(vec![dock.hwnd(otb_dock::surfaces::Piece::Start)]);
+                        if let Err(e) = panel.open(&mut comp, &device, dock_side(&settings)) {
+                            tracing::warn!(%e, "search not shown");
+                        }
+                        panel.content.set_query(&text);
+                        panel.repaint();
+                    }
+                }
                 PanelIntent::Calendar(beside) => {
                     if calendar.is_none() {
                         calendar = otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} calendar", 30.0, otb_launcher::PanelStyle::Rise, otb_launcher::Calendar::default()).ok();
@@ -843,7 +877,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             pacer.wait_frame();
             continue;
         }
-        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(start_panel.as_ref().and_then(|p| p.next_wake())).chain(now_bar.as_ref().and_then(|b| b.next_wake())).chain(chips.as_ref().and_then(|c| c.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
+        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(start_panel.as_ref().and_then(|p| p.next_wake())).chain(search_panel.as_ref().and_then(|p| p.next_wake())).chain(now_bar.as_ref().and_then(|b| b.next_wake())).chain(chips.as_ref().and_then(|c| c.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
         let mut wait = next.map_or(INFINITE, |w| w.min(Duration::from_secs(3600)).as_millis() as u32);
         if tray_pending.is_some() {
             // Waiting for the revealed taskbar's rescan.
@@ -874,6 +908,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     drop(quick);
     drop(notice_panel);
     drop(start_panel);
+    drop(search_panel);
     drop(calendar);
     otb_launcher::panel::shutdown_hook();
     drop(top_bar);
