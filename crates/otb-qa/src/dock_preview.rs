@@ -216,6 +216,9 @@ pub fn run(args: &[String]) -> i32 {
         otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} notifications", otb_launcher::notice::RADIUS, otb_launcher::PanelStyle::Rise, notices).ok()
     }).flatten();
     let mut notice_step = 0u8;
+    // `--now-bar`: the sample track in the Now Bar beside the dock's start piece at 1 s, opened at 3 s, folded at 6 s.
+    let mut now_bar = args.iter().any(|a| a == "--now-bar").then(|| otb_launcher::now_bar::NowBar::new(&comp, None, None).ok()).flatten();
+    let mut now_step = 0u8;
     let mut quick_rest = 0u64;
     let mut calendar_rest = 0u64;
     // `--topbar`: the top status bar along the top as well.
@@ -398,6 +401,28 @@ pub fn run(args: &[String]) -> i32 {
                 }
             }
         }
+        if let Some(bar) = &mut now_bar {
+            let at = started.elapsed();
+            if now_step == 0 && at >= Duration::from_secs(1) {
+                now_step = 1;
+                let mut start = windows::Win32::Foundation::RECT::default();
+                // SAFETY: plain window read.
+                let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(dock.hwnd(Piece::Start), &mut start) };
+                bar.set_settings(&serde_json::json!({}), ThemeStyle::default(), true);
+                bar.set_dock(Some(otb_launcher::now_bar::NowBarDock { monitor, start }));
+                bar.probe(otb_launcher::media_card::sample());
+                println!("now bar shown: {}", bar.shown());
+            } else if now_step == 1 && at >= Duration::from_secs(3) {
+                now_step = 2;
+                bar.press_capsule();
+                println!("now bar opened: {}", bar.expanded());
+            } else if now_step == 2 && at >= Duration::from_secs(6) {
+                now_step = 3;
+                bar.press_capsule();
+                println!("now bar folded: {}, paints so far: {}", !bar.expanded(), bar.painted());
+            }
+            bar.frame(&mut comp, &device);
+        }
         if let Some(panel) = &mut notice_panel {
             if notice_step == 0 && started.elapsed() >= Duration::from_secs(1) {
                 notice_step = 1;
@@ -560,7 +585,7 @@ pub fn run(args: &[String]) -> i32 {
             actions.push(action);
         }
         // The island moves in step with the display, as in the app's loop.
-        if animating || island.as_ref().is_some_and(|i| i.animating()) || calendar.as_ref().is_some_and(|c| c.animating()) || quick.as_ref().is_some_and(|q| q.animating()) || notice_panel.as_ref().is_some_and(|n| n.animating()) {
+        if animating || island.as_ref().is_some_and(|i| i.animating()) || calendar.as_ref().is_some_and(|c| c.animating()) || quick.as_ref().is_some_and(|q| q.animating()) || notice_panel.as_ref().is_some_and(|n| n.animating()) || now_bar.as_ref().is_some_and(|b| b.animating()) {
             frames += 1;
             pacer.wait_frame();
             continue;
@@ -588,6 +613,12 @@ pub fn run(args: &[String]) -> i32 {
         }
         if let Some(w) = notice_panel.as_ref().and_then(|n| n.next_wake()) {
             wait = wait.min(w);
+        }
+        if let Some(w) = now_bar.as_ref().and_then(|b| b.next_wake()) {
+            wait = wait.min(w);
+        }
+        if now_bar.is_some() && now_step < 3 {
+            wait = wait.min(Duration::from_millis(50));
         }
         if notice_panel.is_some() && notice_step < 1 {
             wait = wait.min(Duration::from_millis(50));

@@ -344,6 +344,54 @@ impl MediaCard {
     }
 
     /// `ArtworkPalette.PlayerSurface`: the cover filling the shape under a tone made from it (176 to 196 alpha).
+    /// The progress colour (the seek bar's, the Now Bar's ring), white without a cover.
+    pub fn tone(&self) -> Color {
+        if self.cover.is_some() { color(self.palette.progress, 1.0) } else { WHITE }
+    }
+
+    /// The player tone made from the cover (`ArtworkPalette.background`), the neutral one without a cover.
+    pub fn glass(&self) -> [u8; 3] {
+        self.palette.tone
+    }
+
+    /// The cover surface alone at `opacity` (the Now Bar under its capsule), after reading `media`'s cover.
+    pub fn draw_surface(&mut self, p: &mut Painter<'_, '_>, rect: Rect, corner: f32, media: &MediaState, opacity: f32) -> WinResult<()> {
+        self.take_cover(p.dc.ctx, media);
+        self.surface(p, rect, corner, opacity)
+    }
+
+    /// The cover as a round (`draw::Cover` with a full radius), a faint round with a sound glyph without one.
+    pub fn draw_round_cover(&mut self, p: &mut Painter<'_, '_>, media: &MediaState, centre: Point, radius: f32) -> WinResult<()> {
+        self.take_cover(p.dc.ctx, media);
+        let Some((_, bitmap, _)) = &self.cover else {
+            p.circle(centre, radius, Color::new(1.0, 1.0, 1.0, 0.12))?;
+            return p.named("volume", centre, radius, WHITE, None);
+        };
+        let r = Rect::from_ltrb(centre.x - radius, centre.y - radius, centre.x + radius, centre.y + radius);
+        let dc = &mut p.dc;
+        let shape = otb_theme::build_contour(r, otb_theme::CornerShape::Circle).to_d2d_geometry(dc.factory)?;
+        // SAFETY: the cover cut to a round on the live context; the layer is popped below.
+        unsafe {
+            let size = bitmap.GetSize();
+            let side = size.width.min(size.height);
+            let source = D2D_RECT_F { left: (size.width - side) / 2.0, top: (size.height - side) / 2.0, right: (size.width + side) / 2.0, bottom: (size.height + side) / 2.0 };
+            let params = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: D2D_RECT_F { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
+                geometricMask: std::mem::ManuallyDrop::new(Some(shape.cast()?)),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            dc.ctx.PushLayer(&params, None);
+            dc.ctx.DrawBitmap(bitmap, Some(&D2D_RECT_F { left: r.left, top: r.top, right: r.right, bottom: r.bottom }), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, Some(&source), None);
+            dc.ctx.PopLayer();
+            drop(std::mem::ManuallyDrop::into_inner(params.geometricMask));
+        }
+        Ok(())
+    }
+
     fn surface(&self, p: &mut Painter<'_, '_>, rect: Rect, corner: f32, opacity: f32) -> WinResult<()> {
         let Some((_, bitmap, palette)) = &self.cover else { return Ok(()) };
         let dc = &mut p.dc;

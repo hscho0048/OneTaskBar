@@ -3,6 +3,7 @@
 pub mod calendar;
 pub mod media_card;
 pub mod notice;
+pub mod now_bar;
 pub mod quick;
 pub mod quick_model;
 pub mod panel;

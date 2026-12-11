@@ -843,6 +843,23 @@ pub struct Painter<'a, 'b> {
     pub inert: bool,
 }
 
+impl<'a, 'b> Painter<'a, 'b> {
+    /// A painter for a window of its own (the Now Bar), with no press motion of its own.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        dc: DrawCtx<'a>,
+        look: ThemeStyle,
+        size: (f32, f32),
+        write: &'b IDWriteFactory,
+        formats: &'b mut TextFormatCache,
+        glyphs: &'b mut GlyphPathCache,
+        spots: &'b mut Vec<(Rect, i32)>,
+        presses: &'b HashMap<i32, ButtonPress>,
+    ) -> Self {
+        Self { dc, look, width: size.0, height: size.1, write, formats, glyphs, spots, presses, rise: -1.0, inert: false }
+    }
+}
+
 impl Painter<'_, '_> {
     pub fn ink(&self) -> Color {
         otb_theme::text_color(self.look, 1.0)

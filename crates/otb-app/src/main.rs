@@ -344,6 +344,18 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
         dnd: Some(Arc::new(otb_system::DndService::new_quiet_hours())),
         radios: Some(Arc::new(otb_winrt::radios::RadiosService::new_winrt())),
     };
+    // The Now Bar on the bottom dock's line while something plays (`ShowNowBar`): the same media service as the
+    // panels', subscribed only while it may show.
+    let mut now_bar = (settings.edge == otb_dock::layout::Edge::Bottom && !settings.dex)
+        .then(|| otb_launcher::now_bar::NowBar::new(&comp, quick_services.media.clone(), quick_services.audio.clone()).inspect_err(|e| tracing::warn!(%e, "now bar")).ok())
+        .flatten();
+    if let Some(bar) = &mut now_bar {
+        let look = otb_theme::WindowsLook::read();
+        bar.set_settings(&store.load_value("settings.json").ok().flatten().unwrap_or_default(), settings.theme_style(look), settings.animations && system_animations());
+    }
+    let mut now_line: Option<(isize, i32, i32, bool)> = None;
+    // A full-screen app on the dock's monitor (the Now Bar leaves with the dock).
+    let mut now_concealed = false;
     let dock_side = |settings: &DockSettings| otb_launcher::DockSide {
         monitor,
         edge: match settings.edge {
@@ -422,6 +434,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             // Only what is on the full-screen app's monitor goes away; all comes back when it ends.
             let on = fullscreen.then(fullscreen_monitor);
             dock.conceal(&mut comp, &device, on == Some(monitor.0 as usize))?;
+            now_concealed = on == Some(monitor.0 as usize);
             for (at, other) in &mut others {
                 other.conceal(&mut comp, &device, on == Some(*at))?;
             }
@@ -440,6 +453,19 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                 }
             }
             tracing::info!(fullscreen, "docks concealed on the full-screen app's monitor");
+        }
+        // The Now Bar follows the start piece (the dock lays out again as apps come and go) and leaves while the
+        // dock is away or concealed.
+        if let Some(bar) = &mut now_bar {
+            let mut start = windows::Win32::Foundation::RECT::default();
+            // SAFETY: plain window read.
+            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(dock.hwnd(otb_dock::surfaces::Piece::Start), &mut start) };
+            let hidden = dock.away() || now_concealed;
+            let line = (monitor.0 as isize, start.left, start.top, hidden);
+            if now_line != Some(line) {
+                now_line = Some(line);
+                bar.set_dock((!hidden).then_some(otb_launcher::now_bar::NowBarDock { monitor, start }));
+            }
         }
         let events = control::take_events();
         if events & control::TASKBAR_CREATED != 0 {
@@ -642,6 +668,19 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                 }
             }
         }
+        if let Some(bar) = &mut now_bar {
+            bar.frame(&mut comp, &device);
+            animating |= bar.animating();
+            for request in bar.take_requests() {
+                match request {
+                    // ponytail: the sound page comes with the detail pages; Windows' own opens meanwhile.
+                    otb_launcher::now_bar::NowBarRequest::Sound => {
+                        // SAFETY: opens the settings page with the shell.
+                        unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, windows::core::w!("open"), windows::core::w!("ms-settings:sound"), None, None, windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL) };
+                    }
+                }
+            }
+        }
         if let Some(panel) = &mut notice_panel {
             panel.frame(&mut comp, &device);
             animating |= panel.animating();
@@ -735,7 +774,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             pacer.wait_frame();
             continue;
         }
-        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
+        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(now_bar.as_ref().and_then(|b| b.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
         let mut wait = next.map_or(INFINITE, |w| w.min(Duration::from_secs(3600)).as_millis() as u32);
         if tray_pending.is_some() {
             // Waiting for the revealed taskbar's rescan.
@@ -761,6 +800,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     drop(hook);
     drop(notice_sub);
     drop(island);
+    drop(now_bar);
     drop(quick);
     drop(notice_panel);
     drop(calendar);
