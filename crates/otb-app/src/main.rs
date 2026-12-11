@@ -189,6 +189,12 @@ enum PanelIntent {
     Drawer,
     /// The desktop overview (toggles).
     Overview,
+    /// Alt+Tab (Shift: back): opens the strip or steps it.
+    SwitchCycle(bool),
+    /// An arrow, Home or End while the strip shows.
+    SwitchNavigate(u16),
+    /// Alt let go (true: switch) or the session broken off.
+    SwitchFinish(bool),
     /// A quick settings page in place of quick settings.
     Page(otb_launcher::detail::Page),
     /// The search window with this question typed.
@@ -261,7 +267,8 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                 otb_shell::start_key_hook::with_state(|s| {
                     s.take_start = false;
                     s.take_search = false;
-                    s.switcher_enabled = false;
+                    // Alt+Tab shows the strip in replace mode, unless the settings keep Windows' own (NativeAltTab).
+                    s.switcher_enabled = replace.is_some() && !settings.native_alt_tab;
                     // Win+Tab opens the overview in replace mode, unless the settings keep Windows' task view.
                     s.task_view_enabled = replace.is_some() && !settings.native_task_view;
                 });
@@ -353,6 +360,8 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     let mut drawer: Option<otb_launcher::Panel<otb_launcher::drawer::Drawer>> = None;
     // The desktop overview (`Overview`): made on first use, its surfaces released 30 s after it hides.
     let mut overview: Option<otb_launcher::Panel<otb_launcher::overview::Overview>> = None;
+    // The Alt+Tab strip (`WindowSwitcher`), fed by the keyboard hook in replace mode unless NativeAltTab.
+    let mut switcher: Option<otb_launcher::Panel<otb_launcher::switcher::Switcher>> = None;
     let mut intents_early: Vec<PanelIntent> = Vec::new();
     // The quick settings pages (`DetailPanel`): the sound page from the players' output keys.
     let mut detail: Option<otb_launcher::Panel<otb_launcher::detail::Detail>> = None;
@@ -594,7 +603,15 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             tracing::info!(tray_icons = dock.tray_count(), replace = takeover.is_some(), "tray after start");
         }
         if events & control::TASK_VIEW != 0 {
-            intents_early.push(PanelIntent::Overview);
+            for (command, value) in control::take_switch() {
+                use otb_shell::start_key_hook::{CMD_SWITCH_CYCLE, CMD_SWITCH_FINISH};
+                match command {
+                    usize::MAX => intents_early.push(PanelIntent::Overview),
+                    CMD_SWITCH_CYCLE => intents_early.push(PanelIntent::SwitchCycle(value != 0)),
+                    CMD_SWITCH_FINISH => intents_early.push(PanelIntent::SwitchFinish(value != 0)),
+                    _ => intents_early.push(PanelIntent::SwitchNavigate(value as u16)),
+                }
+            }
         }
         if events & control::INPUT_CHANGED != 0 {
             dock.input_changed();
@@ -764,6 +781,10 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             panel.frame(&mut comp, &device);
             animating |= panel.animating();
         }
+        if let Some(panel) = &mut switcher {
+            panel.frame(&mut comp, &device);
+            animating |= panel.animating();
+        }
         if let Some(panel) = &mut drawer {
             panel.frame(&mut comp, &device);
             animating |= panel.animating();
@@ -849,6 +870,53 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                         if let Err(e) = panel.toggle(&mut comp, &device, dock_side(&settings)) {
                             tracing::warn!(%e, "notification centre not shown");
                         }
+                    }
+                }
+                PanelIntent::SwitchCycle(reverse) => {
+                    if switcher.is_none() {
+                        switcher = otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} 창 전환", otb_launcher::switcher::RADIUS, otb_launcher::PanelStyle::Appear, otb_launcher::switcher::Switcher::new(DataStore::from_env()))
+                            .inspect_err(|e| tracing::warn!(%e, "switcher"))
+                            .ok();
+                    }
+                    if let Some(panel) = &mut switcher {
+                        if panel.content.active() {
+                            panel.content.cycle(reverse);
+                            panel.repaint();
+                        } else {
+                            // SAFETY: plain window query.
+                            let front = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+                            if panel.content.begin(reverse, front) {
+                                // Panels and popups close before the strip appears (`PrepareWindowSwitcher`).
+                                overview.iter_mut().for_each(|p| p.hide_now());
+                                quick.iter_mut().for_each(|q| q.hide_now());
+                                notice_panel.iter_mut().for_each(|n| n.hide_now());
+                                calendar.iter_mut().for_each(|d| d.hide_now());
+                                start_panel.iter_mut().for_each(|p| p.hide_now());
+                                search_panel.iter_mut().for_each(|p| p.hide_now());
+                                drawer.iter_mut().for_each(|p| p.hide_now());
+                                detail.iter_mut().for_each(|p| p.hide_now());
+                                panel.set_look(style, motion);
+                                let side = otb_launcher::DockSide { monitor: panel.content.monitor(), ..dock_side(&settings) };
+                                if let Err(e) = panel.open(&mut comp, &device, side) {
+                                    tracing::warn!(%e, "switcher not shown");
+                                    panel.content.finish(false);
+                                }
+                            } else {
+                                otb_shell::start_key_hook::with_state(|s| s.switch_ended());
+                            }
+                        }
+                    }
+                }
+                PanelIntent::SwitchNavigate(vk) => {
+                    if let Some(panel) = switcher.as_mut().filter(|p| p.content.active()) {
+                        panel.content.navigate(vk);
+                        panel.repaint();
+                    }
+                }
+                PanelIntent::SwitchFinish(commit) => {
+                    if let Some(panel) = &mut switcher {
+                        panel.content.finish(commit);
+                        panel.hide_now();
                     }
                 }
                 PanelIntent::Overview => {
@@ -982,7 +1050,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             pacer.wait_frame();
             continue;
         }
-        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(start_panel.as_ref().and_then(|p| p.next_wake())).chain(search_panel.as_ref().and_then(|p| p.next_wake())).chain(drawer.as_ref().and_then(|p| p.next_wake())).chain(detail.as_ref().and_then(|p| p.next_wake())).chain(overview.as_ref().and_then(|p| p.next_wake())).chain(now_bar.as_ref().and_then(|b| b.next_wake())).chain(chips.as_ref().and_then(|c| c.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
+        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(start_panel.as_ref().and_then(|p| p.next_wake())).chain(search_panel.as_ref().and_then(|p| p.next_wake())).chain(drawer.as_ref().and_then(|p| p.next_wake())).chain(detail.as_ref().and_then(|p| p.next_wake())).chain(overview.as_ref().and_then(|p| p.next_wake())).chain(switcher.as_ref().and_then(|p| p.next_wake())).chain(now_bar.as_ref().and_then(|b| b.next_wake())).chain(chips.as_ref().and_then(|c| c.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
         let mut wait = next.map_or(INFINITE, |w| w.min(Duration::from_secs(3600)).as_millis() as u32);
         if tray_pending.is_some() {
             // Waiting for the revealed taskbar's rescan.
@@ -1017,6 +1085,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     drop(drawer);
     drop(detail);
     drop(overview);
+    drop(switcher);
     drop(calendar);
     otb_launcher::panel::shutdown_hook();
     drop(top_bar);

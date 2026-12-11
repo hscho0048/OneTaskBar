@@ -158,6 +158,8 @@ pub struct DockSettings {
     pub system_start: bool,
     /// Windows' task view for the desktops key and Win+Tab instead of the overview.
     pub native_task_view: bool,
+    /// Windows' Alt+Tab instead of the strip.
+    pub native_alt_tab: bool,
     pub secondary_open_windows_only: bool,
     /// 0 date and time, 1 time only, 2 date only.
     pub clock_mode: u8,
@@ -261,6 +263,7 @@ impl DockSettings {
             behind_dock: flag("MaximizedBehindDock", false),
             system_start: flag("NativeStartButton", false),
             native_task_view: flag("NativeTaskView", false),
+            native_alt_tab: flag("NativeAltTab", false),
             secondary_open_windows_only: flag("SecondaryDockOpenWindowsOnly", false),
             clock_mode: number("DockClockMode", 0, 0, 2) as u8,
             spacing: number("DockSpacing", 12, 0, 16) as f32,

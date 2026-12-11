@@ -40,7 +40,7 @@ const CLOSE: i32 = 600;
 /// Windows on one page of cards.
 const PER_PAGE: usize = 12;
 /// The shell hook's message (`RegisterShellHookWindow`): window created (1) and destroyed (2) arrive through it.
-fn shell_message() -> u32 {
+pub(crate) fn shell_message() -> u32 {
     use std::sync::OnceLock;
     static MESSAGE: OnceLock<u32> = OnceLock::new();
     // SAFETY: registers (or finds) a named window message.
@@ -542,7 +542,7 @@ impl Overview {
 }
 
 /// The thumbnail fitted into `image` (DIPs) in the sheet's pixels, from the source's client area.
-fn place_thumbnail(thumbnail: isize, image: Rect, scale: f32) {
+pub(crate) fn place_thumbnail(thumbnail: isize, image: Rect, scale: f32) {
     // SAFETY: a live thumbnail; the properties are plain values.
     unsafe {
         let Ok(size) = DwmQueryThumbnailSourceSize(thumbnail) else { return };

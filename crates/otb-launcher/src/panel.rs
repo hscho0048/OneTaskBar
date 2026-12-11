@@ -191,6 +191,10 @@ pub trait PanelContent {
     fn extra(&mut self, _w: usize, _l: isize) -> bool {
         false
     }
+    /// False for a panel that must leave the keyboard where it is (the Alt+Tab strip): it shows without taking it.
+    fn activates(&self) -> bool {
+        true
+    }
     /// True for a sheet over the whole monitor (the overview): no work-area clamp, no dock band, at the corner.
     fn covers_monitor(&self) -> bool {
         false
@@ -500,8 +504,10 @@ impl<C: PanelContent> Panel<C> {
             self.paint(comp, device)?;
         }
         self.surface.show(comp)?;
-        // SAFETY: brings the panel's own window forward so it takes Escape and notices losing activation.
-        let _ = unsafe { SetForegroundWindow(self.surface.hwnd()) };
+        if self.content.activates() {
+            // SAFETY: brings the panel's own window forward so it takes Escape and notices losing activation.
+            let _ = unsafe { SetForegroundWindow(self.surface.hwnd()) };
+        }
         HOOK_TARGET.with(|t| t.set(self.surface.hwnd().0 as isize));
         watch_outside(self.surface.hwnd(), self.window_rect());
         self.hidden_at = None;

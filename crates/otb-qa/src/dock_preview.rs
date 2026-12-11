@@ -287,6 +287,13 @@ pub fn run(args: &[String]) -> i32 {
         otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} overview", 0.0, otb_launcher::PanelStyle::Appear, sheet).ok()
     }).flatten();
     let mut overview_step = 0u8;
+    // `--switcher`: the Alt+Tab strip at 1 s over this PC's windows (no keys; nothing is switched).
+    let mut switcher = args.iter().any(|a| a == "--switcher").then(|| {
+        let mut strip = otb_launcher::switcher::Switcher::new(otb_storage::DataStore::from_env());
+        strip.set_probing(true);
+        otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} switcher", otb_launcher::switcher::RADIUS, otb_launcher::PanelStyle::Appear, strip).ok()
+    }).flatten();
+    let mut switcher_shown = false;
     let mut quick_rest = 0u64;
     let mut calendar_rest = 0u64;
     // `--topbar`: the top status bar along the top as well.
@@ -529,6 +536,19 @@ pub fn run(args: &[String]) -> i32 {
             let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(dock.hwnd(Piece::Start), &mut start) };
             row.set_line(Some(otb_launcher::now_bar::NowBarDock { monitor, start }), now_bar.as_ref().and_then(|b| b.capsule_right()));
             row.frame(&mut comp, &device);
+        }
+        if let Some(panel) = &mut switcher {
+            if !switcher_shown && started.elapsed() >= Duration::from_secs(1) {
+                switcher_shown = true;
+                // SAFETY: plain window query.
+                let front = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+                if panel.content.begin(false, front) {
+                    let side = otb_launcher::DockSide { monitor: panel.content.monitor(), ..dock_side };
+                    let _ = panel.open(&mut comp, &device, side);
+                }
+                println!("switcher open: {}", panel.visible());
+            }
+            panel.frame(&mut comp, &device);
         }
         if let Some(panel) = &mut overview {
             let at = started.elapsed();
@@ -810,7 +830,10 @@ pub fn run(args: &[String]) -> i32 {
         if let Some(w) = search_panel.as_ref().and_then(|s| s.next_wake()) {
             wait = wait.min(w);
         }
-        if (overview.is_some() || (overview_release && overview_step < 6)) && (overview_step < 2 || (overview_release && overview_step < 6)) {
+        if (overview_release && overview_step < 6) || (overview.is_some() && overview_step < 2) {
+            wait = wait.min(Duration::from_millis(50));
+        }
+        if switcher.is_some() && !switcher_shown {
             wait = wait.min(Duration::from_millis(50));
         }
         if sound_page.is_some() && sound_step < 1 {

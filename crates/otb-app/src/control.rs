@@ -37,6 +37,8 @@ thread_local! {
     /// A full-screen app came (true) or went (false) since the last look; `None` for no change.
     static FULLSCREEN: Cell<Option<bool>> = const { Cell::new(None) };
     static EVENTS: Cell<u32> = const { Cell::new(0) };
+    /// The Alt+Tab keys the hook sent since the last look, in order: (command, value).
+    static SWITCH: std::cell::RefCell<Vec<(usize, isize)>> = const { std::cell::RefCell::new(Vec::new()) };
     static TASKBAR_MESSAGE: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -75,6 +77,11 @@ impl Drop for FullscreenWatch {
 }
 
 /// What happened since the last call (bits above).
+/// The Alt+Tab keys since the last look (`CMD_SWITCH_*` and their values).
+pub fn take_switch() -> Vec<(usize, isize)> {
+    SWITCH.with(|s| std::mem::take(&mut *s.borrow_mut()))
+}
+
 pub fn take_events() -> u32 {
     EVENTS.with(|e| e.replace(0))
 }
@@ -124,7 +131,13 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             FULLSCREEN.with(|f| f.set(Some(lparam.0 != 0)));
             return LRESULT(0);
         }
+        NOTICE if matches!(wparam.0, otb_shell::start_key_hook::CMD_SWITCH_CYCLE | otb_shell::start_key_hook::CMD_SWITCH_NAVIGATE | otb_shell::start_key_hook::CMD_SWITCH_FINISH) => {
+            SWITCH.with(|s| s.borrow_mut().push((wparam.0, lparam.0)));
+            note(TASK_VIEW);
+            return LRESULT(0);
+        }
         NOTICE if wparam.0 == otb_shell::start_key_hook::CMD_TASK_VIEW => {
+            SWITCH.with(|s| s.borrow_mut().push((usize::MAX, 0)));
             note(TASK_VIEW);
             return LRESULT(0);
         }
