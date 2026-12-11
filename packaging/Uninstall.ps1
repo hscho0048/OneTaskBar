@@ -10,8 +10,12 @@ if (-not $PSCmdlet.ShouldProcess($target,'Remove One TaskBar; retain settings, b
 $preferences = Join-Path $base 'Data\settings.json'
 if (Test-Path -LiteralPath $preferences) {
     $settings = Get-Content -LiteralPath $preferences -Raw | ConvertFrom-Json
-    if ($settings.DesktopMenuEntry -or $settings.AdminWindowSupport) { throw 'First turn off desktop-menu entry and administrator-window support in One TaskBar settings, then retry.' }
+    if ($settings.AdminWindowSupport) { throw 'First turn off administrator-window support in One TaskBar settings, then retry.' }
 }
+# The desktop's right-click entry, when it starts this copy.
+$menu = 'HKCU:\Software\Classes\DesktopBackground\Shell\OneTaskBar.Widgets'
+$command = (Get-ItemProperty -LiteralPath ($menu + '\command') -ErrorAction SilentlyContinue).'(default)'
+if ($command -and $command.StartsWith('"' + $executable + '"', [StringComparison]::OrdinalIgnoreCase)) { Remove-Item -LiteralPath $menu -Recurse -Force }
 if (Test-Path -LiteralPath $executable) {
     $processes = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $executable })
     & $executable --stop

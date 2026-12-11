@@ -13,7 +13,8 @@ $ErrorActionPreference = 'Stop'
 $source = $PSScriptRoot
 $payload = Get-Content -LiteralPath (Join-Path $source 'payload.json') -Raw | ConvertFrom-Json
 $sourcePrefix = [IO.Path]::GetFullPath($source).TrimEnd('\') + '\'
-if ($payload.flavor -ne 'native-cpp' -or $payload.files.Count -lt 10) { throw 'Invalid native payload.' }
+# 'native' is the Rust build; 'native-cpp' the earlier C++ one.
+if (@('native', 'native-cpp') -notcontains $payload.flavor -or $payload.files.Count -lt 10) { throw 'Invalid native payload.' }
 foreach ($entry in $payload.files) {
     $file = [IO.Path]::GetFullPath((Join-Path $source $entry.path))
     if (-not $file.StartsWith($sourcePrefix,[StringComparison]::OrdinalIgnoreCase)) { throw 'Invalid payload path.' }
@@ -148,9 +149,9 @@ $uninstallCommand = '"' + $powershell + '" -NoProfile -ExecutionPolicy Bypass -F
 $values = @{ DisplayName='One TaskBar'; DisplayVersion=$payload.version; Publisher='OneTaskBar contributors'; InstallLocation=$target; DisplayIcon=$executable; UninstallString=$uninstallCommand }
 foreach ($name in $values.Keys) { New-ItemProperty -Path $uninstallKey -Name $name -Value $values[$name] -PropertyType String -Force | Out-Null }
 if ($ConnectNotifications) {
-    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    $arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $target 'Register-Identity.ps1') + '" -OwnerSid "' + $sid + '"'
-    $registration = Start-Process -FilePath $powershell -ArgumentList $arguments -Verb RunAs -WindowStyle Hidden -PassThru -Wait
+    # The app registers its notification identity itself, at the user's own level (no elevated script).
+    $registration = Start-Process -FilePath $executable -ArgumentList '--link-notifications' -WindowStyle Hidden -PassThru -Wait
+    if ($registration.ExitCode -eq 2) { throw 'The app is installed, but Windows asked for administrator rights to register notifications. See README.md.' }
     if ($registration.ExitCode -ne 0) { throw 'The app is installed, but Windows notification registration was not completed. See README.md.' }
 }
 if (-not $NoLaunch) { Start-Process -FilePath $executable -ArgumentList '--replace' -WindowStyle Hidden }

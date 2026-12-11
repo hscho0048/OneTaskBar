@@ -2,71 +2,54 @@ name: Windows build
 
 on:
   push:
-    branches: [main, codex/ui-9-5-beta]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# Builds and packages the C++ app in native/. It does not run the app: the checks that need a real desktop stay on a PC.
+# Lints, tests and packages the Rust app (crates/). It does not run the app on a desktop: the checks that need a real
+# desktop stay on a PC (tools/Test-UI.ps1 runs the isolated fixtures there).
 env:
-  # WinLibs MinGW-w64 (g++, windres, cmake, ninja): the release the published builds were compiled with.
-  WINLIBS_URL: https://github.com/brechtsanders/winlibs_mingw/releases/download/16.2.0posix-23.1.3-14.0.0-ucrt-r3/winlibs-x86_64-posix-seh-gcc-16.2.0-mingw-w64ucrt-14.0.0-r3.zip
-  WINLIBS_SHA256: 3c69305081e4a647144339a936244fcf7d3d9e558319e1ad7be2cd2886d4b6a1
-  STABLE_VERSION: 9.5.15
-  BETA_VERSION: 10.0.2
   BUILD_CODE: A1A4
+  CARGO_TERM_COLOR: never
 
 jobs:
   build:
     runs-on: windows-2025
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Set up the pinned toolchain
+      - name: Toolchain (rust-toolchain.toml)
         shell: pwsh
         run: |
-          $ProgressPreference = 'SilentlyContinue'
-          $zip = Join-Path $env:RUNNER_TEMP 'winlibs.zip'
-          Invoke-WebRequest -Uri $env:WINLIBS_URL -OutFile $zip
-          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $env:WINLIBS_SHA256) { throw 'The toolchain download does not match its pinned hash' }
-          $tools = Join-Path $env:RUNNER_TEMP 'winlibs'
-          New-Item -ItemType Directory -Path $tools | Out-Null
-          & "$env:SystemRoot\System32\tar.exe" -xf $zip -C $tools
-          if ($LASTEXITCODE -ne 0) { throw 'The toolchain could not be extracted' }
-          $bin = Join-Path $tools 'mingw64\bin'
-          foreach ($tool in 'g++', 'cmake', 'ninja') { & (Join-Path $bin "$tool.exe") --version | Select-Object -First 1 }
-          $bin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-      - name: Compile stable and beta
+          rustup show active-toolchain
+          rustup component add clippy
+      - name: Lint and test
         shell: pwsh
         run: |
-          # Compiled apart from packaging so that compiler messages appear in the log; packaging reuses these folders.
-          foreach ($channel in @{ name = 'stable'; version = $env:STABLE_VERSION }, @{ name = 'beta'; version = $env:BETA_VERSION }) {
-            ./native/Build-Native.ps1 -Version $channel.version -BuildCode $env:BUILD_CODE `
-              -BuildDirectory "native/.build/package-$($channel.name)" -OutputDirectory "native/out/package-$($channel.name)"
-          }
-      - name: Package unsigned candidates
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'clippy failed' }
+          cargo test --workspace --locked
+          if ($LASTEXITCODE -ne 0) { throw 'tests failed' }
+      - name: Package the unsigned candidate
         shell: pwsh
         run: |
-          foreach ($channel in 'stable', 'beta') {
-            $beta = $channel -eq 'beta'
-            $version = if ($beta) { $env:BETA_VERSION } else { $env:STABLE_VERSION }
-            $package = Join-Path $env:RUNNER_TEMP "package-$channel"
-            # Also checks that the setup unpacks exactly the files in the portable ZIP.
-            ./native/packaging/Build-Package.ps1 -Version $version -BuildCode $env:BUILD_CODE -Beta:$beta -Output $package
-            $candidate = Join-Path $env:RUNNER_TEMP "candidate\$channel"
-            New-Item -ItemType Directory -Path $candidate -Force | Out-Null
-            Copy-Item -Path (Join-Path $package 'release\*'), (Join-Path $package 'verification.json') -Destination $candidate
-            $report = Get-Content -LiteralPath (Join-Path $package 'verification.json') -Raw | ConvertFrom-Json
-            # The exe itself carries no Beta mark; only the setup does.
-            if ($report.exeVersion -ne "$version $env:BUILD_CODE") { throw "The exe reports $($report.exeVersion), expected $version $env:BUILD_CODE" }
-            if ($report.setupVersion -ne $report.product) { throw "The setup reports $($report.setupVersion), expected $($report.product)" }
-            [ordered]@{commit=$env:GITHUB_SHA;run=('https://github.com/'+$env:GITHUB_REPOSITORY+'/actions/runs/'+$env:GITHUB_RUN_ID);version=$version;productVersion=$report.product;unsigned=$true} |
-              ConvertTo-Json | Set-Content -LiteralPath (Join-Path $candidate 'candidate-origin.json') -Encoding utf8
-          }
+          $version = (Select-String -LiteralPath Cargo.toml -Pattern '^version = "(\d+\.\d+\.\d+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $package = Join-Path $env:RUNNER_TEMP 'package'
+          # Also checks that the setup unpacks exactly the files in the portable ZIP.
+          ./packaging/Build-Package.ps1 -Version $version -BuildCode $env:BUILD_CODE -Beta -Output $package
+          $candidate = Join-Path $env:RUNNER_TEMP 'candidate'
+          New-Item -ItemType Directory -Path $candidate -Force | Out-Null
+          Copy-Item -Path (Join-Path $package 'release\*'), (Join-Path $package 'verification.json') -Destination $candidate
+          $report = Get-Content -LiteralPath (Join-Path $package 'verification.json') -Raw | ConvertFrom-Json
+          if ($report.exeVersion -ne "$version $env:BUILD_CODE") { throw "The exe reports $($report.exeVersion), expected $version $env:BUILD_CODE" }
+          if ($report.setupVersion -ne $report.product) { throw "The setup reports $($report.setupVersion), expected $($report.product)" }
+          [ordered]@{commit=$env:GITHUB_SHA;run=('https://github.com/'+$env:GITHUB_REPOSITORY+'/actions/runs/'+$env:GITHUB_RUN_ID);version=$version;productVersion=$report.product;unsigned=$true} |
+            ConvertTo-Json | Set-Content -LiteralPath (Join-Path $candidate 'candidate-origin.json') -Encoding utf8
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unsigned-candidate

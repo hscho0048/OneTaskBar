@@ -2,6 +2,7 @@
 name = "otb-app"
 version.workspace = true
 edition.workspace = true
+build = "build.rs"
 license.workspace = true
 description = "OneTaskBar main shell executable (kept as OneTaskBarNative until Phase 8)"
 

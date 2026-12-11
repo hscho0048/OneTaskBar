@@ -1,65 +1,57 @@
 ﻿param(
-    [ValidateSet('All','Quick','Media','Launcher','Dock','Notifications','Settings','Startup','Resources','Glass')]
+    [ValidateSet('All','Dock','Panels','Widgets','Glass')]
     [string]$Area='All',
-    [string[]]$Probe,
-    [string]$Executable,
     [string]$OutputDirectory,
-    [ValidateRange(10,180)][int]$TimeoutSeconds=90,
+    [ValidateRange(10,600)][int]$TimeoutSeconds=300,
     [switch]$List
 )
+# The isolated fixtures of otb-qa (crates\otb-qa), each with its own data folder under the report directory: nothing
+# reads or writes the user's data, takes over the taskbar or changes Windows settings. Reads summary.json first.
 $ErrorActionPreference='Stop'
-$taskRoot=Split-Path -Parent $PSScriptRoot
-# Only isolated fixtures belong here. Live diagnostic signals and hardware-changing probes do not.
-$taskAreas=[ordered]@{
-    Quick=@('self-test','quick9-probe','quick-size-probe')
-    Media=@('self-test','media9-probe','nowbar9-probe','nowbar-probe','dynamic-island-probe','fluid-island-probe','squircle-island-probe','fluid-expand-probe','fluid-open-probe','dex-probe','fullscreen-media-probe','fullscreen-tiles-probe')
-    Launcher=@('self-test','launcher-keyboard-probe','launcher-motion-probe','start-size-probe','deferred-icon-probe','squircle-icon-probe','app-screen-probe')
-    Dock=@('self-test','desktop-behavior-probe','desktop-widgets-probe','window-switcher-probe','window-activation-probe','window-preview-probe','desktop-overview-probe','tray-overflow-probe','topbar-probe')
-    Notifications=@('self-test','notification-ui-probe','notification-stack-probe','notification-swipe-probe','popup-probe','banner-refraction-probe','panel-refraction-probe')
-    Settings=@('self-test','panel-theme-probe','surface-material-probe','settings-visibility-probe','beta-feedback-probe','update950-probe','squircle-icon-probe')
-    Startup=@('self-test','startup-probe')
-    Resources=@('self-test','memory-lifecycle-probe')
-    Glass=@('self-test','glass95-probe')
+# cargo reports progress on stderr, which Windows PowerShell 5.1 turns into errors under 'Stop': only the exit code counts.
+function Invoke-Cargo {
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { & cargo @args 2>&1 | ForEach-Object { [string]$_ } | Out-Host } finally { $ErrorActionPreference = $previous }
+    if ($LASTEXITCODE -ne 0) { throw ('cargo ' + $args[0] + ' failed') }
 }
-$taskKnown=@($taskAreas.Values | ForEach-Object { $_ } | Select-Object -Unique)
-if($List){$taskAreas.GetEnumerator() | ForEach-Object { $_.Key+': '+($_.Value -join ', ') };return}
-$taskProbes=if($Probe){@($Probe|Select-Object -Unique)}elseif($Area -eq 'All'){$taskKnown}else{@($taskAreas[$Area])}
-foreach($taskProbe in $taskProbes){if($taskKnown -notcontains $taskProbe){throw ('Unknown isolated fixture: '+$taskProbe)}}
-if(-not $Executable){$Executable=Join-Path $taskRoot 'dist\OneTaskBar.exe'}
-$Executable=(Resolve-Path -LiteralPath $Executable).Path
-$taskVersion=[Version][Diagnostics.FileVersionInfo]::GetVersionInfo($Executable).FileVersion
-if($taskVersion -lt [Version]'9.5.0.0'){$taskProbes=@($taskProbes|Where-Object {$_ -ne 'glass95-probe'})}
-if(-not $OutputDirectory){$OutputDirectory=Join-Path $taskRoot ('.qa-data\ui-'+[Guid]::NewGuid().ToString('N'))}
+$root=Split-Path -Parent $PSScriptRoot
+$areas=[ordered]@{
+    Dock=@(@{name='dock-self-test';args=@('dock-preview','--self-test')})
+    Panels=@(@{name='captures';args=@('captures','{out}')})
+    Widgets=@(@{name='widget-host';args=@('widget-host','{out}')})
+    Glass=@(@{name='g2-vs-circle';args=@('phase1-samples','--out','{out}')})
+}
+if($List){$areas.GetEnumerator()|ForEach-Object {$_.Key+': '+(($_.Value|ForEach-Object {$_.name}) -join ', ')};return}
+$fixtures=if($Area -eq 'All'){@($areas.Values|ForEach-Object {$_})}else{@($areas[$Area])}
+Invoke-Cargo build --locked -p otb-qa --manifest-path (Join-Path $root 'Cargo.toml')
+$qa=Join-Path $root 'target\debug\otb-qa.exe'
+if(-not $OutputDirectory){$OutputDirectory=Join-Path $root ('.qa-data\ui-'+[Guid]::NewGuid().ToString('N'))}
 $OutputDirectory=[IO.Path]::GetFullPath($OutputDirectory)
 if(Test-Path -LiteralPath $OutputDirectory){throw ('Use a new report directory: '+$OutputDirectory)}
-New-Item -ItemType Directory -Path $OutputDirectory | Out-Null
-$taskPreviousData=$env:ONE_TASKBAR_DATA
-$taskResults=[Collections.Generic.List[object]]::new()
-$taskFailure=$null
-try {
-    foreach($taskProbe in $taskProbes){
-        $taskData=Join-Path $OutputDirectory $taskProbe
-        New-Item -ItemType Directory -Path $taskData | Out-Null
-        $env:ONE_TASKBAR_DATA=$taskData
-        $taskTimer=[Diagnostics.Stopwatch]::StartNew()
-        $taskProcess=Start-Process -FilePath $Executable -ArgumentList ('--'+$taskProbe) -WindowStyle Hidden -PassThru
-        $taskCompleted=$taskProcess.WaitForExit($TimeoutSeconds*1000)
-        if(-not $taskCompleted){Stop-Process -Id $taskProcess.Id -ErrorAction SilentlyContinue}
-        $taskReport=Join-Path $taskData ($taskProbe+'.json')
-        $taskResult=$null
-        if(Test-Path -LiteralPath $taskReport){try{$taskResult=Get-Content -LiteralPath $taskReport -Raw -Encoding UTF8|ConvertFrom-Json}catch{}}
-        $taskPassed=$taskCompleted -and $taskProcess.ExitCode -eq 0 -and $taskResult -and $taskResult.passed -eq $true
-        $taskResults.Add([pscustomobject]@{probe=$taskProbe;passed=[bool]$taskPassed;seconds=[Math]::Round($taskTimer.Elapsed.TotalSeconds,2);report=$taskReport})
-        if(-not $taskPassed){$taskFailure='Fixture failed: '+$taskProbe+'; details: '+$taskReport;break}
-        Write-Output ($taskProbe+': passed')
+New-Item -ItemType Directory -Path $OutputDirectory|Out-Null
+$previous=$env:ONETASKBAR_DATA_FOLDER
+$results=[Collections.Generic.List[object]]::new()
+$failure=$null
+try{
+    foreach($fixture in $fixtures){
+        $folder=Join-Path $OutputDirectory $fixture.name
+        New-Item -ItemType Directory -Path (Join-Path $folder 'data')|Out-Null
+        $env:ONETASKBAR_DATA_FOLDER=Join-Path $folder 'data'
+        $arguments=@($fixture.args|ForEach-Object {$_.Replace('{out}',$folder)})
+        $timer=[Diagnostics.Stopwatch]::StartNew()
+        $log=Join-Path $folder 'output.txt'
+        $process=Start-Process -FilePath $qa -ArgumentList $arguments -RedirectStandardOutput $log -RedirectStandardError (Join-Path $folder 'errors.txt') -WindowStyle Hidden -PassThru
+        $done=$process.WaitForExit($TimeoutSeconds*1000)
+        if(-not $done){Stop-Process -Id $process.Id -ErrorAction SilentlyContinue}
+        $passed=$done -and $process.ExitCode -eq 0
+        $results.Add([pscustomobject]@{fixture=$fixture.name;passed=[bool]$passed;seconds=[Math]::Round($timer.Elapsed.TotalSeconds,2);output=$log})
+        if(-not $passed){$failure='Fixture failed: '+$fixture.name+'; details: '+$log;break}
+        Write-Output ($fixture.name+': passed')
     }
-} catch {
-    $taskFailure=$_.Exception.Message
-    throw
-} finally {
-    $env:ONE_TASKBAR_DATA=$taskPreviousData
-    $taskSummary=[ordered]@{passed= -not $taskFailure;version=$taskVersion.ToString();executable=$Executable;sha256=(Get-FileHash -LiteralPath $Executable).Hash;results=$taskResults.ToArray()}
-    $taskSummary|ConvertTo-Json -Depth 5|Set-Content -LiteralPath (Join-Path $OutputDirectory 'summary.json') -Encoding utf8
+}finally{
+    $env:ONETASKBAR_DATA_FOLDER=$previous
+    [ordered]@{passed=-not $failure;executable=$qa;results=$results.ToArray()}|ConvertTo-Json -Depth 4|Set-Content -LiteralPath (Join-Path $OutputDirectory 'summary.json') -Encoding utf8
 }
-if($taskFailure){throw $taskFailure}
+if($failure){throw $failure}
 Write-Output ('Report: '+(Join-Path $OutputDirectory 'summary.json'))

@@ -5,31 +5,38 @@ param(
     [switch]$Beta,
     [Parameter(Mandatory)][string]$Output
 )
-# Builds the native exe, the portable zip, the setup program and their checksums into $Output, then checks that the
-# setup and the zip carry the same files.
+# Builds the app (Rust, cargo --release), the portable zip, the setup program and their checksums into $Output, then
+# checks that the setup and the zip carry the same files. $Version must be the workspace version (Cargo.toml).
 $ErrorActionPreference = 'Stop'
-$native = Split-Path -Parent $PSScriptRoot
-$root = Split-Path -Parent $native
+# cargo reports progress on stderr, which Windows PowerShell 5.1 turns into errors under 'Stop': only the exit code counts.
+function Invoke-Cargo {
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { & cargo @args 2>&1 | ForEach-Object { [string]$_ } | Out-Host } finally { $ErrorActionPreference = $previous }
+    if ($LASTEXITCODE -ne 0) { throw ('cargo ' + $args[0] + ' failed') }
+}
+$root = Split-Path -Parent $PSScriptRoot
 $Output = [IO.Path]::GetFullPath($Output)
 $release = Join-Path $Output 'release'
 $payload = Join-Path $Output 'payload'
 if (Test-Path -LiteralPath $Output) { throw 'Choose a new output directory.' }
 New-Item -ItemType Directory -Path $release, (Join-Path $payload 'assets') -Force | Out-Null
 $channel = if ($Beta) { 'beta' } else { 'stable' }
-$built = Join-Path $native ('out\package-' + $channel)
-& (Join-Path $native 'Build-Native.ps1') -Version $Version -BuildCode $BuildCode -OutputDirectory $built `
-    -BuildDirectory (Join-Path $native ('.build/package-' + $channel)) | Out-Null
+$workspace = Select-String -LiteralPath (Join-Path $root 'Cargo.toml') -Pattern '^version = "(\d+\.\d+\.\d+)"' | Select-Object -First 1
+if (-not $workspace -or $workspace.Matches[0].Groups[1].Value -ne $Version) { throw ('Cargo.toml has another version than ' + $Version) }
+$env:OTB_BUILD_CODE = $BuildCode
+Invoke-Cargo build --release --locked -p otb-app -p otb-guard-bin --manifest-path (Join-Path $root 'Cargo.toml')
+$built = Join-Path $root 'target\release'
 $exe = Join-Path $built 'OneTaskBarNative.exe'
 $product = $Version + ' ' + $BuildCode + $(if ($Beta) { ' Beta' } else { '' })
 
 $sources = [ordered]@{
     'OneTaskBarNative.exe'    = $exe
+    'OneTaskBarGuard.exe'     = Join-Path $built 'OneTaskBarGuard.exe'
     'Install.ps1'             = Join-Path $PSScriptRoot 'Install.ps1'
     'Uninstall.ps1'           = Join-Path $PSScriptRoot 'Uninstall.ps1'
     'Uninstall.cmd'           = Join-Path $PSScriptRoot 'Uninstall.cmd'
-    'Register-Identity.ps1'   = Join-Path $PSScriptRoot 'Register-Identity.ps1'
     'Remove-Classic.ps1'      = Join-Path $PSScriptRoot 'Remove-Classic.ps1'
-    'IdentityPackage.ps1'     = Join-Path $native 'tools\IdentityPackage.ps1'
     'Package.appxmanifest'    = Join-Path $root 'Package.appxmanifest'
     'README.md'               = Join-Path $PSScriptRoot 'README.md'
     'LICENSE'                 = Join-Path $root 'LICENSE'
@@ -51,7 +58,7 @@ $files = foreach ($name in $sources.Keys) {
     }
     [ordered]@{ path = $name; sha256 = (Get-FileHash -LiteralPath $target).Hash }
 }
-$description = [ordered]@{ flavor = 'native-cpp'; version = $product; files = @($files) } | ConvertTo-Json -Depth 4
+$description = [ordered]@{ flavor = 'native'; version = $product; files = @($files) } | ConvertTo-Json -Depth 4
 [IO.File]::WriteAllText((Join-Path $payload 'payload.json'), $description, (New-Object Text.UTF8Encoding $false))
 $names = @($sources.Keys) + 'payload.json'
 

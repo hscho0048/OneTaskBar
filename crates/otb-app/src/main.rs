@@ -53,6 +53,18 @@ fn run() -> i32 {
     if args.iter().any(|a| a == "--stop") {
         return stop();
     }
+    // --restore (the uninstaller, after --stop): what a run left held in the guard's lease is given back now
+    // (`main.cpp:273`): the taskbars, the gates' windows, a flight's animation setting.
+    if args.iter().any(|a| a == "--restore") {
+        let store = otb_guard::LeaseStore::new(DataStore::from_env().native_path_for("takeover-lease.json"));
+        return match otb_guard::recover_leases(&store, &mut otb_guard::Win32GuardSystem) {
+            Ok(_) => 0,
+            Err(error) => {
+                tracing::warn!(%error, "lease not restored");
+                1
+            }
+        };
+    }
     // --after <process>: started by the settings to take its place (the taskbar replacement switched).
     if let Some(old) = otb_shell::outside::word(&args, "--after").and_then(|p| p.parse::<u32>().ok()) {
         // SAFETY: waits on the old process (if it is still there) and closes the handle.
