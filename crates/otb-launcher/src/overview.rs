@@ -8,7 +8,7 @@
 //! the thumbnails end when it hides, and the pictures, their bitmaps and the icons go with the panel's surfaces 30 s
 //! later (`released`).
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use otb_core::{Color, Point, Rect};
 use otb_dock::state::AppWindow;
@@ -39,8 +39,13 @@ const CARD: i32 = 400;
 const CLOSE: i32 = 600;
 /// Windows on one page of cards.
 const PER_PAGE: usize = 12;
-/// How often closed windows are looked for while it shows (`kRefresh`).
-const REFRESH: Duration = Duration::from_millis(700);
+/// The shell hook's message (`RegisterShellHookWindow`): window created (1) and destroyed (2) arrive through it.
+fn shell_message() -> u32 {
+    use std::sync::OnceLock;
+    static MESSAGE: OnceLock<u32> = OnceLock::new();
+    // SAFETY: registers (or finds) a named window message.
+    *MESSAGE.get_or_init(|| unsafe { windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(windows::core::w!("SHELLHOOK")) })
+}
 
 const ROOT: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops";
 
@@ -251,7 +256,8 @@ pub struct Overview {
     page_start: usize,
     /// What the cards were last made for: (desktop, page, width, height).
     arranged: Option<(usize, usize, i32, i32)>,
-    refresh_at: Option<Instant>,
+    /// The shell hook is on (only while it shows: a hidden sheet takes no window news).
+    hooked: bool,
     /// Previews: shows without giving commands or closing windows.
     probing: bool,
     close: bool,
@@ -274,7 +280,7 @@ impl Overview {
             selected: 0,
             page_start: 0,
             arranged: None,
-            refresh_at: None,
+            hooked: false,
             probing: false,
             close: false,
         }
@@ -583,6 +589,9 @@ impl PanelContent for Overview {
         }
         // The desktop in front as `read` found it (the registry names none while there is only one).
         self.read();
+        // Windows that open or close while it shows reach it as shell notices (C++ looked every 700 ms).
+        // SAFETY: the sheet's own window; undone in `left`.
+        self.hooked = unsafe { windows::Win32::UI::WindowsAndMessaging::RegisterShellHookWindow(HWND(self.window as *mut _)) }.as_bool();
         let front = self.desktops.get(self.selected).map(|d| d.id).unwrap_or_default();
         if front != GUID::zeroed()
             && let Some((width, height, pixels)) = capture(info.rcMonitor)
@@ -590,12 +599,14 @@ impl PanelContent for Overview {
             self.pictures.retain(|p| p.id != front);
             self.pictures.push(Picture { id: front, width, height, pixels, bitmap: None });
         }
-        self.refresh_at = Some(Instant::now() + REFRESH);
     }
 
     fn left(&mut self) {
         self.release_cards();
-        self.refresh_at = None;
+        if std::mem::take(&mut self.hooked) {
+            // SAFETY: undoes the registration made in `load`.
+            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DeregisterShellHookWindow(HWND(self.window as *mut _)) };
+        }
     }
 
     fn released(&mut self) {
@@ -751,20 +762,38 @@ impl PanelContent for Overview {
         std::mem::take(&mut self.close)
     }
 
-    fn due(&self) -> Option<Instant> {
-        self.refresh_at
+    fn extra_message(&self) -> u32 {
+        shell_message()
     }
 
-    /// Closed windows leave their cards.
-    fn time_changed(&mut self) -> bool {
-        self.refresh_at = Some(Instant::now() + REFRESH);
-        let Some(desktop) = self.desktops.get(self.selected) else { return false };
-        // SAFETY: plain window queries.
-        let gone = desktop.windows.iter().any(|w| !unsafe { IsWindow(Some(HWND(w.handle as *mut _))) }.as_bool());
-        if gone {
-            self.arranged = None;
+    /// A window opened (the desktops are read again, the chosen one kept) or closed (it leaves its card).
+    fn extra(&mut self, w: usize, l: isize) -> bool {
+        const CREATED: usize = 1;
+        const DESTROYED: usize = 2;
+        match w & 0x7FFF {
+            DESTROYED => {
+                let mut gone = false;
+                for desktop in &mut self.desktops {
+                    let before = desktop.windows.len();
+                    desktop.windows.retain(|item| item.handle as isize != l);
+                    gone |= desktop.windows.len() != before;
+                }
+                if gone {
+                    self.arranged = None;
+                }
+                gone
+            }
+            CREATED => {
+                let chosen = self.desktops.get(self.selected).map(|d| d.id);
+                self.read();
+                if let Some(at) = chosen.and_then(|id| self.desktops.iter().position(|d| d.id == id)) {
+                    self.selected = at;
+                }
+                self.arranged = None;
+                true
+            }
+            _ => false,
         }
-        gone
     }
 }
 

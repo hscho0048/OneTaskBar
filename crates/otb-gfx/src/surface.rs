@@ -539,7 +539,8 @@ impl Surface {
 
     /// Lazily allocates GPU drawing surfaces and composition visuals when absent, rebinding on device loss (§1.5-B #5).
     pub fn ensure_backing(&mut self, comp: &WinComp) -> WinResult<()> {
-        if self.generation != comp.generation() {
+        // A new device, or a surface whose visuals were let go while hidden (`release_visuals`): made again.
+        if self.generation != comp.generation() || self.target.is_none() {
             self.release_backing();
             self.glass_shape = None;
             self.root = None;
@@ -622,6 +623,16 @@ impl Surface {
         self.backing = None;
         self.backdrop_key = None;
         self.glass_clip_key = None;
+    }
+
+    /// Lets go of the drawing surfaces and the window's composition target and root as well (a hidden panel's long
+    /// rest): the compositor keeps a target's resources, sized to the window, for as long as the target lives. The
+    /// next `ensure_backing` makes them again.
+    pub fn release_visuals(&mut self) {
+        self.release_backing();
+        self.glass_shape = None;
+        self.root = None;
+        self.target = None;
     }
 
     /// Releases backing if the surface has been hidden for at least `grace`.

@@ -554,9 +554,17 @@ pub fn run(args: &[String]) -> i32 {
             }
             panel.frame(&mut comp, &device);
         }
-        if overview_release && overview_step == 4 && overview.is_some() && started.elapsed() >= Duration::from_secs(7) + otb_launcher::panel::RELEASE_AFTER {
+        if overview_release && overview_step == 4 && started.elapsed() >= Duration::from_secs(8) + otb_launcher::panel::RELEASE_AFTER {
+            overview_step = 5;
+            println!("released, 3 s later: {}", memory(&device));
+        }
+        if overview_release && overview_step == 5 && overview.is_some() && started.elapsed() >= Duration::from_secs(9) + otb_launcher::panel::RELEASE_AFTER {
             overview = None;
             println!("overview dropped: {}", memory(&device));
+        }
+        if overview_release && overview_step == 5 && overview.is_none() && started.elapsed() >= Duration::from_secs(12) + otb_launcher::panel::RELEASE_AFTER {
+            overview_step = 6;
+            println!("dropped, 3 s later: {}", memory(&device));
         }
         if let Some(panel) = &mut sound_page {
             if sound_step == 0 && started.elapsed() >= Duration::from_secs(1) {
@@ -802,7 +810,7 @@ pub fn run(args: &[String]) -> i32 {
         if let Some(w) = search_panel.as_ref().and_then(|s| s.next_wake()) {
             wait = wait.min(w);
         }
-        if overview.is_some() && (overview_step < 2 || (overview_release && overview_step < 5)) {
+        if (overview.is_some() || (overview_release && overview_step < 6)) && (overview_step < 2 || (overview_release && overview_step < 6)) {
             wait = wait.min(Duration::from_millis(50));
         }
         if sound_page.is_some() && sound_step < 1 {

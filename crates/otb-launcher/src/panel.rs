@@ -183,6 +183,14 @@ pub trait PanelContent {
     fn left(&mut self) {}
     /// The panel's surfaces were let go after it stayed hidden: device pictures the content keeps go too.
     fn released(&mut self) {}
+    /// One more message the window takes for the content (a registered one, as the shell hook's), 0 for none.
+    fn extra_message(&self) -> u32 {
+        0
+    }
+    /// That message arrived; true when the panel should be drawn again.
+    fn extra(&mut self, _w: usize, _l: isize) -> bool {
+        false
+    }
     /// True for a sheet over the whole monitor (the overview): no work-area clamp, no dock band, at the corner.
     fn covers_monitor(&self) -> bool {
         false
@@ -258,6 +266,9 @@ pub struct Panel<C: PanelContent> {
     direct: bool,
     /// Hidden since: the surfaces and caches go after [`RELEASE_AFTER`].
     hidden_at: Option<Instant>,
+    /// When the driver is asked to give back what the release freed (a moment after, once the compositor has let
+    /// the surfaces go).
+    trim_at: Option<Instant>,
     geom_cache: GeometryCache,
     paint_cache: PaintCache,
     glyphs: GlyphPathCache,
@@ -273,6 +284,7 @@ impl<C: PanelContent> Panel<C> {
         let hwnd = surface.hwnd();
         let mut tracking = false;
         let field = content.text_field();
+        let extra = content.extra_message();
         surface.set_message_handler(Some(Box::new(move |msg, w: WPARAM, l: LPARAM| {
             if let Some(field) = &field
                 && let Some(out) = otb_widgets::text_field_host::handle_message(&mut field.borrow_mut(), hwnd, msg, w.0, l.0, now_ms())
@@ -298,6 +310,7 @@ impl<C: PanelContent> Panel<C> {
                     let _ = ReleaseCapture();
                 },
                 WM_MOUSEMOVE | WM_RBUTTONUP | WM_MOUSEWHEEL | WM_KEYDOWN | WM_CANCELMODE | CLOSE => {}
+                m if extra != 0 && m == extra => {}
                 // Activation goes on to the default handling after it is noted.
                 WM_ACTIVATE => {
                     sink.borrow_mut().push((msg, w.0, l.0));
@@ -339,6 +352,7 @@ impl<C: PanelContent> Panel<C> {
             dirty: false,
             direct: false,
             hidden_at: None,
+            trim_at: None,
             geom_cache: GeometryCache::new(32),
             paint_cache: PaintCache::new(16, 8),
             glyphs: GlyphPathCache::new(16),
@@ -398,27 +412,31 @@ impl<C: PanelContent> Panel<C> {
 
     /// Its own next wake: the content's while open, the release while hidden with its surfaces kept.
     pub fn next_wake(&self) -> Option<std::time::Duration> {
-        let due = if self.surface.visible() { self.content.due() } else { self.hidden_at.map(|at| at + RELEASE_AFTER) };
+        let due = if self.surface.visible() { self.content.due() } else { self.hidden_at.map(|at| at + RELEASE_AFTER).or(self.trim_at) };
         Some(due?.saturating_duration_since(Instant::now()))
     }
 
     /// Hidden for [`RELEASE_AFTER`]: the drawing surfaces and caches are let go (made again at the next opening).
     fn release_idle(&mut self, now: Instant, comp: &WinComp, device: &GraphicsDevice) {
+        if self.trim_at.is_some_and(|t| now >= t) {
+            // The driver keeps the freed surfaces' memory pooled until asked to give it back (`IDXGIDevice3::Trim`,
+            // then the composition device's): without it a full-monitor sheet's surfaces stay counted after release.
+            self.trim_at = None;
+            device.trim();
+            comp.trim();
+        }
         let Some(at) = self.hidden_at else { return };
         if now.saturating_duration_since(at) < RELEASE_AFTER || self.surface.visible() {
             return;
         }
         self.hidden_at = None;
-        self.surface.release_backing();
+        self.surface.release_visuals();
         self.content.released();
         self.geom_cache.clear();
         self.paint_cache.clear();
         self.glyphs.clear();
         self.formats = None;
-        // The driver keeps the freed surfaces' memory pooled until asked to give it back (`IDXGIDevice3::Trim`, then
-        // the composition device's): without it a full-monitor sheet's surfaces stay counted after their release.
-        device.trim();
-        comp.trim();
+        self.trim_at = Some(now + std::time::Duration::from_secs(1));
         tracing::debug!(title = %self.title(), "panel surfaces released");
     }
 
@@ -793,6 +811,11 @@ impl<C: PanelContent> Panel<C> {
                 WM_CANCELMODE => {
                     if let Some(id) = self.down.take() {
                         self.presses.entry(id).or_default().up(false, version, on);
+                    }
+                }
+                m if m != 0 && m == self.content.extra_message() => {
+                    if self.content.extra(w, l) {
+                        self.dirty = true;
                     }
                 }
                 _ => {}
