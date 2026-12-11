@@ -313,6 +313,8 @@ impl Dock {
 
     /// Hides the pieces; the clock and the feeds stop until the next [`Dock::show`].
     pub fn hide(&mut self) {
+        // A drag cannot outlive the dock on screen: its Esc hotkey, capture and ghost go with it.
+        self.drag_end(None);
         self.surfaces.hide();
         self.visible = false;
         self.clock_due = None;
@@ -323,6 +325,17 @@ impl Dock {
     /// Replaces the row (pins merged with windows). Re-lays the pills when the row's shape changed, drops pictures
     /// whose source changed, and moves the hover onto the app now under the pointer.
     pub fn set_items(&mut self, comp: &mut WinComp, device: &GraphicsDevice, items: Vec<DockItem>) -> WinResult<()> {
+        // A drag across a row change: cancelled if its app is gone, else previewed again from the new row.
+        let mut redrag = false;
+        if let Some(drag) = &mut self.drag {
+            if items.iter().any(|i| i.key == drag.key) {
+                drag.drop = DockDrop::default();
+                self.slides.retain(|key, _| items.iter().any(|i| &i.key == key));
+                redrag = true;
+            } else {
+                self.drag_end(None);
+            }
+        }
         for old in &self.items {
             if let Some(new) = items.iter().find(|i| i.key == old.key)
                 && launch_file(new) != launch_file(old)
@@ -340,16 +353,18 @@ impl Dock {
             }
         }
         let mut cursor = POINT::default();
+        let scale = self.surfaces.surface(Piece::Apps).scale();
         // SAFETY: cursor position mapped into the apps window.
-        let hit = unsafe {
-            if GetCursorPos(&mut cursor).is_ok() && ScreenToClient(self.hwnd(Piece::Apps), &mut cursor).as_bool() && inside(self.hwnd(Piece::Apps), cursor.x, cursor.y) {
-                self.layout.hit_item(cursor.x as f32 / self.surfaces.surface(Piece::Apps).scale())
-            } else {
-                ItemHit::None
+        let mapped = unsafe { GetCursorPos(&mut cursor).is_ok() && ScreenToClient(self.hwnd(Piece::Apps), &mut cursor).as_bool() };
+        if redrag {
+            if mapped {
+                self.drag_move(cursor.x as f32 / scale, cursor.y as f32 / scale);
             }
-        };
-        if let Some(action) = self.motion.apps_move(hit, &self.items) {
-            self.outbox.push(action);
+        } else {
+            let hit = if mapped && inside(self.hwnd(Piece::Apps), cursor.x, cursor.y) { self.layout.hit_item(cursor.x as f32 / scale) } else { ItemHit::None };
+            if let Some(action) = self.motion.apps_move(hit, &self.items) {
+                self.outbox.push(action);
+            }
         }
         self.dirty[1] = true;
         Ok(())
@@ -721,5 +736,99 @@ impl Dock {
             DockAction::Click(ItemHit::Desktops) => system_chord(VK_TAB),
             _ => {}
         }
+    }
+}
+
+impl Drop for Dock {
+    fn drop(&mut self) {
+        // Ends a drag first (Esc hotkey, capture); the feeds, tray and surfaces then drop as fields.
+        self.drag_end(None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::{ClockMode, PowerSlot};
+    use crate::state::Pin;
+    use otb_gfx::ComApartment;
+
+    fn row(keys: &[&str]) -> Vec<DockItem> {
+        keys.iter().map(|k| DockItem::new(Pin { key: (*k).into(), ..Default::default() }, true)).collect()
+    }
+
+    fn inputs() -> DockInputs {
+        DockInputs {
+            screen_width: 1440.0,
+            edge_gap: 12.0,
+            start_gap: 12.0,
+            search_button: true,
+            desktops_button: true,
+            apps_left: false,
+            unpinned: Vec::new(),
+            forced_capacity: None,
+            media_space: 0.0,
+            media_inside: 0.0,
+            duo_status: false,
+            power: PowerSlot::Battery,
+            clock_mode: ClockMode::Both,
+            clock_widest: 90.0,
+            input_width: 0.0,
+            desktop_strip: false,
+            extras: 0,
+        }
+    }
+
+    /// Presses app `from` and drags it well past the drag distance onto slot `to` (not released).
+    fn start_drag(dock: &mut Dock, comp: &mut WinComp, device: &GraphicsDevice, from: usize, to: usize) {
+        let scale = dock.surfaces.surface(Piece::Apps).scale();
+        let px = |dip: f32| (dip * scale) as i32;
+        let (x0, x1) = (dock.layout.item_x(from) + 23.0, dock.layout.item_x(to) + 33.0);
+        dock.inject(Piece::Apps, WM_MOUSEMOVE, px(x0), px(20.0));
+        dock.inject(Piece::Apps, WM_LBUTTONDOWN, px(x0), px(20.0));
+        dock.inject(Piece::Apps, WM_MOUSEMOVE, px(x1), px(20.0));
+        dock.frame(comp, device);
+    }
+
+    #[test]
+    fn hiding_or_dropping_the_dock_ends_a_drag_and_a_row_change_keeps_it_true() {
+        let _com = ComApartment::sta().expect("STA");
+        let device = GraphicsDevice::new().expect("device");
+        let mut comp = WinComp::new(&device).expect("comp");
+        let monitor = HMONITOR::default();
+        let metrics = DockMetrics { monitor: Default::default(), work: Default::default(), replace: false, at_top: false, spacing: 12.0 };
+        let mut dock = Dock::new(&comp, ThemeStyle::default(), monitor, metrics, inputs(), MotionStyle::default()).expect("dock");
+        dock.set_items(&mut comp, &device, row(&["a", "b", "c", "d"])).expect("items");
+
+        // Hidden mid-drag: cancelled, nothing to save.
+        start_drag(&mut dock, &mut comp, &device, 0, 2);
+        assert!(dock.drag.is_some(), "drag started");
+        dock.hide();
+        assert!(dock.drag.is_none());
+        assert!(dock.take_reorders().is_empty());
+
+        // Another app goes away mid-drag: the drop is judged on the new row.
+        start_drag(&mut dock, &mut comp, &device, 0, 2);
+        dock.set_items(&mut comp, &device, row(&["a", "c", "d"])).expect("items");
+        assert!(dock.drag.is_some(), "still dragging");
+        let scale = dock.surfaces.surface(Piece::Apps).scale();
+        let x = dock.layout.item_x(2) + 33.0;
+        dock.inject(Piece::Apps, WM_LBUTTONUP, (x * scale) as i32, (20.0 * scale) as i32);
+        dock.frame(&mut comp, &device);
+        let saved = dock.take_reorders();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].order, ["c", "d", "a"], "after d in the three-app row");
+
+        // The dragged app itself goes away: the drag is cancelled.
+        dock.set_items(&mut comp, &device, row(&["a", "b", "c"])).expect("items");
+        start_drag(&mut dock, &mut comp, &device, 0, 2);
+        dock.set_items(&mut comp, &device, row(&["b", "c"])).expect("items");
+        assert!(dock.drag.is_none());
+        assert!(dock.take_reorders().is_empty());
+
+        // Dropping the dock mid-drag releases the hotkey (the Drop runs the same cancel).
+        start_drag(&mut dock, &mut comp, &device, 0, 1);
+        assert!(dock.drag.is_some());
+        drop(dock);
     }
 }
