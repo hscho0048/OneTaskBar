@@ -1,5 +1,5 @@
 //! The other tiles (`WidgetClockTiles.cpp`, `WidgetExtraTiles.cpp`, `WidgetDeviceTiles.cpp`, `WidgetActionTiles.cpp`,
-//! `WidgetTodoTile.cpp`, `WidgetWeatherTile.cpp`), filled in family by family.
+//! `WidgetTodoTile.cpp`, `WidgetWeatherTile.cpp`), by family.
 
 use otb_widgets::text::TextAlign;
 use windows::Win32::Foundation::SYSTEMTIME;
@@ -9,9 +9,22 @@ use crate::scheme::TileScheme;
 use crate::tile_paint::TilePainter;
 use crate::tiles::WidgetTile;
 
+/// Days since 1970 now (UTC), with the fraction.
+fn unix_days() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64() / 86_400.0)
+}
+
 /// Draws the families the first part does not.
-pub fn draw(tile: &mut WidgetTile, family: &str, p: &mut TilePainter<'_, '_>, scheme: &TileScheme, _now: &SYSTEMTIME) -> WinResult<()> {
-    // ponytail: until each family is ported its title shows in place of its content.
-    let title = crate::catalog::find(family).map_or(family, |k| k.title);
-    p.label(&otb_i18n::t(title), 13.0, 600, TextAlign::Center, otb_core::Rect::from_ltrb(0.0, 0.0, tile.width(), tile.height()), scheme.muted)
+pub fn draw(tile: &mut WidgetTile, family: &str, p: &mut TilePainter<'_, '_>, scheme: &TileScheme, now: &SYSTEMTIME) -> WinResult<()> {
+    match family {
+        "moon" => crate::tiles_clock::moon(tile, p, scheme, unix_days()),
+        "clock-analog" => crate::tiles_clock::analog(tile, p, scheme, now),
+        "clock-dual" => crate::tiles_clock::dual(tile, p, scheme, now, &tile.dual_zone.clone()),
+        "gauges" => crate::tiles_clock::gauges(tile, p, scheme, &tile.levels.clone(), tile.ring),
+        _ => {
+            // ponytail: until each family is ported its title shows in place of its content.
+            let title = crate::catalog::find(family).map_or(family, |k| k.title);
+            p.label(&otb_i18n::t(title), 13.0, 600, TextAlign::Center, otb_core::Rect::from_ltrb(0.0, 0.0, tile.width(), tile.height()), scheme.muted)
+        }
+    }
 }

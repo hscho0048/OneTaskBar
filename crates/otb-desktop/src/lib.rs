@@ -9,6 +9,7 @@ pub mod scheme;
 pub mod screens;
 pub mod tile_paint;
 pub mod tiles;
+pub mod tiles_clock;
 pub mod tiles_more;
 pub mod wallpaper;
 

@@ -50,11 +50,17 @@ pub struct WidgetTile {
     pub calendar_shift: i32,
     holidays: BTreeMap<i32, String>,
     holiday_year: i32,
+    /// The dual clock's other zone (`DualClockZone`, a Windows zone id).
+    pub dual_zone: String,
+    /// The battery rings' thickness (`WidgetRingThickness`).
+    pub ring: f32,
+    /// The batteries the gauges show, read by the host off the UI thread.
+    pub levels: Vec<crate::tiles_clock::Level>,
 }
 
 impl WidgetTile {
     pub fn new(family: &str, columns: u32, rows: u32) -> Self {
-        Self { family: family.into(), columns, rows, ..Self::default() }
+        Self { family: family.into(), columns, rows, ring: 5.0, ..Self::default() }
     }
 
     pub fn width(&self) -> f32 {

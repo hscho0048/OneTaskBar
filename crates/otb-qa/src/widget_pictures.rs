@@ -24,6 +24,11 @@ pub fn run(args: &[String]) -> i32 {
     for kind in otb_desktop::catalog::KINDS {
         let Some((columns, rows)) = otb_desktop::catalog::span(kind.spans[0]) else { continue };
         let mut tile = WidgetTile::new(kind.key, columns, rows);
+        // Sample batteries for the gauges (no device is read).
+        tile.levels = vec![
+            otb_desktop::tiles_clock::Level { icon: "laptop", level: 80, charging: true, name: "PC".into() },
+            otb_desktop::tiles_clock::Level { icon: "earbuds", level: 15, charging: false, name: "Galaxy Buds".into() },
+        ];
         let (w, h) = (tile.width() * 0.72, tile.height() * 0.72);
         let Ok(mut canvas) = Canvas::new(&kit.factory, (w * scale) as i32, (h * scale) as i32, scale) else { continue };
         let back = canvas.bitmap(&wallpaper.pixels, wallpaper.width, wallpaper.height).ok();
