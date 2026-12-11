@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Direct2D::ID2D1Factory1;
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 use windows::core::Result as WinResult;
 
-use crate::card::{Backdrop, CardLook};
+use crate::card::CardLook;
 use crate::host::Canvas;
 use crate::scheme::TileScheme;
 use crate::tile_paint::{Spot, TilePainter};
@@ -41,7 +41,8 @@ pub struct Look<'a> {
     pub colours: Option<(u32, u32)>,
     pub bare: bool,
     pub dark_theme: bool,
-    pub backdrop: Option<Backdrop<'a>>,
+    /// The widget's blur cache (`Canvas::blurred`).
+    pub backdrop: Option<&'a windows::Win32::Graphics::Direct2D::ID2D1Bitmap>,
 }
 
 /// Draws `tile` on its card into `canvas` (`w` x `h` DIPs at `scale`); returns where the tile lies (x, y, scale) and
@@ -83,7 +84,7 @@ pub fn paint(kit: &mut Kit, canvas: &mut Canvas, tile: &mut WidgetTile, look: Lo
             dc.ctx.PushLayer(&params, None);
             drop(std::mem::ManuallyDrop::into_inner(params.geometricMask));
         }
-        let drawn = crate::card::draw(dc, (w, h), radius, &look.card, &look.tint, look.colours, navy, look.bare, look.backdrop, scale, look.dark_theme).and_then(|()| {
+        let drawn = crate::card::draw(dc, (w, h), radius, &look.card, &look.tint, look.colours, navy, look.bare, look.backdrop, look.dark_theme).and_then(|()| {
             let mut p = TilePainter { dc: &mut *dc, write: &*write, formats: &mut *formats, glyphs: &mut *glyphs, spots: &mut spots };
             p.placed(tx, ty, inside, |p| tile.draw(p, &scheme, now))
         });

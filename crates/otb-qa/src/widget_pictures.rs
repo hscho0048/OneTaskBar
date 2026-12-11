@@ -38,14 +38,15 @@ pub fn run(args: &[String]) -> i32 {
         };
         let (w, h) = (tile.width() * 0.72, tile.height() * 0.72);
         let Ok(mut canvas) = Canvas::new(&kit.factory, (w * scale) as i32, (h * scale) as i32, scale) else { continue };
-        let back = canvas.bitmap(&wallpaper.pixels, wallpaper.width, wallpaper.height).ok();
+        let piece = canvas.bitmap(&wallpaper.pixels, wallpaper.width, wallpaper.height).ok();
+        let back = piece.as_ref().and_then(|bitmap| canvas.blurred(&Backdrop { bitmap, offset_x: -200.0, offset_y: -200.0 }, 26.0, scale).ok());
         let look = Look {
             card: CardLook { glass: true, opacity: 1.0, blur: 26.0, outline: false, dark: false },
             tint,
             colours: None,
             bare: false,
             dark_theme: false,
-            backdrop: back.as_ref().map(|bitmap| Backdrop { bitmap, offset_x: -200.0, offset_y: -200.0 }),
+            backdrop: back.as_ref(),
         };
         // SAFETY: plain clock read.
         let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };

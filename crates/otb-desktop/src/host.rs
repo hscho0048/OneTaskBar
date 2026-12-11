@@ -123,6 +123,24 @@ impl Canvas {
         unsafe { target.CreateBitmap(windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U { width, height }, Some(pixels.as_ptr().cast()), width * 4, &props) }
     }
 
+    /// The wallpaper piece `back` blurred into a bitmap of this canvas's size (the widget's blur cache): made when the
+    /// wallpaper, the monitor, the widget's place or size or the blur change, and laid down on every redraw.
+    pub fn blurred(&self, back: &crate::card::Backdrop<'_>, blur: f32, scale: f32) -> WinResult<windows::Win32::Graphics::Direct2D::ID2D1Bitmap> {
+        use windows::Win32::Graphics::Direct2D::D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE;
+        let target: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget = &self.target;
+        // SAFETY: an offscreen target of this canvas's size, drawn once and read as a bitmap.
+        unsafe {
+            let size = windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U { width: self.width as u32, height: self.height as u32 };
+            let cache = target.CreateCompatibleRenderTarget(None, Some(&size), None, D2D1_COMPATIBLE_RENDER_TARGET_OPTIONS_NONE)?;
+            let ctx: ID2D1DeviceContext = cache.cast()?;
+            cache.BeginDraw();
+            let drawn = crate::card::blur(&ctx, back, blur, scale);
+            let ended = cache.EndDraw(None, None);
+            drawn.and(ended)?;
+            cache.GetBitmap()
+        }
+    }
+
     /// Hands the pixels to `window` at screen pixel `at` (alpha blended, `opacity` 0..1).
     pub fn present(&self, window: HWND, at: POINT, opacity: f32) -> WinResult<()> {
         let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: (opacity.clamp(0.0, 1.0) * 255.0) as u8, AlphaFormat: AC_SRC_ALPHA as u8 };

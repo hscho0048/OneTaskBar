@@ -78,33 +78,42 @@ fn rounded(r: Rect, radius: f32) -> D2D1_ROUNDED_RECT {
     D2D1_ROUNDED_RECT { rect: rect(r), radiusX: radius, radiusY: radius }
 }
 
+/// Draws the wallpaper piece `back` blurred by `blur` monitor pixels at 1x (26 for the glass) at `scale`, as the
+/// card's backdrop (C# WidgetMaterial: the half-detail picture blurred with radius 13 x scale, a hard border). Done once
+/// per widget into its blur cache (`Canvas::blurred`), never on each redraw.
+pub fn blur(ctx: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext, back: &Backdrop<'_>, blur: f32, scale: f32) -> WinResult<()> {
+    let blur = blur * scale * 0.5;
+    // SAFETY: a blur effect drawn on the live context; the DPI and transform are restored after.
+    unsafe {
+        let effect = ctx.CreateEffect(&CLSID_D2D1GaussianBlur)?;
+        let deviation = blur / 3.0;
+        effect.SetValue(0, windows::Win32::Graphics::Direct2D::D2D1_PROPERTY_TYPE_FLOAT, &deviation.to_le_bytes())?;
+        // D2D1_BORDER_MODE_HARD: no dark fringe at the picture's edge.
+        effect.SetValue(2, windows::Win32::Graphics::Direct2D::D2D1_PROPERTY_TYPE_ENUM, &1u32.to_le_bytes())?;
+        effect.SetInput(0, back.bitmap, true);
+        let (mut dx, mut dy) = (96.0f32, 96.0f32);
+        ctx.GetDpi(&mut dx, &mut dy);
+        ctx.SetDpi(96.0, 96.0);
+        let mut before = Matrix3x2::identity();
+        ctx.GetTransform(&mut before);
+        ctx.SetTransform(&Matrix3x2 { M11: 2.0, M12: 0.0, M21: 0.0, M22: 2.0, M31: back.offset_x, M32: back.offset_y });
+        let image: windows::Win32::Graphics::Direct2D::ID2D1Image = effect.cast()?;
+        ctx.DrawImage(&image, None, None, D2D1_INTERPOLATION_MODE_LINEAR, windows::Win32::Graphics::Direct2D::Common::D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        ctx.SetTransform(&before);
+        ctx.SetDpi(dx, dy);
+    }
+    Ok(())
+}
+
 /// Draws the card of `w` x `h` DIPs with `radius`: `colours` (top, bottom) for a coloured widget, `navy` for the
 /// weather on glass, `bare` for "배경 제거" (no card at all), `tint` the monitor's scheme; `scale` is the monitor's.
 #[allow(clippy::too_many_arguments)]
-pub fn draw(dc: &mut DrawCtx<'_>, (w, h): (f32, f32), radius: f32, look: &CardLook, tint: &crate::scheme::TileScheme, colours: Option<(u32, u32)>, navy: bool, bare: bool, backdrop: Option<Backdrop<'_>>, scale: f32, dark_theme: bool) -> WinResult<()> {
+pub fn draw(dc: &mut DrawCtx<'_>, (w, h): (f32, f32), radius: f32, look: &CardLook, tint: &crate::scheme::TileScheme, colours: Option<(u32, u32)>, navy: bool, bare: bool, backdrop: Option<&ID2D1Bitmap>, dark_theme: bool) -> WinResult<()> {
     let card = Rect::from_ltrb(0.0, 0.0, w, h);
-    // The backdrop: the wallpaper blurred with radius 26 x scale (13 x scale on the half-size picture).
-    if let Some(back) = backdrop.filter(|_| look.blur > 0.0 && !bare) {
-        let blur = look.blur * scale * 0.5;
-        // SAFETY: a blur effect drawn on the live context; the DPI and transform are restored after.
-        unsafe {
-            let effect = dc.ctx.CreateEffect(&CLSID_D2D1GaussianBlur)?;
-            let deviation = blur / 3.0;
-            effect.SetValue(0, windows::Win32::Graphics::Direct2D::D2D1_PROPERTY_TYPE_FLOAT, &deviation.to_le_bytes())?;
-            // D2D1_BORDER_MODE_HARD: no dark fringe at the picture's edge.
-            effect.SetValue(2, windows::Win32::Graphics::Direct2D::D2D1_PROPERTY_TYPE_ENUM, &1u32.to_le_bytes())?;
-            effect.SetInput(0, back.bitmap, true);
-            let (mut dx, mut dy) = (96.0f32, 96.0f32);
-            dc.ctx.GetDpi(&mut dx, &mut dy);
-            dc.ctx.SetDpi(96.0, 96.0);
-            let mut before = Matrix3x2::identity();
-            dc.ctx.GetTransform(&mut before);
-            dc.ctx.SetTransform(&Matrix3x2 { M11: 2.0, M12: 0.0, M21: 0.0, M22: 2.0, M31: back.offset_x, M32: back.offset_y });
-            let image: windows::Win32::Graphics::Direct2D::ID2D1Image = effect.cast()?;
-            dc.ctx.DrawImage(&image, None, None, D2D1_INTERPOLATION_MODE_LINEAR, windows::Win32::Graphics::Direct2D::Common::D2D1_COMPOSITE_MODE_SOURCE_OVER);
-            dc.ctx.SetTransform(&before);
-            dc.ctx.SetDpi(dx, dy);
-        }
+    // The backdrop: the blurred wallpaper made once for this widget (`blur`), laid under the card.
+    if let Some(back) = backdrop.filter(|_| !bare) {
+        // SAFETY: draws a bitmap of the card's size on the live context.
+        unsafe { dc.ctx.DrawBitmap(back, Some(&rect(card)), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None) };
     }
     // SAFETY: fills and strokes on the live context.
     unsafe {
