@@ -614,7 +614,8 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             match action {
                 DockAction::StartClick => otb_shell::start_key_hook::system_start(),
                 DockAction::StatusClick(otb_dock::layout::StatusHit::Quick) => intents.push(PanelIntent::Quick),
-                // The clock: the notification centre (`ToggleNotifications`).
+                // The clock: the notification centre (`ToggleNotifications`). As in C++ (`main.cpp`): the dock's clock opens
+                // the notification centre, the top bar's clock the calendar (`top->openCalendar`).
                 DockAction::StatusClick(otb_dock::layout::StatusHit::Clock) => intents.push(PanelIntent::Notices),
                 // ponytail: status panels, menus and the overflow are not ported; the dock already did app clicks.
                 other => tracing::debug!(?other, "dock action"),
