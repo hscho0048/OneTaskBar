@@ -294,6 +294,13 @@ impl Dock {
     }
 
     /// With the taskbar hidden (auto-hide, masked), tray clicks need it revealed first: they are handed to the owner.
+    /// Windows' or the user's colour mode changed: the plates follow (repainted only on a change).
+    pub fn set_style(&mut self, style: ThemeStyle) {
+        if self.surfaces.set_style(style) {
+            self.dirty = [true; 3];
+        }
+    }
+
     /// Dark or white words on all three pieces; repaints only on a change.
     pub fn set_dark_ink(&mut self, dark: bool) {
         if self.dark_ink != [dark; 3] {

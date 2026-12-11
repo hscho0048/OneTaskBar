@@ -274,9 +274,11 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             dock.time_changed();
         }
         if events & control::SHELL_CHANGED != 0 {
-            // Transparency effects or the shell's colour mode may have changed (`ImmersiveColorSet`).
-            // ponytail: the plate's own style is read at start; the ink follows Windows now, the plate after a restart.
-            dock.set_dark_ink(DockSettings::dark_ink(style, otb_theme::WindowsLook::read()));
+            // Transparency effects or the colour mode may have changed (`ImmersiveColorSet`): plate and ink together.
+            let look = otb_theme::WindowsLook::read();
+            let style = settings.theme_style(look);
+            dock.set_style(style);
+            dock.set_dark_ink(DockSettings::dark_ink(style, look));
             dock.set_auto_hide(&comp, user_auto_hide(&takeover));
             if takeover.as_ref().is_none_or(|h| !h.revealed()) {
                 dock.set_tray_reveal(tray_needs_reveal(&takeover));

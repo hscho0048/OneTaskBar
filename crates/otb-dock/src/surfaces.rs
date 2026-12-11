@@ -199,6 +199,13 @@ impl DockSurfaces {
         }
     }
 
+    /// A new material style (colour mode, outline); the caller repaints. True when it changed.
+    pub fn set_style(&mut self, style: ThemeStyle) -> bool {
+        let changed = self.style != style;
+        self.style = style;
+        changed
+    }
+
     /// While set, [`DockSurfaces::show`] places and paints the pieces but leaves them hidden.
     pub fn set_keep_hidden(&mut self, hidden: bool) {
         self.keep_hidden = hidden;
