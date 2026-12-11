@@ -193,6 +193,19 @@ pub fn run(args: &[String]) -> i32 {
     let mut calendar = calendar_on.then(|| otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} calendar", 30.0, otb_launcher::PanelStyle::Rise, otb_launcher::Calendar::default()).ok()).flatten();
     let dock_side = otb_launcher::DockSide { monitor, edge: 3, band: 44.0 + 2.0 * 12.0 };
     let mut calendar_step = 0u8;
+    // `--quick`: quick settings opens at 1 s (real audio, Wi-Fi, brightness and media); its paints at rest are counted
+    // from 3 s (the clock's second ticks only).
+    let mut quick = args.iter().any(|a| a == "--quick").then(|| {
+        let services = otb_launcher::QuickServices {
+            audio: Some(Arc::clone(&audio)),
+            wifi: Some(Arc::new(WifiService::new_win32())),
+            brightness: Some(Arc::new(otb_system::BrightnessService::new_wmi())),
+            media: Some(Arc::new(otb_winrt::media_session::MediaSessionService::new_winrt())),
+        };
+        otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} quick settings", otb_launcher::quick::RADIUS, otb_launcher::PanelStyle::Appear, otb_launcher::Quick::new(otb_storage::DataStore::from_env(), services)).ok()
+    }).flatten();
+    let mut quick_step = 0u8;
+    let mut quick_rest = 0u64;
     let mut calendar_rest = 0u64;
     // `--topbar`: the top status bar along the top as well.
     let mut topbar = if args.iter().any(|a| a == "--topbar") {
@@ -374,6 +387,26 @@ pub fn run(args: &[String]) -> i32 {
                 }
             }
         }
+        if let Some(panel) = &mut quick {
+            let at = started.elapsed();
+            if quick_step == 0 && at >= Duration::from_secs(1) {
+                quick_step = 1;
+                if let Err(e) = panel.open(&mut comp, &device, dock_side) {
+                    eprintln!("quick settings failed: {e}");
+                }
+                println!("quick settings open: {}", panel.visible());
+            } else if quick_step == 1 && at >= Duration::from_secs(3) {
+                quick_step = 2;
+                quick_rest = panel.painted();
+            } else if quick_step == 2 && at >= Duration::from_secs(6) {
+                quick_step = 3;
+                println!("quick settings paints in 3 s at rest: {} (one a second for the clock)", panel.painted() - quick_rest);
+            }
+            panel.frame(&mut comp, &device);
+            for request in panel.content.take_requests() {
+                println!("quick settings: {request:?}");
+            }
+        }
         if let Some(panel) = &mut calendar {
             let at = started.elapsed();
             if calendar_step == 0 && at >= Duration::from_secs(1) {
@@ -492,7 +525,7 @@ pub fn run(args: &[String]) -> i32 {
             actions.push(action);
         }
         // The island moves in step with the display, as in the app's loop.
-        if animating || island.as_ref().is_some_and(|i| i.animating()) || calendar.as_ref().is_some_and(|c| c.animating()) {
+        if animating || island.as_ref().is_some_and(|i| i.animating()) || calendar.as_ref().is_some_and(|c| c.animating()) || quick.as_ref().is_some_and(|q| q.animating()) {
             frames += 1;
             pacer.wait_frame();
             continue;
@@ -514,6 +547,12 @@ pub fn run(args: &[String]) -> i32 {
             if island.animating() || island_step < 2 {
                 wait = wait.min(Duration::from_millis(16));
             }
+        }
+        if let Some(w) = quick.as_ref().and_then(|q| q.next_wake()) {
+            wait = wait.min(w);
+        }
+        if quick.is_some() && quick_step < 3 {
+            wait = wait.min(Duration::from_millis(50));
         }
         if calendar.is_some() && (calendar_step < 3 || (release_check && (calendar_step < 5 || calendar.is_some()))) {
             wait = wait.min(Duration::from_millis(50));

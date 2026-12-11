@@ -373,6 +373,7 @@ dependencies = [
  "otb-widgets",
  "otb-winrt",
  "parking_lot",
+ "serde_json",
  "tracing",
  "windows",
  "windows-core",

@@ -283,6 +283,11 @@ impl<B: BrightnessBackend> BrightnessService<B> {
         self.bus.subscribe()
     }
 
+    /// Subscribes and calls `waker` after each new state (see [`otb_winrt::Waker`]).
+    pub fn subscribe_with_wake(&self, waker: otb_winrt::Waker) -> Subscription<BrightnessState, BrightnessCommand, BrightnessWorkerDriver<B>> {
+        self.bus.subscribe_with_wake(Some(waker))
+    }
+
     pub fn send(&self, cmd: BrightnessCommand) -> bool {
         self.bus.send(cmd)
     }

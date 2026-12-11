@@ -120,6 +120,9 @@ pub struct Placing {
     /// The monitor's top left in screen pixels, and the scale.
     pub origin: (i32, i32),
     pub scale: f32,
+    /// The dock's band and whether it stands at a side (`DockGeometry.Popup`).
+    pub band: f32,
+    pub vertical: bool,
 }
 
 impl Placing {
@@ -155,6 +158,26 @@ pub trait PanelContent {
     }
     /// That time came, or the clock was set or the PC woke: true when it must be drawn again.
     fn time_changed(&mut self) -> bool {
+        false
+    }
+    /// The panel's window, once made: live sources the content watches wake it (`WM_NULL`).
+    fn bind(&mut self, _window: HWND) {}
+    /// Each frame while open: new states from what it watches; true to draw again.
+    fn poll(&mut self) -> bool {
+        false
+    }
+    /// The panel is going (closing or hidden): what it watched is let go.
+    fn left(&mut self) {}
+    /// Pointer messages (panel DIPs) before the buttons see them; true when used (a slider drag).
+    fn pointer(&mut self, _message: u32, _at: Point) -> bool {
+        false
+    }
+    /// The wheel (`delta` in 120ths) with the pointer at `at`; true to draw again.
+    fn wheel(&mut self, _delta: i16, _at: Point) -> bool {
+        false
+    }
+    /// After a press: true when the panel should close (an app or a page opened elsewhere).
+    fn wants_close(&mut self) -> bool {
         false
     }
     /// Escape: true when the panel used it for something else than closing.
@@ -195,6 +218,8 @@ pub struct Panel<C: PanelContent> {
     top_next: u8,
     top_side: u8,
     dirty: bool,
+    /// The content took the press (a slider): the buttons ignore it until it is let go.
+    direct: bool,
     /// Hidden since: the surfaces and caches go after [`RELEASE_AFTER`].
     hidden_at: Option<Instant>,
     geom_cache: GeometryCache,
@@ -238,6 +263,8 @@ impl<C: PanelContent> Panel<C> {
             sink.borrow_mut().push((msg, w.0, l.0));
             Some(LRESULT(0))
         })));
+        let mut content = content;
+        content.bind(hwnd);
         Ok(Self {
             content,
             surface,
@@ -265,6 +292,7 @@ impl<C: PanelContent> Panel<C> {
             top_next: 0,
             top_side: 0,
             dirty: false,
+            direct: false,
             hidden_at: None,
             geom_cache: GeometryCache::new(32),
             paint_cache: PaintCache::new(16, 8),
@@ -454,6 +482,9 @@ impl<C: PanelContent> Panel<C> {
     pub fn hide_now(&mut self) {
         unwatch_outside(self.surface.hwnd());
         if self.surface.visible() {
+            self.content.left();
+        }
+        if self.surface.visible() {
             self.hidden_at = Some(Instant::now());
         }
         self.closing = false;
@@ -511,7 +542,7 @@ impl<C: PanelContent> Panel<C> {
         let (pw, ph) = self.content.preferred();
         self.width = pw.min(work.width().max(1.0));
         self.height = ph.min(work.height().max(1.0));
-        let placing = Placing { work, screen: (sw, sh), origin: (m.left, m.top), scale: s };
+        let placing = Placing { work, screen: (sw, sh), origin: (m.left, m.top), scale: s, band: dock.band, vertical: dock.edge == 0 || dock.edge == 2 };
         let mut at = self.content.position((self.width, self.height), &placing);
         if mirrored {
             at.y = sh - at.y - self.height;
@@ -634,6 +665,28 @@ impl<C: PanelContent> Panel<C> {
                     self.dirty = true;
                 }
                 _ if self.closing => {}
+                WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_CANCELMODE if (message != WM_MOUSEMOVE || self.direct || self.down.is_none()) && {
+                    let used = self.content.pointer(message, at);
+                    if message == WM_LBUTTONDOWN {
+                        self.direct = used;
+                    }
+                    if message == WM_LBUTTONUP || message == WM_CANCELMODE {
+                        std::mem::take(&mut self.direct) || used
+                    } else {
+                        used && self.direct
+                    }
+                } =>
+                {
+                    self.dirty = true;
+                }
+                WM_MOUSEWHEEL => {
+                    let mut pt = POINT { x: (l & 0xFFFF) as i16 as i32, y: ((l >> 16) & 0xFFFF) as i16 as i32 };
+                    // SAFETY: the wheel's point is on the screen; into the panel's window.
+                    let _ = unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(self.surface.hwnd(), &mut pt) };
+                    if self.content.wheel(((w >> 16) & 0xFFFF) as u16 as i16, Point::new(pt.x as f32 / scale, pt.y as f32 / scale)) {
+                        self.dirty = true;
+                    }
+                }
                 WM_MOUSEMOVE | WM_MOUSELEAVE => {
                     let next = if message == WM_MOUSELEAVE { None } else { self.hit(at) };
                     if next != self.hover {
@@ -663,6 +716,9 @@ impl<C: PanelContent> Panel<C> {
                     {
                         self.content.pressed(id);
                         self.dirty = true;
+                        if self.content.wants_close() {
+                            self.close();
+                        }
                     }
                 }
                 WM_CANCELMODE => {
@@ -675,6 +731,9 @@ impl<C: PanelContent> Panel<C> {
         }
         let now = Instant::now();
         self.release_idle(now);
+        if self.surface.visible() && !self.closing && self.content.poll() {
+            self.dirty = true;
+        }
         if self.content.due().is_some_and(|due| now >= due) {
             self.time_changed();
         }
@@ -786,6 +845,54 @@ impl Painter<'_, '_> {
         Ok(())
     }
 
+    /// One of the named glyphs (`glyphs::Draw`).
+    pub fn named(&mut self, kind: &str, at: Point, size: f32, color: Color, wifi: Option<otb_theme::WifiMark>) -> WinResult<()> {
+        otb_theme::draw_named_glyph(&mut self.dc, self.glyphs, kind, color, at, size, wifi).map(|_| ())
+    }
+
+    /// The width of one line of words.
+    pub fn text_width(&mut self, text: &str, size: f32, weight: u32) -> f32 {
+        self.formats.ui(self.write, size, weight, TextAlign::Leading).map_or(0.0, |f| otb_widgets::text::measure_text_width(self.write, &f, text))
+    }
+
+    /// A filled rounded rectangle in one colour.
+    pub fn fill(&mut self, rect: Rect, corner: f32, color: Color) -> WinResult<()> {
+        let shape = if corner * 2.0 >= rect.width().min(rect.height()) - 0.01 { CornerShape::Pill } else { CornerShape::g2(corner) };
+        fill_shape(&mut self.dc, rect, shape, color)
+    }
+
+    /// The battery pill (`DrawBatteryPill`).
+    pub fn battery(&mut self, rect: Rect, level: Option<i32>, connected: bool) -> WinResult<()> {
+        otb_widgets::battery_pill::draw_battery_pill(&mut self.dc, self.write, self.formats, rect, level, connected, !self.look.day, None, None)
+    }
+
+    /// The glass slider's track and fill (`DrawGlassSlider`, without its mark).
+    pub fn slider(&mut self, rect: Rect, value: i32, vertical: bool) -> WinResult<()> {
+        otb_widgets::pill_slider::draw_glass_slider(&mut self.dc, self.look, rect, value, true, vertical)
+    }
+
+    /// Drawing inside `view` only; the buttons registered meanwhile are cut to it (`ScrollView`, `ClipSpots`).
+    pub fn clipped(&mut self, view: Rect, body: impl FnOnce(&mut Self) -> WinResult<()>) -> WinResult<()> {
+        let from = self.spots.len();
+        // SAFETY: the clip is popped below on the same context.
+        unsafe { self.dc.ctx.PushAxisAlignedClip(&D2D_RECT_F { left: view.left, top: view.top, right: view.right, bottom: view.bottom }, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
+        let out = body(self);
+        // SAFETY: pops the clip pushed above.
+        unsafe { self.dc.ctx.PopAxisAlignedClip() };
+        for (r, _) in &mut self.spots[from..] {
+            *r = Rect::from_ltrb(r.left.max(view.left), r.top.max(view.top), r.right.min(view.right), r.bottom.min(view.bottom));
+        }
+        out
+    }
+
+    /// At `opacity` (an unavailable toggle, the dimmed edit body).
+    pub fn faded(&mut self, opacity: f32, body: impl FnOnce(&mut Self) -> WinResult<()>) -> WinResult<()> {
+        if opacity >= 1.0 {
+            return body(self);
+        }
+        self.layer(Matrix3x2::identity(), opacity, body)
+    }
+
     /// The card face (`material::Card`).
     pub fn card(&mut self, rect: Rect, corner: f32) -> WinResult<()> {
         draw_card(&mut self.dc, self.look, rect, CornerShape::g2(corner), 1.0)
@@ -850,7 +957,7 @@ mod tests {
 
     #[test]
     fn placing_turns_screen_pixels_into_monitor_dips() {
-        let at = Placing { work: Rect::from_ltrb(0.0, 0.0, 100.0, 100.0), screen: (1440.0, 960.0), origin: (-2880, 0), scale: 2.0 };
+        let at = Placing { work: Rect::from_ltrb(0.0, 0.0, 100.0, 100.0), screen: (1440.0, 960.0), origin: (-2880, 0), scale: 2.0, band: 68.0, vertical: false };
         let r = at.dips(RECT { left: -2880 + 200, top: 100, right: -2880 + 400, bottom: 300 });
         assert_eq!((r.left, r.top, r.right, r.bottom), (100.0, 50.0, 200.0, 150.0));
         assert!((smooth(0.0, 0.7, 0.35) - 0.5).abs() < 1e-9);
