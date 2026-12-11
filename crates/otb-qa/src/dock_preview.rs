@@ -48,7 +48,7 @@ pub fn run(args: &[String]) -> i32 {
         search_button: true,
         desktops_button: true,
         apps_left: false,
-        unpinned: vec![false, false, false, false, true],
+        unpinned: vec![false, false, false, false, false, true],
         forced_capacity: None,
         media_space: 0.0,
         media_inside: 0.0,
@@ -69,7 +69,7 @@ pub fn run(args: &[String]) -> i32 {
             return 1;
         }
     };
-    // Four pinned system programs (one running and in front, one running behind), one unpinned and a missing one.
+    // Pinned: two running (one in front), a missing program (placeholder) and a packaged app; one unpinned running.
     let app = |exe: &str, pinned: bool, windows: Vec<usize>| DockItem {
         pin: Pin { key: exe.to_lowercase(), executable: exe.into(), ..Default::default() },
         windows,
@@ -81,6 +81,11 @@ pub fn run(args: &[String]) -> i32 {
         app(r"C:\Windows\System32\notepad.exe", true, vec![2]),
         app(r"C:\Windows\System32\cmd.exe", true, vec![]),
         app(r"C:\Windows\System32\mspaint.exe", true, vec![]),
+        DockItem {
+            pin: Pin { key: "calculator".into(), app_id: "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into(), ..Default::default() },
+            pinned: true,
+            ..Default::default()
+        },
         app(r"C:\Windows\System32\Taskmgr.exe", false, vec![3]),
     ];
     let scene = DockScene { items: &items, foreground: 1, running_dots: true, start: StartGlyph::Apps, dark_ink: [false; 3] };
@@ -104,6 +109,9 @@ pub fn run(args: &[String]) -> i32 {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+        }
+        if dock.icons_arrived() {
+            let _ = dock.show(&mut comp, &device, monitor, &metrics, &layout, &scene);
         }
         std::thread::sleep(Duration::from_millis(16));
     }

@@ -3,13 +3,16 @@
 //! (`native/src/dock/Dock.cpp:583-820`). Hover/press motion, drag slides, badges, progress and attention glow come
 //! with the input slice.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 use otb_core::{Color, Point, Rect};
 use otb_gfx::DeviceGeneration;
-use otb_shell::{IconCache, IconKey, ShellIconDecoder};
+use otb_shell::{DecodedIcon, IconCache, IconKey, ShellIconDecoder};
+use parking_lot::Mutex;
 use otb_theme::{CornerShape, DrawCtx, TransformGuard};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT};
 use windows::Win32::Graphics::Direct2D::{
@@ -52,31 +55,110 @@ pub struct DockScene<'a> {
     pub dark_ink: [bool; 3],
 }
 
-/// Device bitmaps of the app icons, decoded once per source and size and dropped with the device.
-// ponytail: decodes on the drawing thread; the C++ prefetch thread comes back if first paint stalls.
+/// Decoded pixels handed from the worker: `None` marks a source that failed this time.
+type Arrivals = Arc<Mutex<HashMap<IconKey, Option<Arc<DecodedIcon>>>>>;
+
+/// App icon pictures for the apps row and its other per-device paint state. Shell decoding (hundreds of ms for a
+/// `shell:AppsFolder` app) runs on an STA worker, as the C++ prefetch did; a miss draws the placeholder and
+/// [`DockIcons::take_arrived`] says when to paint again.
 pub struct DockIcons {
-    decoded: IconCache,
     bitmaps: HashMap<IconKey, ID2D1Bitmap>,
     generation: DeviceGeneration,
+    stroke: Option<ID2D1StrokeStyle>,
+    pending: HashSet<IconKey>,
+    arrivals: Arrivals,
+    arrived: Arc<AtomicBool>,
+    requests: Option<mpsc::Sender<IconKey>>,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl Default for DockIcons {
     fn default() -> Self {
-        Self { decoded: IconCache::with_capacity(96, otb_shell::FAILED_ICON_RETRY_TTL), bitmaps: HashMap::new(), generation: DeviceGeneration::default() }
+        let arrivals: Arrivals = Arc::default();
+        let arrived = Arc::new(AtomicBool::new(false));
+        let (requests, queue) = mpsc::channel::<IconKey>();
+        let (out, flag) = (Arc::clone(&arrivals), Arc::clone(&arrived));
+        let worker = std::thread::Builder::new()
+            .name("otb-dock-icons".into())
+            .spawn(move || {
+                let _com = otb_gfx::ComApartment::sta();
+                let mut decoded = IconCache::with_capacity(96, otb_shell::FAILED_ICON_RETRY_TTL);
+                // Ends when `DockIcons` drops its sender.
+                while let Ok(key) = queue.recv() {
+                    let icon = decoded.get_or_load(key.clone(), Instant::now(), &ShellIconDecoder);
+                    out.lock().insert(key, icon);
+                    flag.store(true, Ordering::Release);
+                }
+            })
+            .ok();
+        Self {
+            bitmaps: HashMap::new(),
+            generation: DeviceGeneration::default(),
+            stroke: None,
+            pending: HashSet::new(),
+            arrivals,
+            arrived,
+            requests: worker.is_some().then_some(requests),
+            worker,
+        }
+    }
+}
+
+impl Drop for DockIcons {
+    fn drop(&mut self) {
+        self.requests = None;
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
 impl DockIcons {
-    fn bitmap(&mut self, dc: &DrawCtx<'_>, source: &str, pixels: u32) -> Option<ID2D1Bitmap> {
-        if self.generation != dc.generation {
+    /// True once since the worker finished a picture the last paint was missing (the owner then repaints the apps).
+    pub fn take_arrived(&self) -> bool {
+        self.arrived.swap(false, Ordering::AcqRel)
+    }
+
+    fn bind(&mut self, generation: DeviceGeneration) {
+        if self.generation != generation {
             self.bitmaps.clear();
-            self.generation = dc.generation;
+            self.stroke = None;
+            self.generation = generation;
         }
+    }
+
+    fn stroke(&mut self, dc: &DrawCtx<'_>) -> WinResult<ID2D1StrokeStyle> {
+        if let Some(stroke) = &self.stroke {
+            return Ok(stroke.clone());
+        }
+        let stroke = round_stroke(dc)?;
+        self.stroke = Some(stroke.clone());
+        Ok(stroke)
+    }
+
+    fn bitmap(&mut self, dc: &DrawCtx<'_>, source: &str, pixels: u32) -> Option<ID2D1Bitmap> {
         let key = IconKey { source: source.to_owned(), requested_pixels: pixels, theme: String::new(), badged: false };
         if let Some(found) = self.bitmaps.get(&key) {
             return Some(found.clone());
         }
-        let icon: Arc<_> = self.decoded.get_or_load(key.clone(), Instant::now(), &ShellIconDecoder)?;
+        let arrived = self.arrivals.lock().remove(&key);
+        let icon = match arrived {
+            Some(Some(icon)) => icon,
+            // Failed: the worker's cache holds the miss for its retry time, so asking again later is cheap.
+            Some(None) => {
+                self.pending.remove(&key);
+                return None;
+            }
+            None => {
+                if self.pending.insert(key.clone())
+                    && let Some(requests) = &self.requests
+                {
+                    let _ = requests.send(key);
+                }
+                return None;
+            }
+        };
+        self.pending.remove(&key);
         let props = D2D1_BITMAP_PROPERTIES1 {
             pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
             dpiX: 96.0,
@@ -95,6 +177,8 @@ impl DockIcons {
         .ok()?
         .cast::<ID2D1Bitmap>()
         .ok()?;
+        // ponytail: whole-map reset past 96 (rare for a dock); the worker's LRU keeps the pixels, so a rebuild is one
+        // CreateBitmap. Switch to an LRU if docks with that many apps show up.
         if self.bitmaps.len() >= 96 {
             self.bitmaps.clear();
         }
@@ -188,7 +272,8 @@ pub fn draw_apps(dc: &mut DrawCtx<'_>, layout: &DockLayout, scene: &DockScene<'_
     let full = ink(scene.dark_ink[1], 1.0);
     let brush = dc.paint_cache.brush(ctx, dc.generation, full)?;
     let as_brush: ID2D1Brush = brush.cast()?;
-    let stroke = round_stroke(dc)?;
+    icons.bind(dc.generation);
+    let stroke = icons.stroke(dc)?;
     let middle = HEIGHT / 2.0;
     if layout.search_button {
         in_glyph_space(dc, Point::new(SEARCH_X + SEARCH_WIDTH / 2.0, middle), 22.0, || {

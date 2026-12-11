@@ -144,6 +144,11 @@ impl DockSurfaces {
         Ok(boxes)
     }
 
+    /// True once after the icon worker delivered a picture the apps row was missing; the owner paints again.
+    pub fn icons_arrived(&self) -> bool {
+        self.icons.take_arrived()
+    }
+
     pub fn hide(&mut self) {
         self.start.hide();
         self.apps.hide();

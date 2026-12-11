@@ -1,12 +1,18 @@
 //! `WH_KEYBOARD_LL` host for [`StartKeyState`] (`native/src/shell/StartKey.cpp:96-193`).
 //!
+//! The hook runs on its own thread with its own message loop, so a busy UI thread (icon decoding, layout) can never
+//! stall global keyboard input or make Windows drop the hook after `LowLevelHooksTimeout`.
+//!
 //! The hook only posts commands to the UI window; every key still reaches Windows except the swallowed solo
 //! Win release, which is replaced by an unused key (`0xE8`) plus a synthetic Win-up so nothing can stay held.
 
-use std::cell::RefCell;
 use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+
+use parking_lot::Mutex;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -14,9 +20,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
-    WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN,
+    CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, PostMessageW,
+    PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN,
+    WM_QUIT, WM_SYSKEYDOWN,
 };
+use windows::Win32::System::Threading::GetCurrentThreadId;
 
 use crate::start_key::{
     KeyReaction, ModifierState, StartKeyCommand, StartKeyState, VK_CONTROL, VK_ESCAPE, VK_LEFT, VK_LWIN, VK_MENU,
@@ -44,47 +52,79 @@ struct Hooked {
     notice: u32,
 }
 
-thread_local! {
-    static ACTIVE: RefCell<Option<Hooked>> = const { RefCell::new(None) };
-}
+/// The one installed hook's state, shared by the hook thread and the UI thread's setters.
+static ACTIVE: Mutex<Option<Hooked>> = Mutex::new(None);
 
 /// `GetTickCount64` of the last volume key press, `0` for never.
 pub fn volume_key_at() -> u64 {
     VOLUME_KEY_AT.load(Ordering::Relaxed)
 }
 
-/// Runs `f` on the installed state (setters from the UI thread); `None` when no hook is installed on this thread.
+/// Runs `f` on the installed state (setters from the UI thread); `None` when no hook is installed.
 pub fn with_state<R>(f: impl FnOnce(&mut StartKeyState) -> R) -> Option<R> {
-    ACTIVE.with(|a| a.borrow_mut().as_mut().map(|h| f(&mut h.state)))
+    ACTIVE.lock().as_mut().map(|h| f(&mut h.state))
 }
 
 pub struct StartKeyHook {
-    hook: HHOOK,
+    thread_id: u32,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl StartKeyHook {
-    /// Installs the hook on the calling thread (it needs this thread's message loop); one per thread.
+    /// Starts the hook thread posting `notice` to `window`; one per process.
     pub fn install(window: HWND, notice: u32) -> Option<Self> {
-        if ACTIVE.with(|a| a.borrow().is_some()) {
+        let mut active = ACTIVE.lock();
+        if active.is_some() {
             return None;
         }
-        // SAFETY: global low-level hook, removed in `Drop`.
-        let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), None, 0) }.ok()?;
         let mut state = StartKeyState::default();
         state.take_start = true;
         state.take_search = true;
-        ACTIVE.with(|a| *a.borrow_mut() = Some(Hooked { state, target: window.0 as isize, notice }));
-        Some(Self { hook })
+        *active = Some(Hooked { state, target: window.0 as isize, notice });
+        drop(active);
+        let (ready, started) = mpsc::channel();
+        let thread = std::thread::Builder::new().name("otb-start-key".into()).spawn(move || hook_thread(ready)).ok();
+        match (thread, started.recv().ok().flatten()) {
+            (Some(thread), Some(thread_id)) => Some(Self { thread_id, thread: Some(thread) }),
+            (thread, _) => {
+                if let Some(thread) = thread {
+                    let _ = thread.join();
+                }
+                *ACTIVE.lock() = None;
+                None
+            }
+        }
+    }
+}
+
+/// Installs the hook on this thread and pumps its messages until `WM_QUIT`; sends its thread id, or `None`.
+fn hook_thread(ready: mpsc::Sender<Option<u32>>) {
+    // SAFETY: global low-level hook owned by this thread, removed before it returns.
+    let Ok(hook) = (unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), None, 0) }) else {
+        let _ = ready.send(None);
+        return;
+    };
+    // SAFETY: plain thread id read.
+    let _ = ready.send(Some(unsafe { GetCurrentThreadId() }));
+    let mut msg = MSG::default();
+    // SAFETY: standard message loop for the hook; `GetMessageW` returns 0 on `WM_QUIT` and -1 on error.
+    unsafe {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        let _ = UnhookWindowsHookEx(hook);
     }
 }
 
 impl Drop for StartKeyHook {
     fn drop(&mut self) {
-        // SAFETY: unhooks the handle created in `install`.
-        unsafe {
-            let _ = UnhookWindowsHookEx(self.hook);
+        // SAFETY: wakes the hook thread's loop; it unhooks and returns.
+        let _ = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
         }
-        ACTIVE.with(|a| *a.borrow_mut() = None);
+        *ACTIVE.lock() = None;
     }
 }
 
@@ -184,8 +224,8 @@ fn handle(vk: u32, down: bool) -> bool {
         VOLUME_KEY_AT.store(unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }, Ordering::Relaxed);
     }
     let mods = modifiers();
-    let taken = ACTIVE.with(|a| {
-        let mut slot = a.borrow_mut();
+    // A setter holding the state for a moment lets this key pass untouched rather than wait in the hook.
+    let taken = ACTIVE.try_lock().and_then(|mut slot| {
         let hooked = slot.as_mut()?;
         let reaction = hooked.state.on_key(vk, down, mods);
         Some((reaction, hooked.target, hooked.notice))
@@ -206,7 +246,8 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
         let data = unsafe { *(lparam.0 as *const KBDLLHOOKSTRUCT) };
         if data.dwExtraInfo != OWN_MARK {
             let down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
-            // A panic must never unwind into the OS; on failure the key passes through.
+            // A panic must never unwind into the OS: in debug the key then passes through; release builds abort
+            // (`panic = "abort"`) and the guard restores the shell.
             if catch_unwind(AssertUnwindSafe(|| handle(data.vkCode, down))).unwrap_or(false) {
                 return LRESULT(1);
             }
@@ -214,4 +255,22 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
     }
     // SAFETY: forwards down the hook chain.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod hook_thread_tests {
+    use super::*;
+
+    /// Puts a real global hook in for a moment, so it stays out of the default run.
+    #[test]
+    #[ignore = "installs a live WH_KEYBOARD_LL hook"]
+    fn installs_on_its_own_thread_and_stops_cleanly() {
+        let hook = StartKeyHook::install(HWND::default(), 0).expect("hook thread");
+        assert!(StartKeyHook::install(HWND::default(), 0).is_none(), "one hook per process");
+        assert_eq!(with_state(|s| s.take_start), Some(true));
+        drop(hook);
+        assert!(with_state(|_| ()).is_none());
+        let again = StartKeyHook::install(HWND::default(), 0).expect("reinstall after drop");
+        drop(again);
+    }
 }

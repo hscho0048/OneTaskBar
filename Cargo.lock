@@ -264,6 +264,7 @@ dependencies = [
  "otb-system",
  "otb-theme",
  "otb-widgets",
+ "parking_lot",
  "serde_json",
  "windows",
  "windows-core",
