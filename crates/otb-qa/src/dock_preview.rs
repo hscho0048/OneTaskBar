@@ -238,13 +238,18 @@ pub fn run(args: &[String]) -> i32 {
     // `--sound` / `--wifi`: the page at 1 s with sample outputs and networks (nothing reaches Windows).
     let wifi_page = args.iter().any(|a| a == "--wifi" || a == "--wifi-ask");
     let bluetooth_page = args.iter().any(|a| a == "--bluetooth");
-    let mut sound_page = args.iter().any(|a| a == "--sound" || a == "--wifi" || a == "--wifi-ask" || a == "--bluetooth").then(|| {
+    let power_page = args.iter().any(|a| a == "--power");
+    let mut sound_page = args.iter().any(|a| a == "--sound" || a == "--wifi" || a == "--wifi-ask" || a == "--bluetooth" || a == "--power").then(|| {
         let mut page = otb_launcher::detail::Detail::new(otb_launcher::QuickServices::default());
         if wifi_page {
             page.set_page(otb_launcher::detail::Page::Wifi);
         }
         if bluetooth_page {
             page.set_page(otb_launcher::detail::Page::Bluetooth);
+        }
+        // The power page reads this PC's battery, mode and plans (read-only; nothing is set).
+        if power_page {
+            page.set_page(otb_launcher::detail::Page::Power);
         }
         let net = |name: &str, signal, generation, secure, connected| otb_system::wifi::WifiNetwork { name: name.into(), signal, generation, secure, connected, ..Default::default() };
         let wifi = otb_system::wifi::WifiState {

@@ -1,6 +1,7 @@
 //! OS system services, event+debounce monitors, security helpers, and read-only SQLite snapshots.
 
 pub mod bluetooth;
+pub mod power_mode;
 pub mod audio;
 pub mod brightness;
 pub mod buds_watcher;

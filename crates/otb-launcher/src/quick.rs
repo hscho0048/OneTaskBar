@@ -1008,10 +1008,7 @@ impl PanelContent for Quick {
                 self.requests.push(QuickRequest::Settings);
                 self.close = true;
             }
-            BATTERY => {
-                open("ms-settings:batterysaver");
-                self.close = true;
-            }
+            BATTERY => self.requests.push(QuickRequest::Page(crate::detail::Page::Power)),
             MEDIA_SHUFFLE | MEDIA_PREVIOUS | MEDIA_NEXT => {
                 if let Some(crate::media_card::MediaAction::Command(command)) = self.card.pressed(id, &self.media)
                     && let Some(media) = &self.services.media

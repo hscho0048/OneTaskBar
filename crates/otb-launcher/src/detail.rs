@@ -14,8 +14,12 @@
 //!   Windows' own code dialog; a right click on a registered one opens Windows' Bluetooth page (where it can be
 //!   removed).
 //!
+//! - Power: the battery card and whether it charges, the three Windows performance modes and the power plans,
+//!   read again every second while the page shows.
+//!
 //! ponytail: the registered device's own menu (manage, remove with a question) comes with the panels' menu host;
-//! power, the per-app volumes, the instant hotspot row, the sound page's own wash and the media
+//! the Samsung performance modes and the battery's charge rate in watts (with the Samsung key), the desktop draw
+//! estimate, the per-app volumes, the instant hotspot row, the sound page's own wash and the media
 //! row come in the next slices.
 
 use std::cell::RefCell;
@@ -63,6 +67,8 @@ const APP_VOLUMES: i32 = 11;
 const ROWS: i32 = 100;
 const OUTPUTS: i32 = 300;
 const PEERS: i32 = 500;
+const MODES: i32 = 700;
+const PLANS: i32 = 800;
 
 type AudioSub = Subscription<AudioState, AudioCommand, otb_system::audio::AudioWorkerDriver<otb_system::Win32AudioBackend>>;
 type WifiSub = Subscription<WifiState, WifiCommand, otb_system::wifi::WifiWorkerDriver<otb_system::wifi::Win32WifiBackend>>;
@@ -74,6 +80,21 @@ pub enum Page {
     Sound,
     Wifi,
     Bluetooth,
+    Power,
+}
+
+/// What the power page shows: the battery, the mode chosen (none without performance modes) and the plans.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct PowerView {
+    battery: (Option<i32>, bool),
+    mode: Option<windows::core::GUID>,
+    plans: Vec<otb_system::power_mode::PowerChoice>,
+}
+
+impl PowerView {
+    fn read() -> Self {
+        Self { battery: otb_widgets::battery_pill::system_battery_level(), mode: otb_system::power_mode::read_mode(), plans: otb_system::power_mode::plans() }
+    }
 }
 
 /// The Bluetooth work the page runs on its own threads; previews and tests give their own.
@@ -113,6 +134,10 @@ enum Row {
     Password(usize),
     /// A Bluetooth device (its index in the list).
     Peer(usize),
+    /// The battery card.
+    Battery,
+    /// A Windows performance mode (its index in `power_mode::modes`).
+    Choice(usize),
 }
 
 pub struct Detail {
@@ -142,6 +167,9 @@ pub struct Detail {
     peer_action: Option<Receiver<(String, bool)>>,
     /// The list is read again then (1.8 s after a link, at once after a pairing).
     reload_at: Option<Instant>,
+    power: PowerView,
+    /// The power page's next reading (every second while it shows).
+    power_at: Option<Instant>,
     window: isize,
     scroll: f32,
     list_height: f32,
@@ -206,6 +234,8 @@ impl Detail {
             peer_scan: None,
             peer_action: None,
             reload_at: None,
+            power: PowerView::default(),
+            power_at: None,
             window: 0,
             scroll: 0.0,
             list_height: 0.0,
@@ -244,6 +274,7 @@ impl Detail {
             Page::Sound => otb_i18n::t("소리 및 출력"),
             Page::Wifi => "Wi-Fi".into(),
             Page::Bluetooth => otb_i18n::t("블루투스"),
+            Page::Power => otb_i18n::t("배터리 및 전원"),
         }
     }
 
@@ -255,6 +286,10 @@ impl Detail {
 
     fn rescan(&mut self) {
         let now = Instant::now();
+        if self.page == Page::Power {
+            self.power = PowerView::read();
+            return;
+        }
         if self.page == Page::Bluetooth {
             // One scan at a time, the older one cancelled; the rows stay until the new list comes (`Rescan`).
             if let Some((cancel, _)) = self.peer_scan.take() {
@@ -465,7 +500,7 @@ impl Detail {
                 if ends.is_empty() {
                     rows.push((Row::Text(otb_i18n::t("사용 가능한 출력 장치가 없습니다")), 36.0, 0.0, 0.0));
                 }
-                rows.push((Row::Action(APP_VOLUMES, format!("{}  ›", otb_i18n::t("앱별 음량"))), 41.0, 5.0, 5.0));
+                rows.push((Row::Action(APP_VOLUMES, otb_i18n::t("앱별 음량  ›")), 41.0, 5.0, 5.0));
             }
             Page::Wifi => {
                 let on = !self.radio.known || self.radio.wifi_on;
@@ -476,6 +511,31 @@ impl Detail {
                 }
                 for i in 0..self.wifi.networks.len() {
                     rows.push((Row::Network(i), 59.0, 4.0, 4.0));
+                }
+            }
+            Page::Power => {
+                let (level, connected) = self.power.battery;
+                if level.is_some() {
+                    rows.push((Row::Battery, 66.0, 5.0, 5.0));
+                }
+                let state = match level {
+                    Some(_) if connected => "전원에 연결되어 있습니다",
+                    Some(_) => "배터리를 사용하고 있습니다",
+                    None => "배터리가 없는 PC · Windows 전원 관리를 사용합니다",
+                };
+                rows.push((Row::Text(otb_i18n::t(state)), 38.0, 0.0, 0.0));
+                rows.push((Row::Text(otb_i18n::t("Windows 성능 모드")), 38.0, 0.0, 0.0));
+                if self.power.mode.is_some() {
+                    for i in 0..otb_system::power_mode::modes().len() {
+                        rows.push((Row::Choice(i), 39.0, 3.0, 3.0));
+                    }
+                } else {
+                    rows.push((Row::Text(otb_i18n::t("이 Windows 환경은 성능 모드 변경을 지원하지 않습니다.")), 38.0, 0.0, 0.0));
+                }
+                rows.push((Row::Text(otb_i18n::t("전원 관리 옵션")), 38.0, 0.0, 0.0));
+                for (i, plan) in self.power.plans.iter().enumerate() {
+                    let name = if plan.current { format!("✓  {}", plan.name) } else { plan.name.clone() };
+                    rows.push((Row::Action(PLANS + i as i32, name), 41.0, 5.0, 5.0));
                 }
             }
             Page::Bluetooth => {
@@ -636,6 +696,11 @@ impl PanelContent for Detail {
                 self.radio_sub = self.services.radios.as_ref().map(|s| s.subscribe_with_wake(Arc::clone(&wake)));
                 self.rescan();
             }
+            Page::Power => {
+                self.power = PowerView::read();
+                self.power_at = Some(Instant::now() + Duration::from_secs(1));
+                self.status = otb_i18n::t("Windows의 실제 전원 관리 옵션을 표시합니다.");
+            }
         }
         self.poll();
     }
@@ -643,7 +708,7 @@ impl PanelContent for Detail {
     fn left(&mut self) {
         (self.audio_sub, self.wifi_sub, self.radio_sub) = (None, None, None);
         self.dragging = false;
-        (self.scan, self.reload_at) = (None, None);
+        (self.scan, self.reload_at, self.power_at) = (None, None, None);
         if let Some((cancel, _)) = self.peer_scan.take() {
             cancel.store(true, Ordering::Release);
         }
@@ -721,6 +786,27 @@ impl PanelContent for Detail {
                     Row::Network(i) => this.draw_network(p, i, r, (ink, soft))?,
                     Row::Password(i) => this.draw_password(p, i, r, ink)?,
                     Row::Peer(i) => this.draw_peer(p, i, r, (ink, soft))?,
+                    // `DetailWindow.Card(BatteryPill 140 x 40)`: radius 22, padding 13.
+                    Row::Battery => {
+                        p.film(r, 22.0)?;
+                        let mid = (r.left + r.right) / 2.0;
+                        p.battery(Rect::from_ltrb(mid - 70.0, r.top + 13.0, mid + 70.0, r.top + 53.0), this.power.battery.0, this.power.battery.1)?;
+                    }
+                    // A Windows performance mode: white with "✓" and dark words when chosen, else the film.
+                    Row::Choice(i) => {
+                        let (id, name) = otb_system::power_mode::modes()[i];
+                        let chosen = this.power.mode == Some(id);
+                        let (on_face, on_ink) = (otb_theme::on_face_color(p.look, 1.0), otb_theme::on_ink_color(p.look, 1.0));
+                        p.press(MODES + i as i32, r, |p| {
+                            if chosen {
+                                p.fill(r, r.height() / 2.0, on_face)?;
+                            } else {
+                                p.film(r, r.height() / 2.0)?;
+                            }
+                            let text = if chosen { format!("✓  {}", otb_i18n::t(name)) } else { otb_i18n::t(name) };
+                            p.label(&text, 13.0, 400, TextAlign::Leading, Rect::from_ltrb(r.left + 13.0, r.top, r.right - 13.0, r.bottom), if chosen { on_ink } else { ink })
+                        })?;
+                    }
                     Row::Action(id, text) => p.press(id, r, |p| {
                         p.card(r, r.height() / 2.0)?;
                         p.label(&text, 13.0, 400, TextAlign::Center, r, ink)
@@ -820,7 +906,25 @@ impl PanelContent for Detail {
                     self.send(AudioCommand::SetDefaultEndpoint(output.id.clone()));
                 }
             }
-            PEERS.. => self.select_peer((id - PEERS) as usize),
+            PLANS.. => {
+                if let Some(plan) = self.power.plans.get((id - PLANS) as usize)
+                    && !otb_system::power_mode::set_plan(plan.id)
+                {
+                    self.status = otb_i18n::t("전원 관리 옵션을 바꾸지 못했습니다.");
+                }
+                self.power = PowerView::read();
+            }
+            MODES..PLANS => {
+                if let Some((mode, _)) = otb_system::power_mode::modes().get((id - MODES) as usize) {
+                    self.status = otb_i18n::t(if otb_system::power_mode::set_mode(*mode) {
+                        "Windows 성능 모드를 적용했습니다."
+                    } else {
+                        "성능 모드를 변경하지 못했습니다: Windows가 선택한 모드를 적용하지 못했습니다. 현재 전원 관리 옵션을 확인해 주세요."
+                    });
+                }
+                self.power = PowerView::read();
+            }
+            PEERS..MODES => self.select_peer((id - PEERS) as usize),
             ROWS.. => self.select((id - ROWS) as usize),
             _ => {}
         }
@@ -842,7 +946,7 @@ impl PanelContent for Detail {
     /// The caret's blink and the turning rescan key.
     fn due(&self) -> Option<Instant> {
         let frame = self.scan.map(|_| Instant::now() + Duration::from_millis(33));
-        [self.blink_at, frame, self.reload_at].into_iter().flatten().min()
+        [self.blink_at, frame, self.reload_at, self.power_at].into_iter().flatten().min()
     }
 
     fn time_changed(&mut self) -> bool {
@@ -854,6 +958,10 @@ impl PanelContent for Detail {
             // Windows kept its last list: it shows with the line a finished scan gives.
             self.scan = None;
             self.status = self.wifi_hint();
+        }
+        if self.power_at.is_some_and(|t| now >= t) {
+            self.power = PowerView::read();
+            self.power_at = Some(now + Duration::from_secs(1));
         }
         if self.reload_at.is_some_and(|t| now >= t) {
             self.reload_at = None;
