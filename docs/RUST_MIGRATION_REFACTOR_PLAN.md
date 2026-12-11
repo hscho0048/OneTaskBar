@@ -780,6 +780,22 @@ C++를 퇴역시킬 때 동등성 차이로 오인하지 않도록, Rust에서 �
 - 프레임 타임 P99(<4 ms @120Hz) 측정 도구 없음: 패널 모션은 FramePacer, 실측은 실기 목록.
 - 위 공유 1회 캐시(~65 MiB)의 정확한 소유자.
 
+### 9.7 Phase 8 현황 (2026-12-12)
+
+한 것:
+- exe·가드 리소스(`crates/otb-app/build.rs`): 매니페스트(PerMonitorV2, Windows 10+, common controls 6), 아이콘, 버전 블록(제품 버전 `<Cargo 버전> <빌드 코드>`, `OTB_BUILD_CODE`), Windows SDK rc.exe.
+- `Build.ps1`(clippy·테스트 → cargo release → `dist\`), `packaging\`(native\packaging에서 옮김: cargo 빌드, 가드 포함, Register-Identity·IdentityPackage 빠짐, payload flavor `native`; Install.ps1 `-ConnectNotifications`는 앱의 `--link-notifications`로(승격 없음), Uninstall.ps1은 이 사본을 가리키는 바탕화면 메뉴 키를 직접 지움), `tools\Test-UI.ps1`(otb-qa 격리 fixture 4종, summary.json), `.github/workflows/windows-build.yml`(clippy·test·서명 안 된 후보; Cargo 버전을 beta로).
+- otb-app `--restore`(제거 프로그램이 --stop 뒤 리스에 남은 것을 돌려놓음).
+- 레거시 보관 태그: **`archive/legacy-cpp-csharp`** — 태그 객체 `6a91bad00ebebe2f466eabc64a6ec60baae2c310`, 커밋 `45bd18efc311b87a61522106b797fbb26f1279c0`(annotated, 로컬, push 안 함). 그 다음 커밋에서 `native/`, `src/`와 그것들만 쓰던 루트 설치 스크립트·C# 가드·C# 서명 릴리스 체인(signed-candidate 워크플로, BuildInstaller, Publish-Release, Test-Release*, SignPath 설정)을 지움(800파일). 에셋 도구의 `SquircleGeometry.cs`는 tools로 옮겨 컴파일 확인.
+- README(영·한)·packaging README·docs/DEBUGGING.md를 크레이트 기준으로 갱신(빌드 명령, 알림 연결에 관리자 권한 없음, 제거 안내). 서명 안 된 빌드·라이선스 안내는 그대로.
+
+검사: 워크스페이스 clippy -D warnings exit 0, 테스트 결과 38개 모두 ok, x86_64-pc-windows-msvc check exit 0, dock-preview self-test PASS, `Build.ps1 -SkipTests` 통과, `Test-UI.ps1 -Area All` 4/4, `packaging\Build-Package.ps1 -Version 10.0.2 -Beta`(15파일, 설치 프로그램 자체 추출 = zip, exe 10.0.2 A1A4). 측정 수치는 §9.6 인용(릴리스 직전에 다시 잼).
+
+남은 것(최종 보고 목록):
+- CI 실행 결과(워크플로는 로컬 커밋만), 서명 릴리스 체인을 Rust 산출물로 다시 만들기(SignPath 설정), stable 채널(9.5.x)은 이 소스로 빌드되지 않음(Cargo 버전 10.0.2만).
+- AGENTS.md(= CLAUDE.md)의 영역 표·빌드 명령 갱신: 에이전트 지침 파일이라 다른 세션 요청으로는 고치지 않음. 갱신안 — 표: Dock·takeover `otb-dock`, 패널 `otb-launcher`(panel.rs, quick.rs …), 위젯·전체화면·플라이트 `otb-desktop`, 섬 `otb-island`, 설정·아이콘 편집기 `otb-settings`, 색·곡률 `otb-theme`, 표면 `otb-gfx`, 데이터 `otb-storage`, 시스템 `otb-system`/`otb-winrt`, 셸·설치 동작 `otb-shell`, 소유 루프 `otb-app`, 가드 `otb-guard`(-bin), QA `otb-qa`; 명령: `./Build.ps1 -SkipTests`, `./tools/Test-UI.ps1 -Area All`, 언어 "Rust 2024, windows 0.62, Cargo workspace"; "`Build.ps1` compiles every `src/*.cs`" 문장 삭제.
+- Install.ps1 실행·설치본 교체, 실제 알림 등록·업데이트 설치·C# 제거, 태그·브랜치 push, PR, 릴리스.
+
 ## 10. 검증 전략 및 완료 기준 (Verification & Done Criteria)
 
 1. **연속곡률(G2) 및 원형 보존 검증** (`continuous-corner-curvature-plan.md` §6 기준):

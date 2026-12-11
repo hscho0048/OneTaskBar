@@ -6,7 +6,7 @@
 
 **A dock, Start screen, quick settings and notification center in place of the Windows 11 taskbar**
 
-C++ · Win32 · DirectX
+Rust · Win32 · DirectX
 
 [![Latest release](https://img.shields.io/github/v/release/Bundelldebug/OneTaskBar?label=latest)](https://github.com/Bundelldebug/OneTaskBar/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/Bundelldebug/OneTaskBar/total)](https://github.com/Bundelldebug/OneTaskBar/releases)
@@ -143,12 +143,12 @@ A status bar at the top and a full-width taskbar at the bottom. Choose it under 
 
 **From the earlier C# version:** settings, pins and widgets carry over. The old version can be removed during setup or on the About settings page; your settings data stays.
 
-**Uninstall:** run `Uninstall.cmd` in the install folder. If you turned on administrator-window support or the desktop menu entry, turn them off in settings first.
+**Uninstall:** run `Uninstall.cmd` in the install folder. If you turned on administrator-window support, turn it off in settings first.
 
 ## First run
 
 - **Settings:** press the home button at the top of quick settings.
-- **Notifications (optional):** use the connect button in the notification center, or Settings → panels. It asks for administrator approval once.
+- **Notifications (optional):** use the connect button in the notification center, or Settings → panels. It does not ask for administrator rights; if Windows requires them, the app tells you.
 - **Keeping Windows screens:** the Start button, Windows key, search, Alt+Tab, task view and notification center can each use the Windows version instead.
 
 ## Shortcuts
@@ -185,13 +185,13 @@ Settings, pins, search history and logs stay on this PC. There is no telemetry s
 
 ## Build
 
-The app's source is in [`native/`](native/). It needs MinGW-w64 (`g++`, `cmake` and `ninja` from WinLibs).
+The app is written in Rust ([`crates/`](crates/)). It needs the Rust toolchain named in `rust-toolchain.toml` (rustup installs it) and the Windows SDK.
 
 ```powershell
-./native/Build-Native.ps1
+./Build.ps1
 ```
 
-The result is `native/out/OneTaskBarNative.exe`. The root `src/` folder holds the earlier C# (.NET Framework) version.
+The result is `dist/OneTaskBarNative.exe` with its guard `OneTaskBarGuard.exe`. `packaging/Build-Package.ps1` makes the setup program and the portable ZIP. The earlier C++ and C# versions are in the history (tag `archive/legacy-cpp-csharp`).
 
 ## License
 

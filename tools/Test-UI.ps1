@@ -42,6 +42,8 @@ try{
         $timer=[Diagnostics.Stopwatch]::StartNew()
         $log=Join-Path $folder 'output.txt'
         $process=Start-Process -FilePath $qa -ArgumentList $arguments -RedirectStandardOutput $log -RedirectStandardError (Join-Path $folder 'errors.txt') -WindowStyle Hidden -PassThru
+        # The handle is read now, or a process started this way reports no exit code once it ended.
+        $null=$process.Handle
         $done=$process.WaitForExit($TimeoutSeconds*1000)
         if(-not $done){Stop-Process -Id $process.Id -ErrorAction SilentlyContinue}
         $passed=$done -and $process.ExitCode -eq 0
