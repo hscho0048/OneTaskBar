@@ -63,7 +63,9 @@ fn run() -> i32 {
     };
     // SAFETY: process-wide setting made before any window exists.
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-    if let Err(error) = start_guard(&instance) {
+    // The lease the guard restores from if this process ends without giving the taskbar back.
+    let lease = DataStore::from_env().native_path_for("takeover-lease.json");
+    if let Err(error) = start_guard(&instance, &lease) {
         tracing::error!(%error, "guard not started: nothing is shown");
         return 1;
     }
@@ -71,7 +73,9 @@ fn run() -> i32 {
         tracing::error!("COM init failed");
         return 1;
     };
-    match run_dock(args.iter().any(|a| a == "--start-key")) {
+    // Replace mode only when the C# app is not the taskbar already (`main.cpp:826`).
+    let replace = args.iter().any(|a| a == "--replace") && !otb_storage::csharp_running();
+    match run_dock(args.iter().any(|a| a == "--start-key"), replace.then_some(lease)) {
         Ok(()) => 0,
         Err(error) => {
             tracing::error!(%error, "dock failed");
@@ -93,7 +97,7 @@ fn stop() -> i32 {
 
 /// Starts `OneTaskBarGuard.exe --guard <pid> --watched-start <t> --instance <mutex>` and waits (3 s at most) for its
 /// `GuardReady` event, set once its emergency chord is live (`Takeover.cpp:252`).
-fn start_guard(instance: &str) -> std::io::Result<()> {
+fn start_guard(instance: &str, lease: &std::path::Path) -> std::io::Result<()> {
     let guard = std::env::current_exe()?.with_file_name("OneTaskBarGuard.exe");
     // SAFETY: process queries and creation with owned buffers; every handle is closed.
     unsafe {
@@ -102,7 +106,7 @@ fn start_guard(instance: &str) -> std::io::Result<()> {
         let started = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
         // Made first, so the guard can only find it, never create a stale one.
         let ready = CreateEventW(None, true, false, &HSTRING::from(otb_guard::guard_ready_event_name(instance)))?;
-        let command = format!("\"{}\" --guard {} --watched-start {started} --instance {instance}", guard.display(), GetCurrentProcessId());
+        let command = format!("\"{}\" --guard {} --watched-start {started} --instance {instance} --lease \"{}\"", guard.display(), GetCurrentProcessId(), lease.display());
         let mut line: Vec<u16> = command.encode_utf16().chain(Some(0)).collect();
         let startup = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..Default::default() };
         let mut process = PROCESS_INFORMATION::default();
@@ -149,7 +153,7 @@ fn inputs_from(settings: &DockSettings, screen_width: f32) -> DockInputs {
 
 /// The dock and the loop: pump, frame, then one paced frame while something moves, else sleep until a message or
 /// the clock.
-fn run_dock(start_key: bool) -> windows::core::Result<()> {
+fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::core::Result<()> {
     let store = DataStore::from_env();
     let settings = DockSettings::from_json(&store.load_value("settings.json").ok().flatten().unwrap_or_default());
     let device = GraphicsDevice::new()?;
@@ -163,7 +167,7 @@ fn run_dock(start_key: bool) -> windows::core::Result<()> {
         let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
         (monitor, info, x as f32 / 96.0)
     };
-    let metrics = DockMetrics { monitor: info.rcMonitor, work: info.rcWork, replace: false, at_top: false, spacing: settings.spacing };
+    let metrics = DockMetrics { monitor: info.rcMonitor, work: info.rcWork, replace: replace.is_some(), at_top: false, spacing: settings.spacing };
     let inputs = inputs_from(&settings, (info.rcMonitor.right - info.rcMonitor.left) as f32 / scale);
     let motion = MotionStyle { hover_grow: settings.hover_grow, ..MotionStyle::default() };
 
@@ -192,6 +196,18 @@ fn run_dock(start_key: bool) -> windows::core::Result<()> {
     let loaded = load_dock_pins(&store);
     dock.set_pins(loaded.pins.clone(), &loaded.order);
     dock.show(&mut comp, &device)?;
+    // The dock first, then the hold: a dock that failed to show never leaves the screen with no taskbar at all.
+    let mut takeover = replace.map(otb_dock::takeover::Takeover::new);
+    if let Some(hold) = &mut takeover
+        && !hold.take()
+    {
+        tracing::warn!("replace mode: taskbars not held, the dock floats over them");
+    }
+    // Explorer's own windows showing or changing state: maybe a taskbar came back unmasked.
+    let mut taskbar_events = takeover.as_ref().map(|_| control::TaskbarWatch::start());
+    let mut last_check = std::time::Instant::now();
+    let started = std::time::Instant::now();
+    let mut tray_logged = false;
 
     let pacer = FramePacer::new();
     let mut msg = MSG::default();
@@ -213,6 +229,21 @@ fn run_dock(start_key: bool) -> windows::core::Result<()> {
         if events & control::TIME_CHANGED != 0 {
             dock.time_changed();
         }
+        if let Some(hold) = &mut takeover
+            && (events & (control::TASKBAR_CREATED | control::SHELL_CHANGED) != 0 || last_check.elapsed() >= Duration::from_secs(30))
+        {
+            if events & control::TASKBAR_CREATED != 0 {
+                // Explorer restarted: watch its new process.
+                taskbar_events = Some(control::TaskbarWatch::start());
+            }
+            hold.check();
+            last_check = std::time::Instant::now();
+        }
+        if !tray_logged && started.elapsed() >= Duration::from_secs(5) {
+            // What the tray reader sees from this process (DPI aware), for the replace-mode check.
+            tray_logged = true;
+            tracing::info!(tray_icons = dock.tray_count(), replace = takeover.is_some(), "tray after start");
+        }
         if events & control::INPUT_CHANGED != 0 {
             dock.input_changed();
         }
@@ -233,12 +264,19 @@ fn run_dock(start_key: bool) -> windows::core::Result<()> {
             pacer.wait_frame();
             continue;
         }
-        let wait = dock.next_wake().map_or(INFINITE, |w| w.min(Duration::from_secs(3600)).as_millis() as u32);
+        let mut wait = dock.next_wake().map_or(INFINITE, |w| w.min(Duration::from_secs(3600)).as_millis() as u32);
+        if takeover.is_some() {
+            // The 30 s safety check of the hold (events do the real work).
+            wait = wait.min(30_000);
+        }
         // SAFETY: waits for input or the timeout only.
         unsafe {
             let _ = MsgWaitForMultipleObjectsEx(None, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         }
     }
+    // The taskbar comes back before the dock goes.
+    drop(taskbar_events);
+    drop(takeover);
     drop(hook);
     drop(dock);
     drop(control);

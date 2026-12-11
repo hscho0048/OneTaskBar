@@ -6,10 +6,12 @@ use std::cell::Cell;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, PBT_APMRESUMEAUTOMATIC, PostQuitMessage, RegisterClassW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, EVENT_OBJECT_SHOW, EVENT_OBJECT_STATECHANGE, FindWindowW, GetClassNameW,
+    GetWindowThreadProcessId, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, PBT_APMRESUMEAUTOMATIC, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, WM_APP, WM_CLOSE, WM_ENDSESSION, WM_INPUTLANGCHANGE, WM_POWERBROADCAST, WM_SETTINGCHANGE,
-    WM_TIMECHANGE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_TIMECHANGE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP, WM_DISPLAYCHANGE, WM_THEMECHANGED, WM_DPICHANGED,
 };
 use windows::core::{HSTRING, PCWSTR, Result as WinResult, w};
 
@@ -19,6 +21,8 @@ pub const NOTICE: u32 = WM_APP + 91;
 pub const TASKBAR_CREATED: u32 = 1;
 pub const TIME_CHANGED: u32 = 2;
 pub const INPUT_CHANGED: u32 = 4;
+/// Settings, display, theme or DPI changed, or a taskbar window showed or changed state: check the hold.
+pub const SHELL_CHANGED: u32 = 8;
 
 thread_local! {
     static EVENTS: Cell<u32> = const { Cell::new(0) };
@@ -57,7 +61,13 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             return LRESULT(0);
         }
         WM_TIMECHANGE => note(TIME_CHANGED),
-        WM_SETTINGCHANGE if is_intl(lparam) => note(TIME_CHANGED),
+        WM_SETTINGCHANGE => {
+            note(SHELL_CHANGED);
+            if is_intl(lparam) {
+                note(TIME_CHANGED);
+            }
+        }
+        WM_DISPLAYCHANGE | WM_THEMECHANGED | WM_DPICHANGED => note(SHELL_CHANGED),
         WM_POWERBROADCAST => {
             if wparam.0 as u32 == PBT_APMRESUMEAUTOMATIC {
                 note(TIME_CHANGED);
@@ -77,6 +87,59 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
     }
     // SAFETY: default handling for everything else.
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
+}
+
+/// Show and state-change events of Explorer's taskbar windows (out of context, on this thread's loop): a taskbar
+/// Explorer showed again or restyled is checked against the hold. Filtered to Explorer's process; restarted with it.
+pub struct TaskbarWatch {
+    hooks: Vec<HWINEVENTHOOK>,
+}
+
+unsafe extern "system" fn taskbar_event(_hook: HWINEVENTHOOK, _event: u32, window: HWND, object: i32, _child: i32, _thread: u32, _time: u32) {
+    // OBJID_WINDOW only, and only the taskbars' own windows.
+    if object != 0 || window.is_invalid() {
+        return;
+    }
+    let mut class = [0u16; 32];
+    // SAFETY: class name of the window the event is about.
+    let n = unsafe { GetClassNameW(window, &mut class) }.max(0) as usize;
+    let name = String::from_utf16_lossy(&class[..n]);
+    if name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd" {
+        note(SHELL_CHANGED);
+    }
+}
+
+impl TaskbarWatch {
+    fn hook() -> Vec<HWINEVENTHOOK> {
+        let mut pid = 0u32;
+        // SAFETY: Explorer's process id, then out-of-context hooks filtered to it; removed in `Drop`.
+        unsafe {
+            if let Ok(bar) = FindWindowW(w!("Shell_TrayWnd"), None) {
+                GetWindowThreadProcessId(bar, Some(&mut pid));
+            }
+            if pid == 0 {
+                return Vec::new();
+            }
+            [EVENT_OBJECT_SHOW, EVENT_OBJECT_STATECHANGE]
+                .into_iter()
+                .map(|event| SetWinEventHook(event, event, None, Some(taskbar_event), pid, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS))
+                .filter(|h| !h.is_invalid())
+                .collect()
+        }
+    }
+
+    pub fn start() -> Self {
+        Self { hooks: Self::hook() }
+    }
+}
+
+impl Drop for TaskbarWatch {
+    fn drop(&mut self) {
+        for hook in self.hooks.drain(..) {
+            // SAFETY: removes the hooks made in `hook`.
+            let _ = unsafe { UnhookWinEvent(hook) };
+        }
+    }
 }
 
 pub struct ControlWindow {
@@ -126,7 +189,7 @@ mod tests {
             let taskbar = TASKBAR_MESSAGE.with(Cell::get);
             procedure(control.hwnd(), taskbar, WPARAM(0), LPARAM(0));
         }
-        assert_eq!(take_events(), TIME_CHANGED | INPUT_CHANGED | TASKBAR_CREATED);
+        assert_eq!(take_events(), TIME_CHANGED | INPUT_CHANGED | TASKBAR_CREATED | SHELL_CHANGED, "intl settings also re-check the hold");
         assert_eq!(take_events(), 0);
     }
 }
