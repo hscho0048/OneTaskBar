@@ -294,6 +294,7 @@ pub fn run(args: &[String]) -> i32 {
         otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} switcher", otb_launcher::switcher::RADIUS, otb_launcher::PanelStyle::Appear, strip).ok()
     }).flatten();
     let mut switcher_shown = false;
+    let mut release_table = args.iter().any(|a| a == "--release-table").then(release_table::Table::new);
     // `--banner`: two sample notifications pop up at 1 s (one a Galaxy Connect phone notice); nothing is read from or
     // removed in Windows.
     let mut banners = args.iter().any(|a| a == "--banner").then(otb_launcher::banners::Banners::new);
@@ -571,6 +572,11 @@ pub fn run(args: &[String]) -> i32 {
                 println!("banners shown");
             }
             popups.frame(&mut comp, &device, dock_side);
+        }
+        if let Some(table) = &mut release_table
+            && started.elapsed() >= Duration::from_secs(1)
+        {
+            table.tick(&mut comp, &device, dock_side, &memory);
         }
         if let Some(panel) = &mut switcher {
             if !switcher_shown && started.elapsed() >= Duration::from_secs(1) {
@@ -879,6 +885,9 @@ pub fn run(args: &[String]) -> i32 {
         if banners.is_some() && !banner_shown {
             wait = wait.min(Duration::from_millis(50));
         }
+        if release_table.as_ref().is_some_and(|t| !t.done()) {
+            wait = wait.min(Duration::from_millis(100));
+        }
         if switcher.is_some() && !switcher_shown {
             wait = wait.min(Duration::from_millis(50));
         }
@@ -962,4 +971,139 @@ fn memory(device: &otb_gfx::GraphicsDevice) -> String {
     .unwrap_or(0);
     let mib = |b: u64| b as f64 / 1048576.0;
     format!("private WS {:.1} MiB, commit {:.1} MiB, VRAM {:.1} MiB", mib(counters.PrivateWorkingSetSize as u64), mib(counters.PrivateUsage as u64), mib(vram))
+}
+
+/// `--release-table`: each launcher panel in turn is opened, closed, released (30 s later) and dropped, the process's
+/// memory read at each point (3 s after the release and the drop, once the compositor and the driver have let go).
+mod release_table {
+    use std::time::{Duration, Instant};
+
+    use otb_gfx::{GraphicsDevice, WinComp};
+    use otb_launcher::{DockSide, Panel, PanelContent};
+
+    /// A panel being measured, whatever its content.
+    pub trait Measured {
+        fn open(&mut self, comp: &mut WinComp, device: &GraphicsDevice, side: DockSide);
+        fn close(&mut self);
+        fn frame(&mut self, comp: &mut WinComp, device: &GraphicsDevice);
+        fn holds(&self) -> bool;
+    }
+
+    struct Entry<C: PanelContent> {
+        panel: Panel<C>,
+        before: fn(&mut C),
+    }
+
+    impl<C: PanelContent> Measured for Entry<C> {
+        fn open(&mut self, comp: &mut WinComp, device: &GraphicsDevice, side: DockSide) {
+            (self.before)(&mut self.panel.content);
+            if let Err(e) = self.panel.open(comp, device, side) {
+                eprintln!("open failed: {e}");
+            }
+        }
+        fn close(&mut self) {
+            self.panel.close();
+        }
+        fn frame(&mut self, comp: &mut WinComp, device: &GraphicsDevice) {
+            self.panel.frame(comp, device);
+        }
+        fn holds(&self) -> bool {
+            self.panel.holds_surfaces()
+        }
+    }
+
+    fn entry<C: PanelContent + 'static>(comp: &WinComp, title: &str, radius: f32, style: otb_launcher::PanelStyle, content: C, before: fn(&mut C)) -> Option<Box<dyn Measured>> {
+        Panel::new(comp, title, radius, style, content).ok().map(|panel| Box::new(Entry { panel, before }) as Box<dyn Measured>)
+    }
+
+    type Make = fn(&WinComp) -> Option<Box<dyn Measured>>;
+
+    fn store() -> otb_storage::DataStore {
+        otb_storage::DataStore::from_env()
+    }
+
+    /// The panels measured, in order.
+    pub fn panels() -> Vec<(&'static str, Make)> {
+        use otb_launcher::PanelStyle::{Appear, Launcher, Rise};
+        vec![
+            ("calendar", |c| entry(c, "calendar", 30.0, Rise, otb_launcher::Calendar::default(), |_| {})),
+            ("quick settings", |c| entry(c, "quick", otb_launcher::quick::RADIUS, Appear, otb_launcher::Quick::new(store(), otb_launcher::QuickServices::default()), |_| {})),
+            ("notification centre", |c| entry(c, "notices", otb_launcher::notice::RADIUS, Rise, otb_launcher::Notices::new(otb_launcher::NoticeServices::default()), |n| n.probe_sample(false))),
+            ("start", |c| entry(c, "start", otb_launcher::start::RADIUS, Launcher, otb_launcher::start::Start::new(store()), |_| {})),
+            ("all apps", |c| entry(c, "drawer", otb_launcher::drawer::RADIUS, Launcher, otb_launcher::drawer::Drawer::new(store()), |_| {})),
+            ("search", |c| entry(c, "search", otb_launcher::search::RADIUS, Launcher, otb_launcher::search::Search::new(store()), |_| {})),
+            ("overview", |c| entry(c, "overview", 0.0, Appear, otb_launcher::overview::Overview::new(), |o| o.set_probing(true))),
+            ("switcher", |c| {
+                entry(c, "switcher", otb_launcher::switcher::RADIUS, Appear, otb_launcher::switcher::Switcher::new(store()), |s| {
+                    s.set_probing(true);
+                    // SAFETY: plain window query.
+                    let front = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+                    s.begin(false, front);
+                })
+            }),
+        ]
+    }
+
+    /// The run through the panels.
+    pub struct Table {
+        panels: Vec<(&'static str, Make)>,
+        index: usize,
+        current: Option<Box<dyn Measured>>,
+        step: u8,
+        since: Instant,
+        row: Vec<String>,
+    }
+
+    impl Table {
+        pub fn new() -> Self {
+            println!("panel | before | open | released (+3 s) | dropped (+3 s)");
+            Self { panels: panels(), index: 0, current: None, step: 0, since: Instant::now(), row: Vec::new() }
+        }
+
+        pub fn done(&self) -> bool {
+            self.index >= self.panels.len()
+        }
+
+        /// One look; true while it needs to be woken soon.
+        pub fn tick(&mut self, comp: &mut WinComp, device: &GraphicsDevice, side: DockSide, memory: &dyn Fn(&GraphicsDevice) -> String) -> bool {
+            if self.done() {
+                return false;
+            }
+            let at = self.since.elapsed();
+            let after_release = otb_launcher::panel::RELEASE_AFTER + Duration::from_millis(1500 + 3500);
+            match self.step {
+                0 => {
+                    self.row = vec![memory(device)];
+                    self.current = (self.panels[self.index].1)(comp);
+                    if let Some(panel) = &mut self.current {
+                        panel.open(comp, device, side);
+                    }
+                    (self.step, self.since) = (1, Instant::now());
+                }
+                1 if at >= Duration::from_millis(1500) => {
+                    self.row.push(memory(device));
+                    if let Some(panel) = &mut self.current {
+                        panel.close();
+                    }
+                    self.step = 2;
+                }
+                2 if at >= after_release => {
+                    let held = self.current.as_ref().is_some_and(|p| p.holds());
+                    self.row.push(format!("{}{}", memory(device), if held { " (surfaces kept!)" } else { "" }));
+                    self.current = None;
+                    self.step = 3;
+                }
+                3 if at >= after_release + Duration::from_secs(3) => {
+                    self.row.push(memory(device));
+                    println!("{} | {}", self.panels[self.index].0, self.row.join(" | "));
+                    (self.index, self.step) = (self.index + 1, 0);
+                }
+                _ => {}
+            }
+            if let Some(panel) = &mut self.current {
+                panel.frame(comp, device);
+            }
+            true
+        }
+    }
 }
