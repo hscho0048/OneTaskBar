@@ -138,7 +138,18 @@ pub fn run(args: &[String]) -> i32 {
     dock.set_services(services);
     dock.set_tray_source(Some(Arc::new(otb_system::PinnedTraySource::start())));
     dock.set_status(StatusScene { notices: 3, ..Default::default() });
-    if let Err(e) = dock.set_items(&mut comp, &device, sample_items()).and_then(|()| dock.show(&mut comp, &device)) {
+    // `--previews`: the first app owns the window in front now (and one more top-level window), so resting on it
+    // shows real thumbnails.
+    let previews = args.iter().any(|a| a == "--previews");
+    let mut items = sample_items();
+    if previews {
+        // SAFETY: plain window reads.
+        let front = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        items[0].windows = vec![front.0 as usize];
+        items[0].pin.name = "Preview test".into();
+    }
+    let mut preview_state = 0u8;
+    if let Err(e) = dock.set_items(&mut comp, &device, items).and_then(|()| dock.show(&mut comp, &device)) {
         eprintln!("show failed: {e}");
         return 1;
     }
@@ -254,6 +265,19 @@ pub fn run(args: &[String]) -> i32 {
             more_reported = true;
             println!("more panel open: {}", dock.overflow_open());
         }
+        if previews && preview_state == 0 && started.elapsed() >= Duration::from_secs(1) {
+            preview_state = 1;
+            let at = (((dock.layout().item_x(0) + 23.0) * scale) as i32, (20.0 * scale) as i32);
+            dock.inject(Piece::Apps, windows::Win32::UI::WindowsAndMessaging::WM_MOUSEMOVE, at.0, at.1);
+        }
+        if previews && preview_state == 1 && started.elapsed() >= Duration::from_millis(1200) {
+            preview_state = 2;
+            println!("previews after 200 ms: {}", dock.previews_shown());
+        }
+        if previews && preview_state == 2 && started.elapsed() >= Duration::from_millis(1500) {
+            preview_state = 3;
+            println!("previews after 500 ms: {}", dock.previews_shown());
+        }
         if tip && tip_state == 0 && started.elapsed() >= Duration::from_secs(1) {
             tip_state = 1;
             let at = (((dock.layout().item_x(2) + 23.0) * scale) as i32, (20.0 * scale) as i32);
@@ -301,7 +325,7 @@ pub fn run(args: &[String]) -> i32 {
         wakes += 1;
         let left = until.saturating_duration_since(Instant::now());
         let mut wait = dock.next_wake().map_or(left, |w| w.min(left));
-        if (auto_hide && !revealed_reported) || (more && !more_reported) || (tip && tip_state < 3) {
+        if (auto_hide && !revealed_reported) || (more && !more_reported) || (tip && tip_state < 3) || (previews && preview_state < 3) {
             // The checks below run on their own clock; the dock alone would sleep on.
             wait = wait.min(Duration::from_millis(100));
         }

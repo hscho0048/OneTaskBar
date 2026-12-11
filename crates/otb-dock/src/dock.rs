@@ -184,6 +184,8 @@ pub struct Dock {
     edge: Option<crate::auto_hide::RevealEdge>,
     /// The reveal strip was touched: come back on the next frame.
     reveal_pending: bool,
+    /// Live previews of a resting app's windows, made on first use.
+    previews: Option<crate::preview::WindowPreviews>,
     /// The hidden apps panel, made on first use, and when resting on "more" opens it.
     overflow: Option<crate::overflow::OverflowPanel>,
     more_at: Option<Instant>,
@@ -266,6 +268,8 @@ impl Dock {
             hide_at: None,
             edge: None,
             reveal_pending: false,
+            // One hidden window with the dock; a failure only means no previews.
+            previews: crate::preview::WindowPreviews::new(comp).ok(),
             overflow: None,
             more_at: None,
             tip: None,
@@ -410,7 +414,7 @@ impl Dock {
     pub fn hide(&mut self) {
         // A drag cannot outlive the dock on screen: its Esc hotkey, capture and ghost go with it.
         self.drag_end(None);
-        self.end_overflow();
+        self.close_popups();
         if let Some(edge) = &self.edge {
             edge.hide();
         }
@@ -428,6 +432,12 @@ impl Dock {
         // The hidden apps changed under an open panel: it closes (the key is there to open it again).
         if items != self.items {
             self.end_overflow();
+            // An app's windows came or went under its previews: they follow (a gone one leaves its tile).
+            if let Some(previews) = &mut self.previews {
+                for item in &items {
+                    previews.windows_changed(&item.key, &item.windows);
+                }
+            }
         }
         // A drag across a row change: cancelled if its app is gone, else previewed again from the new row.
         let mut redrag = false;
@@ -601,7 +611,7 @@ impl Dock {
 
     /// In use (`Dock::InUse`): a press, a drag, or the pointer near the dock.
     fn in_use(&self) -> bool {
-        if self.drag.is_some() || self.motion.pressed_key().is_some() || self.overflow.as_ref().is_some_and(|o| o.open()) {
+        if self.drag.is_some() || self.motion.pressed_key().is_some() || self.overflow.as_ref().is_some_and(|o| o.open()) || self.previews.as_ref().is_some_and(|p| p.visible()) {
             return true;
         }
         let (Some(start), Some(status)) = (self.window_rect(Piece::Start), self.window_rect(Piece::Status)) else { return false };
@@ -629,7 +639,7 @@ impl Dock {
         }
         self.hide_at = None;
         self.away = true;
-        self.end_overflow();
+        self.close_popups();
         self.presence.start(0.0, 0.16, 1.0, true);
     }
 
@@ -679,9 +689,14 @@ impl Dock {
 
     /// The "more" key on screen (pixels), where the hidden apps panel stands beside (`Dock::MoreKey`).
     fn more_key(&self) -> Option<RECT> {
+        self.column(self.layout.more_x)
+    }
+
+    /// A cell of the apps pill on screen (pixels) from its DIP position along the row (`Dock::AppColumn`).
+    fn column(&self, along: f32) -> Option<RECT> {
         let mut key = self.window_rect(Piece::Apps)?;
         let scale = self.surfaces.surface(Piece::Apps).scale();
-        let (at, length) = ((self.layout.more_x * scale) as i32, (self.layout.pitch * scale) as i32);
+        let (at, length) = ((along * scale) as i32, (self.layout.pitch * scale) as i32);
         if self.layout.vertical {
             key.top += at;
             key.bottom = key.top + length;
@@ -733,6 +748,10 @@ impl Dock {
     }
 
     /// The hidden apps panel is on screen.
+    pub fn previews_shown(&self) -> bool {
+        self.previews.as_ref().is_some_and(|p| p.visible())
+    }
+
     pub fn overflow_open(&self) -> bool {
         self.overflow.as_ref().is_some_and(|o| o.open())
     }
@@ -748,6 +767,21 @@ impl Dock {
             return;
         }
         self.tip_item = item;
+        // Previews follow the same resting app: its windows after 280 ms, none closes; off the apps they let go.
+        let app = item.and_then(|i| self.items.get(i).map(|it| (i, it.key.clone(), it.pin.name.clone(), it.windows.clone())));
+        match app {
+            Some((i, key, name, windows)) => {
+                let button = self.column(self.layout.item_x(i));
+                if let (Some(previews), Some(button)) = (&mut self.previews, button) {
+                    previews.enter(&key, &name, &windows, button);
+                }
+            }
+            None => {
+                if let Some(previews) = &mut self.previews {
+                    previews.leave();
+                }
+            }
+        }
         self.tip_at = item.filter(|i| self.items.get(*i).is_some_and(|it| it.windows.is_empty())).map(|_| Instant::now() + crate::tip::DELAY);
         if let Some(tip) = &mut self.tip {
             tip.hide();
@@ -769,8 +803,16 @@ impl Dock {
         }
     }
 
-    fn end_overflow(&mut self) {
+    /// Everything that pops out of the dock goes (hidden, slid away).
+    fn close_popups(&mut self) {
+        self.end_overflow();
         self.follow_tip(None);
+        if let Some(previews) = &mut self.previews {
+            previews.close();
+        }
+    }
+
+    fn end_overflow(&mut self) {
         self.more_at = None;
         if let Some(panel) = &mut self.overflow {
             panel.end();
@@ -781,7 +823,8 @@ impl Dock {
     pub fn next_wake(&self) -> Option<Duration> {
         let now = Instant::now();
         let panel = self.overflow.as_ref().and_then(|o| o.deadline());
-        [self.clock_due, self.hide_at, self.more_at, panel, self.tip_at].into_iter().flatten().min().map(|due| due.saturating_duration_since(now))
+        let previews = self.previews.as_ref().and_then(|p| p.deadline());
+        [self.clock_due, self.hide_at, self.more_at, panel, self.tip_at, previews].into_iter().flatten().min().map(|due| due.saturating_duration_since(now))
     }
 
     /// Queues a pointer message as if its window had received it (without the OS's leave tracking, which ends a
@@ -880,6 +923,14 @@ impl Dock {
         }
         if self.tip_at.is_some_and(|at| Instant::now() >= at) {
             self.show_tip();
+        }
+        if let Some(mut previews) = self.previews.take() {
+            if previews.frame() {
+                let _ = self.surfaces.build_previews(comp, device, &mut previews, self.metrics.edge);
+            } else if std::mem::take(&mut previews.dirty) && previews.visible() {
+                let _ = self.surfaces.paint_previews(comp, device, &mut previews);
+            }
+            self.previews = Some(previews);
         }
         let motion = self.motion.style();
         if let Some(pick) = self.overflow.as_mut().and_then(|panel| panel.frame(dt, motion)) {
@@ -1019,6 +1070,10 @@ impl Dock {
             }
             (Piece::Apps, WM_LBUTTONDOWN) => {
                 self.follow_tip(None);
+                // A press closes the previews (`previews.Close` on the button's press).
+                if let Some(previews) = &mut self.previews {
+                    previews.close();
+                }
                 if self.motion.apps_down(self.layout.hit_item(dip), &self.items) {
                     self.press_at = Some((x, y));
                     // SAFETY: captures to this dock's window while the button is held.

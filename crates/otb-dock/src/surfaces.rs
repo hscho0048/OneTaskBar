@@ -358,6 +358,118 @@ impl DockSurfaces {
         })
     }
 
+    /// Lays out, places and paints the window previews beside their button (`WindowPreviews::Rebuild`); false when
+    /// none of the windows is left.
+    pub fn build_previews(&mut self, comp: &mut WinComp, device: &GraphicsDevice, previews: &mut crate::preview::WindowPreviews, edge: Edge) -> WinResult<bool> {
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect};
+        let anchor = previews.anchor();
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // SAFETY: monitor lookup with an initialised info block.
+        let monitor = unsafe {
+            let monitor = MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST);
+            let _ = GetMonitorInfoW(monitor, &mut info);
+            monitor
+        };
+        previews.surface.use_monitor_dpi(monitor);
+        let scale = previews.surface.scale();
+        let work = info.rcWork;
+        if !previews.rebuild((work.right - work.left) as f32 / scale) {
+            return Ok(false);
+        }
+        let width = previews.layout.width;
+        let (w, h) = ((width * scale).round() as i32, (crate::preview::HEIGHT * scale).round() as i32);
+        let placed = crate::overflow::beside(&anchor, w, h, &work, edge, (12.0 * scale).round() as i32);
+        let surface = &mut previews.surface;
+        surface.place(comp, placed.left, placed.top, w, h)?;
+        let bounds = Rect::from_xywh(0.0, 0.0, width, crate::preview::HEIGHT);
+        let shape = CornerShape::g2(crate::preview::RADIUS);
+        if let Ok(path) = build_contour(bounds, shape).to_d2d_geometry(device.d2d_factory())
+            && let Ok(geometry) = path.cast::<ID2D1Geometry>()
+        {
+            let _ = surface.set_glass_outline(comp, device, &geometry);
+        }
+        surface.set_input_area(bounds);
+        let style = self.style;
+        let (factory, generation) = (device.d2d_factory(), device.generation());
+        {
+            let Self { geom_cache, paint_cache, .. } = self;
+            surface.draw_plate(comp, None, |ctx| {
+                // SAFETY: valid device context scaled to DIPs by `Surface::draw_plate`.
+                unsafe { ctx.Clear(Some(&to_d2d_color(Color::from_rgba8(0, 0, 0, 0)))) };
+                let mut dc = DrawCtx { ctx, factory, geom_cache, paint_cache, generation };
+                // A panel's glass (`GlassPlate` with its edge), as the C++ popup's arrival glass.
+                let _ = otb_theme::draw_glass_plate(&mut dc, style, bounds, shape, true);
+            })?;
+        }
+        surface.set_plate_opacity(1.0);
+        surface.set_backdrop_opacity(1.0);
+        surface.set_content_motion(1.0, 1.0, 0.5, 1.0, 0.0);
+        self.paint_previews(comp, device, previews)?;
+        previews.surface.show(comp)?;
+        previews.update_thumbnails();
+        Ok(true)
+    }
+
+    /// The previews' words and tiles (`WindowPreviews::Render`): the app's name, ‹ › with pages, each tile's title
+    /// and close key over a #383D3A well the live thumbnail covers.
+    pub fn paint_previews(&mut self, comp: &WinComp, device: &GraphicsDevice, previews: &mut crate::preview::WindowPreviews) -> WinResult<()> {
+        use otb_widgets::text::{TextAlign, TextFormatCache, draw_text};
+        let style = self.style;
+        let (generation, write) = (device.generation(), device.write_factory());
+        let Self { paint_cache, icons, .. } = self;
+        let formats = icons.formats.get_or_insert_with(|| TextFormatCache::new(write));
+        let crate::preview::WindowPreviews { surface, layout, tiles, name, hover_tile, hover_close, hover_key, .. } = previews;
+        let text = otb_theme::text_color(style, 1.0);
+        let width = layout.width;
+        surface.draw(comp, |ctx| {
+            // SAFETY: valid device context scaled to DIPs by `Surface::draw`.
+            unsafe { ctx.Clear(Some(&to_d2d_color(Color::from_rgba8(0, 0, 0, 0)))) };
+            let _ = (|| -> WinResult<()> {
+                let rr = |r: [f32; 4]| Rect::from_ltrb(r[0], r[1], r[2], r[3]);
+                let heading = formats.message(write, 13.0, 400, TextAlign::Leading, false)?;
+                draw_text(ctx, paint_cache, generation, name, &heading, Rect::from_ltrb(15.0, 9.0, width - 95.0, 31.0), text)?;
+                let fill = |paint_cache: &mut otb_theme::PaintCache, r: [f32; 4], radius: f32, colour: Color| -> WinResult<()> {
+                    let brush = paint_cache.brush(ctx, generation, colour)?;
+                    // SAFETY: fill on the live context.
+                    unsafe { ctx.FillRoundedRectangle(&crate::paint::rounded(crate::paint::rect(r[0], r[1], r[2], r[3]), radius), &brush) };
+                    Ok(())
+                };
+                if layout.pages > 1 {
+                    let keys = formats.message(write, 15.0, 400, TextAlign::Center, false)?;
+                    for (r, glyph, enabled, hot) in [(layout.back, "‹", layout.page > 0, *hover_key == 2), (layout.next, "›", layout.page + 1 < layout.pages, *hover_key == 3)] {
+                        if hot && enabled {
+                            fill(paint_cache, r, 8.0, otb_theme::wash_color(style, 0.1))?;
+                        }
+                        draw_text(ctx, paint_cache, generation, glyph, &keys, rr(r), otb_theme::text_color(style, if enabled { 1.0 } else { 0.4 }))?;
+                    }
+                }
+                let title = formats.message(write, 11.0, 400, TextAlign::Leading, false)?;
+                for (i, (tile, rects)) in tiles.iter().zip(&layout.tiles).enumerate() {
+                    let b = rects.boxed;
+                    let hot = *hover_tile == Some(i);
+                    if hot {
+                        fill(paint_cache, [b[0], b[1] + 26.0, b[2], b[3]], 10.0, otb_theme::wash_color(style, 0.08))?;
+                    }
+                    draw_text(ctx, paint_cache, generation, &tile.title, &title, Rect::from_ltrb(b[0] + 5.0, b[1] + 3.0, b[2] - 31.0, b[1] + 23.0), text)?;
+                    if hot && *hover_close {
+                        fill(paint_cache, rects.close, 12.0, otb_theme::wash_color(style, 0.12))?;
+                    }
+                    // The close glyph: an X 12 across in the key's middle.
+                    let c = rects.close;
+                    let (cx, cy) = ((c[0] + c[2]) / 2.0, (c[1] + c[3]) / 2.0);
+                    let ink = paint_cache.brush(ctx, generation, text)?;
+                    // SAFETY: lines on the live context.
+                    unsafe {
+                        ctx.DrawLine(windows_numerics::Vector2 { X: cx - 3.0, Y: cy - 3.0 }, windows_numerics::Vector2 { X: cx + 3.0, Y: cy + 3.0 }, &ink, 1.2, None);
+                        ctx.DrawLine(windows_numerics::Vector2 { X: cx + 3.0, Y: cy - 3.0 }, windows_numerics::Vector2 { X: cx - 3.0, Y: cy + 3.0 }, &ink, 1.2, None);
+                    }
+                    fill(paint_cache, rects.image, crate::preview::RADIUS, Color::from_rgba8(0x38, 0x3D, 0x3A, 0xFF))?;
+                }
+                Ok(())
+            })();
+        })
+    }
+
     /// Moves the ghost to stay centred on `at`.
     pub fn move_ghost(&mut self, comp: &WinComp, at: windows::Win32::Foundation::POINT) -> WinResult<()> {
         let scale = self.apps.scale();

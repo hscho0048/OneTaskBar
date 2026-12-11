@@ -12,6 +12,7 @@ pub mod layout;
 pub mod overflow;
 pub mod paint;
 pub mod pins;
+pub mod preview;
 pub mod state;
 pub mod status;
 pub mod surfaces;
