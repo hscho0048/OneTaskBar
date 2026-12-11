@@ -3,6 +3,7 @@
 
 pub mod admin_pipe;
 pub mod i18n;
+pub mod icon_theme;
 pub mod maintenance;
 pub mod icons;
 pub mod package_logo;

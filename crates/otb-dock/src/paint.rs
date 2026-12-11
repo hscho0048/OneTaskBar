@@ -106,7 +106,8 @@ type Arrivals = Arc<Mutex<HashMap<IconKey, Option<Arc<DecodedIcon>>>>>;
 pub struct DockIcons {
     /// By the item's key: the decoded size and its device bitmap (looked up by `&str`, no per-frame allocation).
     /// Each with when it was last drawn (a use count): past `capacity` the least recently used goes (LRU).
-    bitmaps: HashMap<String, (u32, ID2D1Bitmap, u64)>,
+    /// And the icon theme's generation it was made under (the squircle option or the editor's rules changed since).
+    bitmaps: HashMap<String, (u32, ID2D1Bitmap, u64, u32)>,
     capacity: usize,
     uses: u64,
     generation: DeviceGeneration,
@@ -247,8 +248,10 @@ impl DockIcons {
     pub fn bitmap_for(&mut self, dc: &DrawCtx<'_>, key: &str, source: impl FnOnce() -> String, pixels: u32) -> Option<ID2D1Bitmap> {
         self.uses += 1;
         let uses = self.uses;
-        if let Some((size, found, used)) = self.bitmaps.get_mut(key)
+        let theme = otb_shell::icon_theme::generation();
+        if let Some((size, found, used, made)) = self.bitmaps.get_mut(key)
             && *size == pixels
+            && *made == theme
         {
             *used = uses;
             return Some(found.clone());
@@ -260,7 +263,8 @@ impl DockIcons {
             self.failed.remove(key);
         }
         let item_key = key;
-        let key = IconKey { source: source(), requested_pixels: pixels, theme: String::new(), badged: false };
+        let source = source();
+        let key = IconKey { theme: otb_shell::icon_theme::theme_key(&source), source, requested_pixels: pixels, badged: false };
         let arrived = self.arrivals.lock().remove(&key);
         let icon = match arrived {
             Some(Some(icon)) => icon,
@@ -304,7 +308,7 @@ impl DockIcons {
         {
             self.bitmaps.remove(&oldest);
         }
-        self.bitmaps.insert(item_key.to_owned(), (pixels, bitmap.clone(), uses));
+        self.bitmaps.insert(item_key.to_owned(), (pixels, bitmap.clone(), uses, theme));
         Some(bitmap)
     }
 }

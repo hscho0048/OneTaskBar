@@ -63,6 +63,10 @@ fn sample_tray() -> Vec<otb_system::PinnedTrayItem> {
 
 pub fn run(args: &[String]) -> i32 {
     let self_test = args.iter().any(|a| a == "--self-test");
+    // The squircle icon option, as the app reads it.
+    if let Ok(core) = otb_storage::DataStore::from_env().load_settings() {
+        otb_shell::icon_theme::set_squircle(core.squircle_icons);
+    }
     let auto_hide = args.iter().any(|a| a == "--auto-hide");
     // `--more`: two apps on the pill, the rest behind "more", whose panel is clicked open after a second.
     let more = args.iter().any(|a| a == "--more");

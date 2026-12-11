@@ -249,7 +249,7 @@ impl Worker {
                         Job::Icons(list) => list
                             .into_iter()
                             .map(|(slot, source, pixels)| {
-                                let key = otb_shell::IconKey { source, requested_pixels: pixels, theme: String::new(), badged: false };
+                                let key = otb_shell::IconKey { theme: otb_shell::icon_theme::theme_key(&source), source, requested_pixels: pixels, badged: false };
                                 Done::Icon { slot, icon: icons.get_or_load(key, Instant::now(), &otb_shell::ShellIconDecoder) }
                             })
                             .collect(),

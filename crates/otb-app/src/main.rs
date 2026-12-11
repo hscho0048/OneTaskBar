@@ -92,6 +92,9 @@ fn run() -> i32 {
         tracing::error!("COM init failed");
         return 1;
     };
+    if let Ok(core) = DataStore::from_env().load_settings() {
+        otb_shell::icon_theme::set_squircle(core.squircle_icons);
+    }
     // Replace mode only when the C# app is not the taskbar already (`main.cpp:826`).
     let replace = args.iter().any(|a| a == "--replace") && !otb_storage::csharp_running();
     match run_dock(args.iter().any(|a| a == "--start-key"), replace.then_some(lease)) {
@@ -1110,7 +1113,18 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                     {
                         otb_shell::i18n::reload_from_settings(&core);
                     }
-                    if key.starts_with("Widget") || key == "DesktopWidgets" || key == "DualClockZone" {
+                    if key == "SquircleIcons" || key == "icon-overrides" {
+                        let core = DataStore::from_env().load_settings().ok();
+                        otb_shell::icon_theme::set_squircle(core.is_some_and(|c| c.squircle_icons));
+                        if key == "icon-overrides" {
+                            otb_shell::icon_theme::reload_rules();
+                        }
+                        dock.repaint_icons();
+                        for (_, other) in &mut others {
+                            other.repaint_icons();
+                        }
+                    }
+                    if key.starts_with("Widget") || key == "DesktopWidgets" || key == "DualClockZone" || key == "SquircleIcons" || key == "icon-overrides" {
                         drop((widget_media.take(), widget_wifi.take(), widgets.take()));
                         widgets = start_widgets();
                         (widget_media, widget_wifi) = widget_feeds(&widgets);

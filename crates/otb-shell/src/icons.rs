@@ -269,7 +269,8 @@ impl IconDecoder for ShellIconDecoder {
             let bitmap = factory.GetImage(SIZE { cx: px, cy: px }, SIIGBF_BIGGERSIZEOK | SIIGBF_ICONONLY).ok()?;
             let pixels = hbitmap_pixels(bitmap);
             let _ = DeleteObject(bitmap.into());
-            pixels
+            // The squircle theme and the icon editor's rules, when the asker wants them (`Icons::Get`).
+            pixels.map(|icon| if key.theme.is_empty() { icon } else { crate::icon_theme::themed(icon, px as u32, &key.theme) })
         }
     }
 }

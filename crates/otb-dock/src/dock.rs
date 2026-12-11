@@ -313,6 +313,11 @@ impl Dock {
     }
 
     /// With the taskbar hidden (auto-hide, masked), tray clicks need it revealed first: they are handed to the owner.
+    /// The icon theme changed (the squircle option, an icon editor rule): every piece is drawn again.
+    pub fn repaint_icons(&mut self) {
+        self.dirty = [true; 3];
+    }
+
     /// Windows' or the user's colour mode changed: the plates follow (repainted only on a change).
     pub fn set_style(&mut self, style: ThemeStyle) {
         if self.surfaces.set_style(style) {
