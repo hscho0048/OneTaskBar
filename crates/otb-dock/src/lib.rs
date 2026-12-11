@@ -1,6 +1,7 @@
 //! Always-on Dock (4-side + Dex), TopBar, PinnedTrayView, TrayPanel, WindowDrop, WindowPreview
 
 pub mod actions;
+pub mod app_windows;
 pub mod dock;
 pub mod drag;
 pub mod feeds;

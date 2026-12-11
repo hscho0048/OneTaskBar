@@ -21,10 +21,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOD_NOREPEAT, RegisterHotKey, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, UnregisterHotKey, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetCursorPos, GetSystemMetrics, SM_CXDRAG, SM_CYDRAG, WM_CANCELMODE, WM_HOTKEY, WM_POWERBROADCAST, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    DeregisterShellHookWindow, GetClientRect, GetCursorPos, GetSystemMetrics, RegisterShellHookWindow, RegisterWindowMessageW, SM_CXDRAG, SM_CYDRAG, WM_CANCELMODE, WM_HOTKEY, WM_POWERBROADCAST, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_RBUTTONUP,
 };
-use windows::core::Result as WinResult;
+use windows::core::{Result as WinResult, w};
 
 use otb_system::PINNED_TRAY_CHANGED;
 
@@ -32,7 +32,8 @@ use crate::actions::{click_item, launch_file};
 use crate::input::{DockAction, DockMotion, MotionStyle};
 use crate::layout::{DockInputs, DockLayout, ItemHit, StatusHit};
 use crate::paint::{DockScene, DragView, StartGlyph};
-use crate::state::DockItem;
+use crate::app_windows::list_app_windows;
+use crate::state::{DockItem, Pin, merge_items};
 use crate::drag::{DockDrop, DockReorder, arranged, drop_at, pinned_count, reorder, slide_targets};
 use crate::feeds::{DockServices, Feeds};
 use crate::status::{StatusScene, clock_text};
@@ -54,7 +55,7 @@ fn slot(piece: Piece) -> usize {
 }
 
 /// Routes a piece's pointer messages into `queue` (and asks for its leave notice).
-fn route(surfaces: &mut DockSurfaces, piece: Piece, queue: &Queue) {
+fn route(surfaces: &mut DockSurfaces, piece: Piece, queue: &Queue, shell_hook: u32) {
     let queue = Rc::clone(queue);
     let hwnd = surfaces.surface(piece).hwnd();
     let mut tracking = false;
@@ -62,6 +63,11 @@ fn route(surfaces: &mut DockSurfaces, piece: Piece, queue: &Queue) {
         piece,
         Some(Box::new(move |msg, _w: WPARAM, l: LPARAM| {
             let (x, y) = ((l.0 & 0xFFFF) as i16 as i32, ((l.0 >> 16) & 0xFFFF) as i16 as i32);
+            // Window created / destroyed / activated / retitled / flashing (`RegisterShellHookWindow`).
+            if msg == shell_hook && shell_hook != 0 {
+                queue.borrow_mut().push((piece, msg, _w.0 as i32, 0));
+                return Some(LRESULT(0));
+            }
             match msg {
                 WM_MOUSEMOVE if !tracking => {
                     let mut track = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
@@ -152,6 +158,15 @@ pub struct Dock {
     slides: HashMap<String, Tween>,
     /// Finished drags for the owner to save.
     reorders: Vec<DockReorder>,
+    /// With pins given (`set_pins`), the dock keeps its row itself: pins merged with the taskbar's windows.
+    pins: Option<Vec<Pin>>,
+    /// Saved dock order (lower-case keys), `layout.json` "dock.apps".
+    ranks: HashMap<String, i32>,
+    /// Slots running apps have taken, kept across refreshes.
+    runtime_order: Vec<String>,
+    /// A shell notice arrived: read the windows on the next frame (several notices, one read).
+    windows_dirty: bool,
+    shell_hook: u32,
 }
 
 /// A drag in progress: the app, where it would land and the previewed row's pinned count.
@@ -168,10 +183,14 @@ impl Dock {
     pub fn new(comp: &WinComp, style: ThemeStyle, monitor: HMONITOR, metrics: DockMetrics, inputs: DockInputs, motion: MotionStyle) -> WinResult<Self> {
         let mut surfaces = DockSurfaces::new(comp, style)?;
         let queue: Queue = Rc::default();
+        // SAFETY: registers (or looks up) the shell hook message name.
+        let shell_hook = unsafe { RegisterWindowMessageW(w!("SHELLHOOK")) };
         for piece in PIECES {
-            route(&mut surfaces, piece, &queue);
+            route(&mut surfaces, piece, &queue, shell_hook);
         }
         let hwnds = PIECES.map(|p| surfaces.surface(p).hwnd());
+        // SAFETY: the apps window gets the shell's window notices; deregistered in `Drop`.
+        let _ = unsafe { RegisterShellHookWindow(hwnds[1]) };
         let layout = DockLayout::compute(&inputs, |_, _| 0.0);
         Ok(Self {
             surfaces,
@@ -206,6 +225,11 @@ impl Dock {
             drag: None,
             slides: HashMap::new(),
             reorders: Vec::new(),
+            pins: None,
+            ranks: HashMap::new(),
+            runtime_order: Vec::new(),
+            windows_dirty: false,
+            shell_hook,
         })
     }
 
@@ -276,6 +300,8 @@ impl Dock {
     /// Places, paints and shows the pieces; starts the clock and the feeds.
     pub fn show(&mut self, comp: &mut WinComp, device: &GraphicsDevice) -> WinResult<()> {
         self.refresh_clock();
+        // Windows came and went while hidden: read them on the first frame.
+        self.windows_dirty |= self.pins.is_some();
         // The letter's column shows with more than one layout or an IME language.
         let slot = crate::input_lang::input_slot();
         if slot != self.inputs.input_width {
@@ -441,6 +467,28 @@ impl Dock {
     }
 
     /// Actions for the owner, oldest first.
+    /// Hands the dock its pins and saved order; from then on it keeps the row itself from the taskbar's windows
+    /// (`LoadDockPins` + `Refresh`). Read now if shown, else when it shows.
+    pub fn set_pins(&mut self, pins: Vec<Pin>, order: &[String]) {
+        self.ranks = order.iter().enumerate().map(|(i, k)| (k.to_lowercase(), i as i32)).collect();
+        self.pins = Some(pins);
+        self.windows_dirty = true;
+    }
+
+    /// Reads the taskbar's windows and merges them with the pins (`Dock::Refresh`).
+    pub fn refresh_windows(&mut self, comp: &mut WinComp, device: &GraphicsDevice) -> WinResult<()> {
+        self.windows_dirty = false;
+        let Some(pins) = &self.pins else { return Ok(()) };
+        let windows = list_app_windows(false);
+        let ranks = &self.ranks;
+        let rank = |key: &str| ranks.get(&key.to_lowercase()).copied().unwrap_or(i32::MAX);
+        let row = merge_items(pins, &windows, &rank, &mut self.runtime_order);
+        if row != self.items {
+            self.set_items(comp, device, row)?;
+        }
+        Ok(())
+    }
+
     /// Finished drags that changed the row (order, pinning), oldest first; the owner saves them and gives the new
     /// row back with [`Dock::set_items`].
     pub fn take_reorders(&mut self) -> Vec<DockReorder> {
@@ -461,6 +509,9 @@ impl Dock {
         }
         events.clear();
         self.scratch = events;
+        if self.windows_dirty && self.visible {
+            let _ = self.refresh_windows(comp, device);
+        }
         if std::mem::take(&mut self.relayout) && self.visible {
             self.lay_out();
             let _ = self.show(comp, device);
@@ -564,6 +615,10 @@ impl Dock {
                     return;
                 }
             }
+        }
+        if message == self.shell_hook && self.shell_hook != 0 {
+            self.windows_dirty = true;
+            return;
         }
         if piece == Piece::Apps && self.drag_pointer(message, x, y, scale) {
             return;
@@ -743,6 +798,8 @@ impl Drop for Dock {
     fn drop(&mut self) {
         // Ends a drag first (Esc hotkey, capture); the feeds, tray and surfaces then drop as fields.
         self.drag_end(None);
+        // SAFETY: undoes the registration made in `new`.
+        let _ = unsafe { DeregisterShellHookWindow(self.hwnd(Piece::Apps)) };
     }
 }
 
@@ -777,6 +834,30 @@ mod tests {
             desktop_strip: false,
             extras: 0,
         }
+    }
+
+    #[test]
+    fn pins_make_the_dock_keep_its_row_from_the_taskbar_windows() {
+        let _com = ComApartment::sta().expect("STA");
+        let device = GraphicsDevice::new().expect("device");
+        let mut comp = WinComp::new(&device).expect("comp");
+        let metrics = DockMetrics { monitor: Default::default(), work: Default::default(), replace: false, at_top: false, spacing: 12.0 };
+        let mut dock = Dock::new(&comp, ThemeStyle::default(), HMONITOR::default(), metrics, inputs(), MotionStyle::default()).expect("dock");
+        let pin = Pin { key: "pinned-tool".into(), executable: r"C:\nowhere\tool.exe".into(), ..Default::default() };
+        dock.set_pins(vec![pin], &["pinned-tool".to_owned()]);
+        assert!(dock.windows_dirty);
+        dock.refresh_windows(&mut comp, &device).expect("refresh");
+        // The pin first; every taskbar window lands in some running item (an app's windows share one).
+        let live = list_app_windows(false);
+        let held: usize = dock.items.iter().map(|i| i.windows.len()).sum();
+        assert_eq!(held, live.len());
+        assert!(dock.items.len() >= 1 + usize::from(!live.is_empty()));
+        assert!(dock.items[0].pinned && dock.items[1..].iter().all(|i| !i.pinned && !i.windows.is_empty()));
+        // A shell notice only marks the row for the next frame's read.
+        assert!(!dock.windows_dirty);
+        dock.inject(Piece::Apps, dock.shell_hook, 1, 0);
+        dock.frame(&mut comp, &device);
+        assert!(dock.windows_dirty, "hidden dock: read when it shows");
     }
 
     /// Presses app `from` and drags it well past the drag distance onto slot `to` (not released).
