@@ -23,6 +23,11 @@ pub fn draw(tile: &mut WidgetTile, family: &str, p: &mut TilePainter<'_, '_>, sc
         "system" => crate::tiles_extra::system(tile, p, scheme),
         "network" => crate::tiles_extra::network(tile, p, scheme),
         "storage" => crate::tiles_extra::storage(tile, p, scheme),
+        "power-list" => crate::tiles_device::power_list(tile, p, scheme),
+        "care" => crate::tiles_device::care(tile, p, scheme),
+        "player" => crate::tiles_action::player(tile, p, scheme),
+        "search" => crate::tiles_action::search(tile, p, scheme),
+        "todo" => crate::tiles_action::todo(tile, p, scheme),
         "gauges" => crate::tiles_clock::gauges(tile, p, scheme, &tile.levels.clone(), tile.ring),
         _ => {
             // ponytail: until each family is ported its title shows in place of its content.

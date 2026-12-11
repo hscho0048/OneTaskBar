@@ -166,6 +166,35 @@ impl TilePainter<'_, '_> {
         out
     }
 
+    /// A picture filling `rect` cut to a G2 shape of `corner` (`draw::Cover`): the source cropped to the rect's shape.
+    pub fn cover(&mut self, bitmap: &windows::Win32::Graphics::Direct2D::ID2D1Bitmap, rect: Rect, corner: f32) -> WinResult<()> {
+        use windows::Win32::Graphics::Direct2D::{D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1};
+        use windows::core::Interface;
+        let shape = otb_theme::build_contour(rect, CornerShape::g2(corner)).to_d2d_geometry(self.dc.factory)?;
+        let whole = D2D_RECT_F { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+        // SAFETY: the picture cut to the shape on the live context; the layer is popped below.
+        unsafe {
+            let size = bitmap.GetSize();
+            let k = (size.width / rect.width()).min(size.height / rect.height());
+            let (sw, sh) = (rect.width() * k, rect.height() * k);
+            let source = D2D_RECT_F { left: (size.width - sw) / 2.0, top: (size.height - sh) / 2.0, right: (size.width + sw) / 2.0, bottom: (size.height + sh) / 2.0 };
+            let params = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: whole,
+                geometricMask: std::mem::ManuallyDrop::new(Some(shape.cast()?)),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            self.dc.ctx.PushLayer(&params, None);
+            self.dc.ctx.DrawBitmap(bitmap, Some(&whole), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, Some(&source), None);
+            self.dc.ctx.PopLayer();
+            drop(std::mem::ManuallyDrop::into_inner(params.geometricMask));
+        }
+        Ok(())
+    }
+
     /// Records a spot a press lands on.
     pub fn spot(&mut self, id: i32, rect: Rect) {
         self.spots.push(Spot { rect, id });

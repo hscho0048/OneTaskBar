@@ -58,6 +58,11 @@ pub struct WidgetTile {
     pub levels: Vec<crate::tiles_clock::Level>,
     /// The load and network tiles' readings between draws, and the Wi-Fi the host gives.
     pub live: crate::tiles_extra::Live,
+    /// What plays now, as the host gives it (the cover made on this widget's canvas).
+    pub media: Option<crate::tiles_action::MediaView>,
+    /// The reminder list's first shown row and the last it can start at.
+    pub list_first: i32,
+    pub list_last: i32,
 }
 
 impl WidgetTile {
