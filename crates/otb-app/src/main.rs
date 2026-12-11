@@ -25,12 +25,12 @@ use otb_gfx::{ComApartment, FramePacer, GraphicsDevice, WinComp};
 use otb_storage::{DataStore, PinRow, control_class_name, instance_mutex_name};
 use otb_system::{AudioService, PinnedTraySource, WifiService};
 use otb_theme::ThemeStyle;
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, POINT, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, POINT, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint};
 use windows::Win32::System::Threading::{
     INFINITE,
-    CREATE_NO_WINDOW, CreateMutexW, CreateProcessW, GetCurrentProcess, GetCurrentProcessId, GetProcessTimes,
-    PROCESS_INFORMATION, STARTUPINFOW, WaitForSingleObject,
+    CREATE_NO_WINDOW, CreateEventW, CreateMutexW, CreateProcessW, GetCurrentProcess, GetCurrentProcessId, GetProcessTimes,
+    PROCESS_INFORMATION, STARTUPINFOW, WaitForMultipleObjects,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
@@ -91,8 +91,8 @@ fn stop() -> i32 {
     0
 }
 
-/// Starts `OneTaskBarGuard.exe --guard <pid> --watched-start <t> --instance <mutex>` and checks it is still running
-/// a moment later (`Takeover.cpp:252`).
+/// Starts `OneTaskBarGuard.exe --guard <pid> --watched-start <t> --instance <mutex>` and waits (3 s at most) for its
+/// `GuardReady` event, set once its emergency chord is live (`Takeover.cpp:252`).
 fn start_guard(instance: &str) -> std::io::Result<()> {
     let guard = std::env::current_exe()?.with_file_name("OneTaskBarGuard.exe");
     // SAFETY: process queries and creation with owned buffers; every handle is closed.
@@ -100,17 +100,20 @@ fn start_guard(instance: &str) -> std::io::Result<()> {
         let (mut created, mut exited, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
         GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user)?;
         let started = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+        // Made first, so the guard can only find it, never create a stale one.
+        let ready = CreateEventW(None, true, false, &HSTRING::from(otb_guard::guard_ready_event_name(instance)))?;
         let command = format!("\"{}\" --guard {} --watched-start {started} --instance {instance}", guard.display(), GetCurrentProcessId());
         let mut line: Vec<u16> = command.encode_utf16().chain(Some(0)).collect();
         let startup = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..Default::default() };
         let mut process = PROCESS_INFORMATION::default();
         CreateProcessW(&HSTRING::from(guard.as_os_str()), Some(PWSTR(line.as_mut_ptr())), None, None, false, CREATE_NO_WINDOW, None, None, &startup, &mut process)?;
-        // Still running after a moment: it parsed its arguments and is watching (an early exit means it could not).
-        let alive = WaitForSingleObject(process.hProcess, 300) == WAIT_TIMEOUT;
+        // Ready (the event), or gone (the process) or silent (the timeout): only the first lets anything show.
+        let waited = WaitForMultipleObjects(&[ready, process.hProcess], false, 3000);
         let _ = CloseHandle(process.hThread);
         let _ = CloseHandle(process.hProcess);
-        if !alive {
-            return Err(std::io::Error::other("the guard exited at once"));
+        let _ = CloseHandle(ready);
+        if waited != WAIT_OBJECT_0 {
+            return Err(std::io::Error::other("the guard did not report ready"));
         }
         tracing::info!(pid = process.dwProcessId, "guard started");
     }

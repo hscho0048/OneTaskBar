@@ -679,23 +679,36 @@ unsafe extern "system" fn chord_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
 pub fn spawn_emergency_chord_thread(watched_pid: u32, watched_start_100ns: Option<u64>) -> std::io::Result<()> {
     CHORD_TARGET_PID.store(watched_pid, Ordering::Relaxed);
     CHORD_TARGET_START.store(watched_start_100ns.unwrap_or(0), Ordering::Relaxed);
+    let (installed, result) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("otb-guard-chord".into())
-        .spawn(|| {
+        .spawn(move || {
             // SAFETY: installs a low-level hook on this thread, pumps its message loop and unhooks on exit.
             unsafe {
                 let Ok(hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(chord_hook_proc), None, 0) else {
                     tracing::warn!("emergency chord hook unavailable");
+                    let _ = installed.send(false);
                     return;
                 };
+                let _ = installed.send(true);
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                     DispatchMessageW(&msg);
                 }
                 let _ = UnhookWindowsHookEx(hook);
             }
-        })
-        .map(|_| ())
+        })?;
+    // Returns once the hook is in: the caller may then tell the app it is safe to change the shell.
+    match result.recv() {
+        Ok(true) => Ok(()),
+        _ => Err(std::io::Error::other("emergency chord hook not installed")),
+    }
+}
+
+/// The event the guard sets once its emergency chord is live (`<instance>.GuardReady`); the app waits for it before
+/// it shows anything.
+pub fn guard_ready_event_name(instance: &str) -> String {
+    format!("{instance}.GuardReady")
 }
 
 /// Legacy single-handle wait helper preserved for compatibility.

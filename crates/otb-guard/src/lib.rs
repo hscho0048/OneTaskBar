@@ -17,6 +17,6 @@ pub use rules::{
 };
 pub use win32_sys::{
     DEFAULT_INSTANCE, EmergencyChordDetector, GuardCliOptions, Win32GuardSystem, parse_guard_cli, query_process_info,
-    set_instance_name, valid_instance_name,
+    guard_ready_event_name, set_instance_name, valid_instance_name,
     spawn_emergency_chord_thread, wait_for_watched_process, watch_process_until_exit_or_crash,
 };

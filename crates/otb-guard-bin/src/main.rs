@@ -26,8 +26,10 @@ fn main() {
     let dump_dir = opts.dump_dir.clone();
 
     // Escape hatch must be live BEFORE the app starts hiding the taskbar.
-    if let Err(err) = spawn_emergency_chord_thread(opts.watched_pid, opts.watched_start_100ns) {
-        tracing::warn!(error = %err, "emergency chord thread not started");
+    match spawn_emergency_chord_thread(opts.watched_pid, opts.watched_start_100ns) {
+        Ok(()) => signal_ready(opts.instance.as_deref().unwrap_or(otb_guard::DEFAULT_INSTANCE)),
+        // Not ready: the app waiting for the event shows nothing.
+        Err(err) => tracing::warn!(error = %err, "emergency chord thread not started"),
     }
 
     // Wait on BOTH watched process termination AND pre-exit crash signal so MiniDumpWriteDump
@@ -54,5 +56,18 @@ fn main() {
     let mut sys = Win32GuardSystem;
     if let Err(err) = recover_leases(&store, &mut sys) {
         tracing::warn!(error = %err, "lease recovery failed");
+    }
+}
+
+/// Sets `<instance>.GuardReady` (made by the app before it started this guard), if it exists.
+fn signal_ready(instance: &str) {
+    use windows::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
+    let name = windows::core::HSTRING::from(otb_guard::guard_ready_event_name(instance));
+    // SAFETY: opens the app's event by name, sets it and closes the handle.
+    unsafe {
+        if let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, &name) {
+            let _ = SetEvent(event);
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+        }
     }
 }
