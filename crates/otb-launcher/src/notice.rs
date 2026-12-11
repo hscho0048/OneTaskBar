@@ -42,6 +42,13 @@ const GROUPS: i32 = 100;
 const HEADERS: i32 = 400;
 const ITEMS: i32 = 1000;
 const MORE: i32 = 100_000;
+const OUTPUT: i32 = 6;
+const SHUFFLE: i32 = 7;
+const PREVIOUS: i32 = 8;
+const PLAY: i32 = 9;
+const NEXT: i32 = 10;
+const SEEK: i32 = 11;
+const MEDIA_IDS: crate::media_card::MediaIds = crate::media_card::MediaIds { output: OUTPUT, shuffle: SHUFFLE, previous: PREVIOUS, play: PLAY, next: NEXT, seek: SEEK };
 
 /// What the notification centre asks of its owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,9 +59,13 @@ pub enum NoticeRequest {
     Calendar,
     /// A notification pressed: its app comes forward.
     Open(NotificationItem),
+    /// The media card's output key: the sound page.
+    Sound,
 }
 
 type FeedSub = Subscription<NotificationState, NotificationCommand, otb_winrt::notification_feed::NotificationWorkerDriver<otb_winrt::notification_feed::WinRtNotificationBackend>>;
+type MediaSub = Subscription<otb_winrt::media_session::MediaState, otb_winrt::media_session::MediaCommand, otb_winrt::media_session::MediaWorkerDriver<otb_winrt::media_session::WinRtMediaBackend>>;
+type AudioSub = Subscription<otb_system::audio::AudioState, otb_system::audio::AudioCommand, otb_system::audio::AudioWorkerDriver<otb_system::Win32AudioBackend>>;
 type DndSub = Subscription<otb_system::DndState, otb_system::DndCommand, otb_system::dnd::DndWorkerDriver<otb_system::QuietHoursDndBackend>>;
 
 /// The sources it watches while open.
@@ -62,6 +73,9 @@ type DndSub = Subscription<otb_system::DndState, otb_system::DndCommand, otb_sys
 pub struct NoticeServices {
     pub feed: Option<Arc<NotificationFeedService>>,
     pub dnd: Option<Arc<otb_system::DndService>>,
+    /// What plays (the card at the top of the list) and the output's name for it.
+    pub media: Option<Arc<otb_winrt::media_session::MediaSessionService>>,
+    pub audio: Option<Arc<otb_system::AudioService>>,
 }
 
 /// A card dragged sideways (`NotificationSwipe`): it leaves the list or springs back.
@@ -148,6 +162,12 @@ pub struct Notices {
     requests: Vec<NoticeRequest>,
     close: bool,
     next_second: Option<Instant>,
+    media_sub: Option<MediaSub>,
+    audio_sub: Option<AudioSub>,
+    media: otb_winrt::media_session::MediaState,
+    device: String,
+    card: crate::media_card::MediaCard,
+    wave_due: Option<Instant>,
 }
 
 impl Notices {
@@ -170,6 +190,12 @@ impl Notices {
             requests: Vec::new(),
             close: false,
             next_second: None,
+            media_sub: None,
+            audio_sub: None,
+            media: otb_winrt::media_session::MediaState::default(),
+            device: String::new(),
+            card: crate::media_card::MediaCard::new(MEDIA_IDS),
+            wave_due: None,
         }
     }
 
@@ -422,7 +448,10 @@ impl Notices {
         self.hits.clear();
         let list = if self.allowed() { groups(&self.state.items) } else { Vec::new() };
         let open = |s: &Self, key: &str, n: usize| n > 1 && s.expanded.contains(key);
-        let mut total = 0.0;
+        // The media card first while something plays: 130 high, radius 28, 12 above the cards.
+        let playing = self.media.active && !self.media.title.is_empty();
+        let media_space = if playing { 130.0 + 12.0 } else { 0.0 };
+        let mut total = media_space;
         for (i, (key, items)) in list.iter().enumerate() {
             total += if open(self, key, items.len()) { self.unfolded(p, i, items, 0.0, false)? } else { self.capsule(p, i, items, 0.0, false)? };
         }
@@ -430,6 +459,12 @@ impl Notices {
         self.scroll = self.scroll.clamp(0.0, (total - self.view.height()).max(0.0));
         let scroll = self.scroll;
         p.clipped(self.view, |p| {
+            if playing {
+                let media = self.media.clone();
+                let device = self.device.clone();
+                self.card.draw(p, Rect::from_ltrb(left, top - scroll, right, top - scroll + 130.0), 28.0, &media, &device)?;
+            }
+            let top = top + media_space;
             if list.is_empty() {
                 // "알림이 없습니다." or why there are none.
                 let message = otb_i18n::t(if self.allowed() { "알림이 없습니다." } else { "Windows 알림 연결" });
@@ -488,12 +523,18 @@ impl PanelContent for Notices {
             self.full.clear();
         }
         self.dnd_sub = self.services.dnd.as_ref().map(|s| s.subscribe_with_wake(Arc::clone(&wake)));
+        self.media_sub = self.services.media.as_ref().map(|s| s.subscribe_with_wake(Arc::clone(&wake)));
+        self.audio_sub = self.services.audio.as_ref().map(|s| s.subscribe_with_wake(Arc::clone(&wake)));
+        self.card.reset();
         self.poll();
         (self.scroll, self.swipe, self.close) = (0.0, Swipe::default(), false);
         self.next_second = Some(next_second());
     }
 
     fn left(&mut self) {
+        self.media_sub = None;
+        self.audio_sub = None;
+        self.wave_due = None;
         self.feed = None;
         self.dnd_sub = None;
         self.next_second = None;
@@ -512,6 +553,17 @@ impl PanelContent for Notices {
             changed |= s != self.dnd;
             self.dnd = s;
         }
+        if let Some(s) = self.media_sub.as_ref().and_then(|s| s.receiver().try_iter().last()) {
+            changed |= s != self.media;
+            self.media = s;
+        }
+        if let Some(s) = self.audio_sub.as_ref().and_then(|s| s.receiver().try_iter().last()) {
+            changed |= s.device_name != self.device;
+            self.device = s.device_name;
+        }
+        if changed {
+            self.wave_due = self.card.next_frame(&self.media, true);
+        }
         changed
     }
 
@@ -527,11 +579,15 @@ impl PanelContent for Notices {
     }
 
     fn due(&self) -> Option<Instant> {
-        self.next_second
+        [self.next_second, self.wave_due].into_iter().flatten().min()
     }
 
+    /// The clock's seconds and the media card's wave.
     fn time_changed(&mut self) -> bool {
-        self.next_second = self.next_second.map(|_| next_second());
+        if self.next_second.is_some_and(|at| Instant::now() >= at) {
+            self.next_second = Some(next_second());
+        }
+        self.wave_due = self.card.next_frame(&self.media, self.next_second.is_some());
         true
     }
 
@@ -604,6 +660,14 @@ impl PanelContent for Notices {
     }
 
     fn pointer(&mut self, message: u32, at: Point) -> bool {
+        if let Some(action) = self.card.pointer(message, at, &self.media) {
+            if let Some(crate::media_card::MediaAction::Command(command)) = action
+                && let Some(media) = &self.services.media
+            {
+                media.send(command);
+            }
+            return true;
+        }
         if self.swipe.settling {
             return false;
         }
@@ -714,6 +778,17 @@ impl PanelContent for Notices {
                 } else {
                     self.requests.push(NoticeRequest::Open(self.state.items[items[0]].clone()));
                     self.close = true;
+                }
+            }
+            OUTPUT => {
+                self.requests.push(NoticeRequest::Sound);
+                self.close = true;
+            }
+            SHUFFLE | PREVIOUS | PLAY | NEXT => {
+                if let Some(crate::media_card::MediaAction::Command(command)) = self.card.pressed(id, &self.media)
+                    && let Some(media) = &self.services.media
+                {
+                    media.send(command);
                 }
             }
             CLOCK => self.requests.push(NoticeRequest::Calendar),

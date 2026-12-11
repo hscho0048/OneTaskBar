@@ -648,6 +648,11 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             for request in panel.content.take_requests() {
                 match request {
                     otb_launcher::NoticeRequest::Quick => intents.push(PanelIntent::Quick),
+                    // ponytail: the sound page comes with the detail pages; Windows' own opens meanwhile.
+                    otb_launcher::NoticeRequest::Sound => {
+                        // SAFETY: opens the settings page with the shell.
+                        unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, windows::core::w!("open"), windows::core::w!("ms-settings:sound"), None, None, windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL) };
+                    }
                     otb_launcher::NoticeRequest::Calendar => intents.push(PanelIntent::Calendar(panel.hwnd().0 as isize)),
                     // The sender comes forward. ponytail: the toast's own launch arguments come with activation.
                     otb_launcher::NoticeRequest::Open(item) => {
@@ -687,7 +692,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                 PanelIntent::Notices => {
                     if notice_panel.is_none() {
                         let feed = notices.clone().unwrap_or_else(|| Arc::new(otb_winrt::notification_feed::NotificationFeedService::new_winrt()));
-                        let services = otb_launcher::NoticeServices { feed: Some(feed), dnd: quick_services.dnd.clone() };
+                        let services = otb_launcher::NoticeServices { feed: Some(feed), dnd: quick_services.dnd.clone(), media: quick_services.media.clone(), audio: quick_services.audio.clone() };
                         notice_panel = otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} notifications", otb_launcher::notice::RADIUS, otb_launcher::PanelStyle::Rise, otb_launcher::Notices::new(services))
                             .inspect_err(|e| tracing::warn!(%e, "notification centre"))
                             .ok();

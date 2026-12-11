@@ -419,6 +419,11 @@ pub fn run(args: &[String]) -> i32 {
                     eprintln!("quick settings failed: {e}");
                 }
                 println!("quick settings open: {}", panel.visible());
+                // `--quick-media`: the sample track (the 4 x 2 player shows the media card).
+                if args.iter().any(|a| a == "--quick-media") {
+                    panel.content.probe_media();
+                    panel.repaint();
+                }
                 // `--quick-edit N`: edit mode (1), the group's contents (2), the list of hidden items (3).
                 if let Some(stage) = args.iter().position(|a| a == "--quick-edit").and_then(|i| args.get(i + 1)).and_then(|n| n.parse().ok()) {
                     panel.content.probe_edit(stage);

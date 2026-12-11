@@ -53,6 +53,12 @@ const EXPAND: i32 = 8;
 const MEDIA_ART: i32 = 9;
 const MEDIA_PLAY: i32 = 10;
 const MEDIA_OUTPUT: i32 = 11;
+const MEDIA_SHUFFLE: i32 = 12;
+const MEDIA_PREVIOUS: i32 = 13;
+const MEDIA_NEXT: i32 = 14;
+const MEDIA_SEEK: i32 = 15;
+const MEDIA_IDS: crate::media_card::MediaIds =
+    crate::media_card::MediaIds { output: MEDIA_OUTPUT, shuffle: MEDIA_SHUFFLE, previous: MEDIA_PREVIOUS, play: MEDIA_PLAY, next: MEDIA_NEXT, seek: MEDIA_SEEK };
 const TILES: i32 = 100;
 const CIRCLES: i32 = 200;
 const TOGGLES: i32 = 300;
@@ -188,6 +194,10 @@ pub struct Quick {
     pick_scroll: f32,
     pick_box: Rect,
     next_second: Option<Instant>,
+    /// The 4 x 2 player (the shared media card) and when its wave wants the next frame.
+    card: crate::media_card::MediaCard,
+    wave_due: Option<Instant>,
+    probe_media: bool,
 }
 
 impl Quick {
@@ -236,6 +246,9 @@ impl Quick {
             pick_scroll: 0.0,
             pick_box: Rect::from_ltrb(0.0, 0.0, 0.0, 0.0),
             next_second: None,
+            card: crate::media_card::MediaCard::new(MEDIA_IDS),
+            wave_due: None,
+            probe_media: false,
         }
     }
 
@@ -247,6 +260,13 @@ impl Quick {
             self.set_contents(true);
         }
         self.picking = stage == 3;
+    }
+
+    /// Previews: a sample track in place of the system's session until the panel goes.
+    pub fn probe_media(&mut self) {
+        self.media = crate::media_card::sample();
+        self.probe_media = true;
+        self.wave_due = self.card.next_frame(&self.media, true);
     }
 
     /// Do-not-disturb as last read (available, on).
@@ -551,6 +571,11 @@ impl Quick {
         p.fill(rect, corner, flat_card(p.look))?;
         match slot.key.as_str() {
             "toggles" => self.draw_toggles(p, slot, rect),
+            // While something plays and the widget is two rows: the media card.
+            "media" if self.media.active && rect.height() > 90.0 => {
+                let device = self.audio.device_name.clone();
+                self.card.draw(p, rect, corner, &self.media, &device)
+            }
             "media" => self.draw_media(p, rect),
             _ => self.draw_tile(p, slot, index, rect),
         }
@@ -758,11 +783,15 @@ impl PanelContent for Quick {
         self.subs.media = self.services.media.as_ref().map(|s| s.subscribe_with_wake(Arc::clone(&wake)));
         self.subs.dnd = self.services.dnd.as_ref().map(|s| s.subscribe_with_wake(Arc::clone(&wake)));
         self.subs.radios = self.services.radios.as_ref().map(|s| s.subscribe_with_wake(Arc::clone(&wake)));
+        self.card.reset();
         self.poll();
         self.next_second = Some(next_second());
+        self.wave_due = self.card.next_frame(&self.media, true);
     }
 
     fn left(&mut self) {
+        self.wave_due = None;
+        self.card.reset();
         self.end_drag(true);
         self.picking = false;
         self.subs = Subs::default();
@@ -797,9 +826,14 @@ impl PanelContent for Quick {
             changed |= s != self.dnd;
             self.dnd = s;
         }
-        if let Some(s) = self.subs.media.as_ref().and_then(|s| s.receiver().try_iter().last()) {
+        if let Some(s) = self.subs.media.as_ref().and_then(|s| s.receiver().try_iter().last())
+            && !self.probe_media
+        {
             changed |= s != self.media;
             self.media = s;
+        }
+        if changed {
+            self.wave_due = self.card.next_frame(&self.media, true);
         }
         changed
     }
@@ -818,12 +852,16 @@ impl PanelContent for Quick {
     }
 
     fn due(&self) -> Option<Instant> {
-        self.next_second
+        [self.next_second, self.wave_due].into_iter().flatten().min()
     }
 
-    /// The clock's seconds.
+    /// The clock's seconds and the media card's wave.
     fn time_changed(&mut self) -> bool {
-        self.next_second = self.next_second.map(|_| next_second());
+        let now = Instant::now();
+        if self.next_second.is_some_and(|at| now >= at) {
+            self.next_second = Some(next_second());
+        }
+        self.wave_due = self.card.next_frame(&self.media, self.next_second.is_some());
         true
     }
 
@@ -843,6 +881,16 @@ impl PanelContent for Quick {
     }
 
     fn pointer(&mut self, message: u32, at: Point) -> bool {
+        if !self.editing
+            && let Some(action) = self.card.pointer(message, at, &self.media)
+        {
+            if let Some(crate::media_card::MediaAction::Command(command)) = action
+                && let Some(media) = &self.services.media
+            {
+                media.send(command);
+            }
+            return true;
+        }
         if (self.editing || self.picking) && self.edit_pointer(message, at) {
             return true;
         }
@@ -954,6 +1002,13 @@ impl PanelContent for Quick {
             BATTERY => {
                 open("ms-settings:batterysaver");
                 self.close = true;
+            }
+            MEDIA_SHUFFLE | MEDIA_PREVIOUS | MEDIA_NEXT => {
+                if let Some(crate::media_card::MediaAction::Command(command)) = self.card.pressed(id, &self.media)
+                    && let Some(media) = &self.services.media
+                {
+                    media.send(command);
+                }
             }
             MEDIA_PLAY => {
                 if let Some(media) = &self.services.media {
