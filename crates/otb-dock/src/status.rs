@@ -324,7 +324,11 @@ fn draw_side_status(dc: &mut DrawCtx<'_>, write: &IDWriteFactory, layout: &DockL
 /// The side clock's text from the bottom clock's ("tt h:mm[:ss]", "yyyy-MM-dd"): "tt\nh:mm[:ss]" and "MM-dd"
 /// (`DockSides.cpp:181-183`).
 pub fn side_clock_text(mode: ClockMode, time: &str, date: &str) -> String {
-    let time = time.replacen(' ', "\n", 1);
+    // No AM/PM marker in the locale (" 14:08"): no empty first line.
+    let time = match time.split_once(' ') {
+        Some((marker, clock)) if !marker.trim().is_empty() => format!("{marker}\n{clock}"),
+        _ => time.trim().to_owned(),
+    };
     let date = date.get(date.len().saturating_sub(5)..).unwrap_or(date);
     match mode {
         ClockMode::TimeOnly => time,
@@ -406,5 +410,7 @@ mod tests {
         assert_eq!(side_clock_text(ClockMode::Both, "오후 3:07", "2026-12-11"), "오후\n3:07\n12-11");
         assert_eq!(side_clock_text(ClockMode::TimeOnly, "PM 3:07:09", "2026-12-11"), "PM\n3:07:09");
         assert_eq!(side_clock_text(ClockMode::DateOnly, "PM 3:07", "2026-12-11"), "12-11");
+        assert_eq!(side_clock_text(ClockMode::Both, " 14:08", "2026-12-11"), "14:08\n12-11", "no AM/PM marker");
+        assert_eq!(side_clock_text(ClockMode::TimeOnly, " 14:08:09", "2026-12-11"), "14:08:09");
     }
 }

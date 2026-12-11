@@ -128,7 +128,7 @@ fn inputs_from(settings: &DockSettings, screen_width: f32) -> DockInputs {
     let (battery, _) = otb_widgets::battery_pill::system_battery_level();
     DockInputs {
         screen_width,
-        edge: otb_dock::layout::Edge::Bottom,
+        edge: settings.edge,
         edge_gap: settings.edge_gap,
         start_gap: settings.start_gap,
         search_button: settings.search_button,
@@ -168,8 +168,16 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
         let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
         (monitor, info, x as f32 / 96.0)
     };
-    let metrics = DockMetrics { monitor: info.rcMonitor, work: info.rcWork, replace: replace.is_some(), edge: otb_dock::layout::Edge::Bottom, spacing: settings.spacing };
-    let inputs = inputs_from(&settings, (info.rcMonitor.right - info.rcMonitor.left) as f32 / scale);
+    let metrics = DockMetrics { monitor: info.rcMonitor, work: info.rcWork, replace: replace.is_some(), edge: settings.edge, spacing: settings.spacing };
+    // Length along the dock: the monitor's width, or for a side dock its height (the work area's unless replacing).
+    let along = if !settings.edge.vertical() {
+        info.rcMonitor.right - info.rcMonitor.left
+    } else if replace.is_some() {
+        info.rcMonitor.bottom - info.rcMonitor.top
+    } else {
+        info.rcWork.bottom - info.rcWork.top
+    };
+    let inputs = inputs_from(&settings, along as f32 / scale);
     let motion = MotionStyle { hover_grow: settings.hover_grow, ..MotionStyle::default() };
 
     let control = control::ControlWindow::create(&control_class_name())?;
@@ -199,7 +207,13 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     dock.set_pins(loaded.pins.clone(), &loaded.order);
     dock.show(&mut comp, &device)?;
     // The dock first, then the hold: a dock that failed to show never leaves the screen with no taskbar at all.
-    let mut takeover = replace.map(|lease| otb_dock::takeover::Takeover::new(lease, settings.replace_live_tray));
+    // A side dock keeps Windows' auto-hide even with DockReplaceLiveTray: held off, the hidden bottom taskbar would
+    // keep an empty band under the windows (the tray is reached through Reveal instead).
+    let live_tray = settings.replace_live_tray && !settings.edge.vertical();
+    if settings.replace_live_tray && !live_tray {
+        tracing::info!("side dock: DockReplaceLiveTray ignored, auto-hide kept");
+    }
+    let mut takeover = replace.map(|lease| otb_dock::takeover::Takeover::new(lease, live_tray));
     if let Some(hold) = &mut takeover
         && !hold.take()
     {
@@ -209,7 +223,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     let user_auto_hide = |hold: &Option<otb_dock::takeover::Takeover>| hold.as_ref().map_or_else(otb_dock::takeover::windows_auto_hide, |h| h.user_auto_hide());
     dock.set_auto_hide(&comp, user_auto_hide(&takeover));
     // Replace mode keeping Windows' auto-hide: the taskbar is down, so a tray click reveals it first.
-    let tray_needs_reveal = |hold: &Option<otb_dock::takeover::Takeover>| hold.is_some() && !settings.replace_live_tray && otb_dock::takeover::windows_auto_hide();
+    let tray_needs_reveal = |hold: &Option<otb_dock::takeover::Takeover>| hold.is_some() && !live_tray && otb_dock::takeover::windows_auto_hide();
     dock.set_tray_reveal(tray_needs_reveal(&takeover));
     // A tray click waiting for the revealed taskbar's buttons: (key, context menu, scans before, since).
     let mut tray_pending: Option<(String, bool, u32, std::time::Instant)> = None;

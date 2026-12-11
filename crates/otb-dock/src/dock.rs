@@ -428,10 +428,11 @@ impl Dock {
         let mapped = unsafe { GetCursorPos(&mut cursor).is_ok() && ScreenToClient(self.hwnd(Piece::Apps), &mut cursor).as_bool() };
         if redrag {
             if mapped {
-                self.drag_move(cursor.x as f32 / scale, cursor.y as f32 / scale);
+                let (along, across) = self.along(cursor.x, cursor.y, scale);
+                self.drag_move(along, across);
             }
         } else {
-            let hit = if mapped && inside(self.hwnd(Piece::Apps), cursor.x, cursor.y) { self.layout.hit_item(cursor.x as f32 / scale) } else { ItemHit::None };
+            let hit = if mapped && inside(self.hwnd(Piece::Apps), cursor.x, cursor.y) { self.layout.hit_item(self.along(cursor.x, cursor.y, scale).0) } else { ItemHit::None };
             if let Some(action) = self.motion.apps_move(hit, &self.items) {
                 self.outbox.push(action);
             }
@@ -781,10 +782,17 @@ impl Dock {
         self.animating()
     }
 
+    /// A client pixel point as DIPs (along, across) the row: on a vertical dock the row runs down and across is
+    /// mirrored, as it is painted (`Dock::Along`, `DropAt`).
+    fn along(&self, x: i32, y: i32, scale: f32) -> (f32, f32) {
+        let (x, y) = (x as f32 / scale, y as f32 / scale);
+        if self.layout.vertical { (y, crate::layout::HEIGHT - x) } else { (x, y) }
+    }
+
     fn pointer(&mut self, piece: Piece, message: u32, x: i32, y: i32) {
         let window = self.hwnd(piece);
         let scale = self.surfaces.surface(piece).scale();
-        let dip = x as f32 / scale;
+        let dip = self.along(x, y, scale).0;
         if piece == Piece::Status {
             if message == PINNED_TRAY_CHANGED {
                 let before = self.tray.count();
@@ -796,7 +804,7 @@ impl Dock {
                 }
                 return;
             }
-            match self.tray.pointer(message, dip, y as f32 / scale) {
+            match self.tray.pointer(message, x as f32 / scale, y as f32 / scale) {
                 TrayPointer::Pass => {}
                 TrayPointer::Repaint => self.dirty[2] = true,
                 TrayPointer::Taken => {
@@ -927,10 +935,11 @@ impl Dock {
 
     /// The drag's part of an apps-pill message (`DragStart`/`DragMove`/`DragEnd`); true when it took the message.
     fn drag_pointer(&mut self, message: u32, x: i32, y: i32, scale: f32) -> bool {
+        let (along, across) = self.along(x, y, scale);
         if self.drag.is_some() {
             match message {
-                WM_MOUSEMOVE => self.drag_move(x as f32 / scale, y as f32 / scale),
-                WM_LBUTTONUP => self.drag_end(Some((x as f32 / scale, y as f32 / scale))),
+                WM_MOUSEMOVE => self.drag_move(along, across),
+                WM_LBUTTONUP => self.drag_end(Some((along, across))),
                 WM_CAPTURECHANGED | WM_CANCELMODE | WM_HOTKEY => self.drag_end(None),
                 _ => return false,
             }
@@ -954,7 +963,7 @@ impl Dock {
         self.drag = Some(Drag { key, drop: DockDrop::default(), pinned, ghost_shown: false });
         // SAFETY: Esc cancels the drag; unregistered when it ends.
         let _ = unsafe { RegisterHotKey(Some(self.hwnd(Piece::Apps)), ESCAPE_HOTKEY, MOD_NOREPEAT, u32::from(VK_ESCAPE.0)) };
-        self.drag_move(x as f32 / scale, y as f32 / scale);
+        self.drag_move(along, across);
         true
     }
 

@@ -104,7 +104,10 @@ impl DockSurfaces {
                 let x = metrics.monitor.right - gap - cross;
                 if metrics.replace { x } else { x.min(metrics.work.right - gap - cross) }
             };
-            let py = |dip: f32| metrics.monitor.top + size(dip);
+            // Along the height from the work area's top unless replacing: a shown taskbar stays clear (C++ uses the
+            // monitor; plan §9.1).
+            let base = if metrics.replace { metrics.monitor.top } else { metrics.work.top };
+            let py = |dip: f32| base + size(dip);
             return [
                 (Piece::Start, rect(x + size(2.0), py(layout.start_x), size(START_SIZE), size(START_SIZE))),
                 (Piece::Apps, rect(x, py(layout.apps_x), cross, size(layout.apps_width))),
@@ -376,6 +379,8 @@ mod tests {
         assert_eq!((left[1].1.left, left[1].1.right - left[1].1.left), (160 + 12, 44));
         assert_eq!((left[1].1.top, left[1].1.bottom - left[1].1.top), (side.apps_x.round() as i32, side.apps_width.round() as i32));
         assert_eq!((left[0].1.left, left[2].1.top), (160 + 14, side.status_x.round() as i32));
+        let below = DockSurfaces::boxes(&side, &DockMetrics { edge: Edge::Left, work: RECT { top: 40, ..work_left }, ..m }, 1.0);
+        assert_eq!(below[1].1.top, 40 + side.apps_x.round() as i32, "down from the work area's top");
         let right = DockSurfaces::boxes(&side, &DockMetrics { edge: Edge::Right, replace: true, ..m }, 2.0);
         assert_eq!((right[1].1.right, right[1].1.right - right[1].1.left), (1540 - 24, 88));
     }

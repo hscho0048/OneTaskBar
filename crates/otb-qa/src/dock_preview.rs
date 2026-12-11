@@ -97,7 +97,7 @@ pub fn run(args: &[String]) -> i32 {
         (monitor, info, x as f32 / 96.0)
     };
     let inputs = DockInputs {
-        screen_width: if edge.vertical() { (info.rcMonitor.bottom - info.rcMonitor.top) as f32 } else { (info.rcMonitor.right - info.rcMonitor.left) as f32 } / scale,
+        screen_width: if edge.vertical() { (info.rcWork.bottom - info.rcWork.top) as f32 } else { (info.rcMonitor.right - info.rcMonitor.left) as f32 } / scale,
         edge,
         edge_gap: 12.0,
         start_gap: 12.0,

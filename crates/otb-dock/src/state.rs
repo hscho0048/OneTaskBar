@@ -168,6 +168,8 @@ pub struct DockSettings {
     /// stays reserved). Off (the default): auto-hide stays, windows get the whole screen while the dock is away, and
     /// the tray shows what was last read (`DockReplaceLiveTray`, new in the Rust port).
     pub replace_live_tray: bool,
+    /// The edge the dock sits on (`DockEdge`, clamped; Dex keeps it at the bottom without changing the saved value).
+    pub edge: crate::layout::Edge,
 }
 
 impl Default for DockSettings {
@@ -214,6 +216,10 @@ impl DockSettings {
             desktop_strip: flag("ShowDesktopButton", false),
             extras,
             replace_live_tray: flag("DockReplaceLiveTray", false),
+            edge: crate::layout::Edge::from_setting(
+                serde_json::from_value::<otb_core::Settings>(if settings.is_object() { settings.clone() } else { serde_json::json!({}) })
+                    .map_or(3, |s| s.effective_dock_edge(true)),
+            ),
         }
     }
 }
@@ -284,5 +290,9 @@ mod tests {
         assert_eq!(DockSettings::default().spacing, 12.0);
         assert!(!s.replace_live_tray, "screen space by default");
         assert!(DockSettings::from_json(&json!({"DockReplaceLiveTray": true})).replace_live_tray);
+        use crate::layout::Edge;
+        assert_eq!(s.edge, Edge::Bottom);
+        assert_eq!(DockSettings::from_json(&json!({"DockEdge": 0})).edge, Edge::Left);
+        assert_eq!(DockSettings::from_json(&json!({"DockEdge": 2, "UIVersion": 100, "DexDesktop": true})).edge, Edge::Bottom, "Dex");
     }
 }

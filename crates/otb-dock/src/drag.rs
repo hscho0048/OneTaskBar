@@ -21,10 +21,17 @@ pub struct DockDrop {
     pub pinned: bool,
 }
 
-/// The drop at `(x, y)` DIPs on the apps window (`DropAt`): the nearest slot centre as the row stands now, and which
-/// half of it.
-pub fn drop_at(layout: &DockLayout, items: &[DockItem], x: f32, y: f32) -> DockDrop {
-    if !(-12.0..=layout.apps_width + 12.0).contains(&x) || !(-12.0..=HEIGHT + 18.0).contains(&y) {
+/// The C# margins around the apps canvas that still count as over it: along the row, before and after it, and
+/// across it (12 on the outer side, 18 beyond the edge side).
+const ALONG_MARGIN: f32 = 12.0;
+const ACROSS_BEFORE: f32 = 12.0;
+const ACROSS_AFTER: f32 = 18.0;
+
+/// The drop at `along`/`across` DIPs on the apps window (`DropAt`; a vertical dock's caller maps its axes): the
+/// nearest slot centre as the row stands now, and which half of it.
+pub fn drop_at(layout: &DockLayout, items: &[DockItem], along: f32, across: f32) -> DockDrop {
+    let x = along;
+    if !(-ALONG_MARGIN..=layout.apps_width + ALONG_MARGIN).contains(&x) || !(-ACROSS_BEFORE..=HEIGHT + ACROSS_AFTER).contains(&across) {
         return DockDrop::default();
     }
     let mut drop = DockDrop { inside: true, ..Default::default() };
