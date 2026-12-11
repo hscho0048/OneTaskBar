@@ -2,6 +2,8 @@
 //! with a title, not this process's, not cloaked (on this virtual desktop), with their app id, program and process
 //! start time. A UWP window counts as the app inside its ApplicationFrameHost frame.
 
+use std::collections::HashMap;
+
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND, LPARAM, PROPERTYKEY};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
@@ -147,11 +149,26 @@ fn app_process_of(window: HWND) -> u32 {
     }
 }
 
+/// What each listed window's process was found to be (app id, program, start time), by window handle: a refresh then
+/// costs only the enumeration and cheap per-window reads; windows no longer listed are dropped.
+#[derive(Debug, Default)]
+pub struct AppWindowCache {
+    known: HashMap<usize, (String, String, u64)>,
+    /// Windows read in full (for measurements).
+    pub reads: u64,
+}
+
 /// The taskbar's windows, in Z order (`ListAppWindows`).
 pub fn list_app_windows(all_desktops: bool) -> Vec<AppWindow> {
-    struct State {
+    list_app_windows_cached(all_desktops, &mut AppWindowCache::default())
+}
+
+/// [`list_app_windows`] reusing what `cache` knows about windows already seen.
+pub fn list_app_windows_cached(all_desktops: bool, cache: &mut AppWindowCache) -> Vec<AppWindow> {
+    struct State<'a> {
         windows: Vec<AppWindow>,
         all: bool,
+        cache: &'a mut AppWindowCache,
     }
     unsafe extern "system" fn each(window: HWND, data: LPARAM) -> BOOL {
         // SAFETY: `data` is the `State` on `list_app_windows`' stack for the length of the enumeration.
@@ -162,19 +179,30 @@ pub fn list_app_windows(all_desktops: bool) -> Vec<AppWindow> {
         let mut title = vec![0u16; facts(window).title_len.max(0) as usize + 1];
         // SAFETY: the buffer holds the reported length plus the terminator.
         let n = unsafe { GetWindowTextW(window, &mut title) }.max(0) as usize;
-        let process = app_process_of(window);
-        let (executable, started, process_app_id) = process_facts(process);
-        let mut app_id = app_id_of(window);
-        if app_id.is_empty() {
-            app_id = process_app_id;
-        }
-        state.windows.push(AppWindow { handle: window.0 as usize, title: String::from_utf16_lossy(&title[..n]), app_id, executable, started });
+        let handle = window.0 as usize;
+        let (app_id, executable, started) = match state.cache.known.get(&handle) {
+            Some(known) => known.clone(),
+            None => {
+                state.cache.reads += 1;
+                let process = app_process_of(window);
+                let (executable, started, process_app_id) = process_facts(process);
+                let mut app_id = app_id_of(window);
+                if app_id.is_empty() {
+                    app_id = process_app_id;
+                }
+                state.cache.known.insert(handle, (app_id.clone(), executable.clone(), started));
+                (app_id, executable, started)
+            }
+        };
+        state.windows.push(AppWindow { handle, title: String::from_utf16_lossy(&title[..n]), app_id, executable, started });
         BOOL(1)
     }
-    let mut state = State { windows: Vec::new(), all: all_desktops };
+    let mut state = State { windows: Vec::new(), all: all_desktops, cache };
     // SAFETY: synchronous enumeration over a stack value.
     let _ = unsafe { EnumWindows(Some(each), LPARAM((&raw mut state) as isize)) };
-    state.windows
+    let State { windows, cache, .. } = state;
+    cache.known.retain(|handle, _| windows.iter().any(|w| w.handle == *handle));
+    windows
 }
 
 #[cfg(test)]
@@ -214,5 +242,12 @@ mod tests {
             assert_ne!(process, own);
         }
         println!("{} windows; first: {:?}", windows.len(), windows.first().map(|w| (&w.executable, &w.app_id)));
+        // A second read through the cache reads no window in full.
+        let mut cache = AppWindowCache::default();
+        let first = list_app_windows_cached(false, &mut cache);
+        let full = cache.reads;
+        let again = list_app_windows_cached(false, &mut cache);
+        assert_eq!(cache.reads, full, "cached");
+        assert_eq!(first.len(), again.len());
     }
 }

@@ -32,7 +32,7 @@ use crate::actions::{click_item, launch_file};
 use crate::input::{DockAction, DockMotion, MotionStyle};
 use crate::layout::{DockInputs, DockLayout, ItemHit, StatusHit};
 use crate::paint::{DockScene, DragView, StartGlyph};
-use crate::app_windows::list_app_windows;
+use crate::app_windows::{AppWindowCache, list_app_windows_cached};
 use crate::state::{DockItem, Pin, merge_items};
 use crate::drag::{DockDrop, DockReorder, arranged, drop_at, pinned_count, reorder, slide_targets};
 use crate::feeds::{DockServices, Feeds};
@@ -167,6 +167,7 @@ pub struct Dock {
     /// A shell notice arrived: read the windows on the next frame (several notices, one read).
     windows_dirty: bool,
     shell_hook: u32,
+    window_cache: AppWindowCache,
 }
 
 /// A drag in progress: the app, where it would land and the previewed row's pinned count.
@@ -230,6 +231,7 @@ impl Dock {
             runtime_order: Vec::new(),
             windows_dirty: false,
             shell_hook,
+            window_cache: AppWindowCache::default(),
         })
     }
 
@@ -479,7 +481,7 @@ impl Dock {
     pub fn refresh_windows(&mut self, comp: &mut WinComp, device: &GraphicsDevice) -> WinResult<()> {
         self.windows_dirty = false;
         let Some(pins) = &self.pins else { return Ok(()) };
-        let windows = list_app_windows(false);
+        let windows = list_app_windows_cached(false, &mut self.window_cache);
         let ranks = &self.ranks;
         let rank = |key: &str| ranks.get(&key.to_lowercase()).copied().unwrap_or(i32::MAX);
         let row = merge_items(pins, &windows, &rank, &mut self.runtime_order);
@@ -617,7 +619,11 @@ impl Dock {
             }
         }
         if message == self.shell_hook && self.shell_hook != 0 {
-            self.windows_dirty = true;
+            // A title change alone (`HSHELL_REDRAW`) changes nothing the row shows; the rest re-read the windows.
+            const HSHELL_REDRAW: i32 = 6;
+            if x != HSHELL_REDRAW {
+                self.windows_dirty = true;
+            }
             return;
         }
         if piece == Piece::Apps && self.drag_pointer(message, x, y, scale) {
@@ -848,13 +854,16 @@ mod tests {
         assert!(dock.windows_dirty);
         dock.refresh_windows(&mut comp, &device).expect("refresh");
         // The pin first; every taskbar window lands in some running item (an app's windows share one).
-        let live = list_app_windows(false);
+        let live = crate::app_windows::list_app_windows(false);
         let held: usize = dock.items.iter().map(|i| i.windows.len()).sum();
         assert_eq!(held, live.len());
         assert!(dock.items.len() > usize::from(!live.is_empty()));
         assert!(dock.items[0].pinned && dock.items[1..].iter().all(|i| !i.pinned && !i.windows.is_empty()));
-        // A shell notice only marks the row for the next frame's read.
+        // A title change alone is ignored; other shell notices only mark the row for the next frame's read.
         assert!(!dock.windows_dirty);
+        dock.inject(Piece::Apps, dock.shell_hook, 6, 0);
+        dock.frame(&mut comp, &device);
+        assert!(!dock.windows_dirty, "HSHELL_REDRAW reads nothing");
         dock.inject(Piece::Apps, dock.shell_hook, 1, 0);
         dock.frame(&mut comp, &device);
         assert!(dock.windows_dirty, "hidden dock: read when it shows");
