@@ -613,12 +613,13 @@ mod diagnosis {
     #[test]
     #[ignore = "reads the live Explorer taskbar for 20 s"]
     fn watch_live_tray() {
+        let _com = otb_winrt::ComApartment::mta();
         let source = PinnedTraySource::start();
         source.set_host_visible(true);
         for second in 1..=20 {
             std::thread::sleep(std::time::Duration::from_secs(1));
             let counts = source.counts();
-            println!("{second:>2}s: icons={} scans={} captures={}", source.items().len(), counts.scans, counts.captures);
+            println!("{second:>2}s: icons={} scans={} captures={} | {}", source.items().len(), counts.scans, counts.captures, diagnose_once(false));
         }
     }
 
@@ -628,6 +629,11 @@ mod diagnosis {
     #[ignore = "reads the live Explorer taskbar"]
     fn diagnose_live_tray() {
         let _com = otb_winrt::ComApartment::mta();
+        println!("{}", diagnose_once(true));
+    }
+
+    /// One read of the live taskbar with the filter's verdicts; `verbose` lists each pinned tray candidate.
+    fn diagnose_once(verbose: bool) -> String {
         // SAFETY: read-only UIA and window queries on live handles.
         unsafe {
             let window = FindWindowW(w!("Shell_TrayWnd"), None).expect("taskbar window");
@@ -645,7 +651,9 @@ mod diagnosis {
                 GetWindowRect(h, &mut r).ok().map(|()| r)
             });
             let visible = windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(window).as_bool();
-            println!("taskbar rect={root_box:?} visible={visible} root_offscreen={root_offscreen} classic={classic:?}");
+            if verbose {
+                println!("taskbar rect={root_box:?} visible={visible} root_offscreen={root_offscreen} classic={classic:?}");
+            }
             let count = all.Length().unwrap_or(0);
             let (mut peers, mut not_peer, mut offscreen, mut outside, mut kept) = (0, 0, 0, 0, 0);
             for i in 0..count {
@@ -670,9 +678,11 @@ mod diagnosis {
                     kept += 1;
                     "kept"
                 };
-                println!("  peer class={class} offscreen={away} bounds={bounds:?} -> {reason}");
+                if verbose {
+                    println!("  peer class={class} offscreen={away} bounds={bounds:?} -> {reason}");
+                }
             }
-            println!("buttons={count} not_peer={not_peer} peers={peers} offscreen={offscreen} outside_root={outside} kept={kept}");
+            format!("root_offscreen={root_offscreen} buttons={count} not_peer={not_peer} peers={peers} offscreen={offscreen} outside_root={outside} kept={kept}")
         }
     }
 }
