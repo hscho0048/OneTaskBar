@@ -19,3 +19,6 @@ otb-shell = { path = "../otb-shell" }
 otb-gfx = { path = "../otb-gfx" }
 otb-theme = { path = "../otb-theme" }
 otb-widgets = { path = "../otb-widgets" }
+windows.workspace = true
+windows-core.workspace = true
+tracing.workspace = true

@@ -84,6 +84,12 @@ impl DeviceGeneration {
     pub fn raw(self) -> u64 {
         self.0
     }
+
+    /// A generation of its own for a render target outside the device (a desktop widget's DC target), so caches
+    /// keyed by generation never hand its resources to another target.
+    pub fn fresh() -> Self {
+        Self(NEXT_GENERATION.fetch_add(1, Ordering::Relaxed))
+    }
 }
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
