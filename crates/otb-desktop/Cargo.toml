@@ -21,4 +21,5 @@ otb-theme = { path = "../otb-theme" }
 otb-widgets = { path = "../otb-widgets" }
 windows.workspace = true
 windows-core.workspace = true
+windows-numerics.workspace = true
 tracing.workspace = true
