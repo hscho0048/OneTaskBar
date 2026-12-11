@@ -17,3 +17,9 @@ otb-shell = { path = "../otb-shell" }
 otb-gfx = { path = "../otb-gfx" }
 otb-theme = { path = "../otb-theme" }
 otb-widgets = { path = "../otb-widgets" }
+otb-launcher = { path = "../otb-launcher" }
+otb-desktop = { path = "../otb-desktop" }
+serde_json.workspace = true
+windows.workspace = true
+windows-core.workspace = true
+tracing.workspace = true

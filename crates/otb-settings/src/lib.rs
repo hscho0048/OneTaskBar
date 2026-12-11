@@ -1,3 +1,7 @@
-//! SettingsWindow, 13 declarative page modules, Art preview, IconStudio
+//! The settings window (`native/src/settings`): the C# WelcomeWindow's pages as declarative blocks, their drawing, the
+//! window, and IconStudio.
 
-pub const CRATE_NAME: &str = "otb-settings";
+pub mod model;
+pub mod dialogs;
+pub mod pages_a;
+pub mod pages_b;
