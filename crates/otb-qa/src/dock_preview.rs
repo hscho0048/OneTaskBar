@@ -44,6 +44,23 @@ fn sample_items() -> Vec<DockItem> {
     ]
 }
 
+/// A one-colour ring (painted in the ink) and a coloured square (kept as it is), 16x16.
+fn sample_tray() -> Vec<otb_system::PinnedTrayItem> {
+    use otb_system::tray_pixels::TrayIconImage;
+    let ring: Vec<u32> = (0..256)
+        .map(|i| {
+            let (x, y) = ((i % 16) as f32 - 7.5, (i / 16) as f32 - 7.5);
+            let d = (x * x + y * y).sqrt();
+            if (4.0..7.0).contains(&d) { 0xFFFF_FFFF } else { 0 }
+        })
+        .collect();
+    let square: Vec<u32> = (0..256).map(|i| if (i % 16) < 8 { 0xFFE0_3020 } else { 0xFF20_80E0 }).collect();
+    vec![
+        otb_system::PinnedTrayItem { key: "sample-ring".into(), name: "Ring".into(), image: TrayIconImage { width: 16, height: 16, pixels: ring } },
+        otb_system::PinnedTrayItem { key: "sample-square".into(), name: "Square".into(), image: TrayIconImage { width: 16, height: 16, pixels: square } },
+    ]
+}
+
 pub fn run(args: &[String]) -> i32 {
     let self_test = args.iter().any(|a| a == "--self-test");
     let seconds: u64 = args.iter().find_map(|s| s.parse().ok()).unwrap_or(if self_test { 3 } else { 5 });
@@ -102,6 +119,7 @@ pub fn run(args: &[String]) -> i32 {
     let audio = Arc::new(AudioService::new_win32());
     let services = DockServices { audio: Some(Arc::clone(&audio)), wifi: Some(Arc::new(WifiService::new_win32())) };
     dock.set_services(services);
+    dock.set_tray_source(Some(Arc::new(otb_system::PinnedTraySource::start())));
     dock.set_status(StatusScene { notices: 3, ..Default::default() });
     if let Err(e) = dock.set_items(&mut comp, &device, sample_items()).and_then(|()| dock.show(&mut comp, &device)) {
         eprintln!("show failed: {e}");
@@ -121,6 +139,13 @@ pub fn run(args: &[String]) -> i32 {
                 let _ = PostMessageW(Some(window), WM_LBUTTONUP, WPARAM(0), at(x));
             }
         }
+    }
+
+    if dock.tray_count() == 0 {
+        // The taskbar gave no pinned tray icons (hidden or auto-hidden taskbar): two samples, so the drawing shows.
+        println!("tray: none from the taskbar, showing two sample icons");
+        dock.set_tray_source(None);
+        dock.show_tray_items(sample_tray());
     }
 
     // The app's loop in small: pump, frame, then one paced frame while animating, else sleep until a message
@@ -149,7 +174,7 @@ pub fn run(args: &[String]) -> i32 {
             // Onto the app first and let that settle, then 50 moves within it.
             let x0 = dock.layout().item_x(0) + 12.0;
             dock.inject(Piece::Apps, WM_MOUSEMOVE, (x0 * scale) as i32, (20.0 * scale) as i32);
-            while dock.frame(&comp, &device) {
+            while dock.frame(&mut comp, &device) {
                 pacer.wait_frame();
             }
             wiggle = Some(dock.repaints());
@@ -165,7 +190,7 @@ pub fn run(args: &[String]) -> i32 {
             nudge = Some((dock.repaints(), volume, Instant::now()));
             audio.send(AudioCommand::SetVolume(nudged as u8));
         }
-        let animating = dock.frame(&comp, &device);
+        let animating = dock.frame(&mut comp, &device);
         if let Some((before, volume, at)) = nudge
             && before != u64::MAX
             && (dock.repaints() > before || at.elapsed() > Duration::from_secs(1))
@@ -197,7 +222,7 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     dock.hide();
-    println!("animation frames: {frames}, idle wakes: {wakes}, input letter: {:?}", dock.status().input_label);
+    println!("animation frames: {frames}, idle wakes: {wakes}, input letter: {:?}, tray icons: {}", dock.status().input_label, dock.tray_count());
     if self_test {
         let expected = [DockAction::Click(ItemHit::App(0)), DockAction::StatusClick(StatusHit::Clock)];
         println!("repaints from 50 moves inside one app: {still:?}");

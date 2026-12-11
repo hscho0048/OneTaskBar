@@ -62,6 +62,8 @@ pub struct DockScene<'a> {
     pub status: &'a crate::status::StatusScene,
     /// Hover and press motion of every button.
     pub motion: &'a DockMotion,
+    /// The pinned tray icons in the status pill.
+    pub tray: Option<&'a crate::tray_view::TrayView>,
 }
 
 /// A button's motion as numbers: cell scale, fade, icon scale, lift (`Dock::DrawApps`); at rest (1, 1, 1, 0).

@@ -10,6 +10,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use otb_gfx::{GraphicsDevice, WinComp};
@@ -23,6 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::Result as WinResult;
 
+use otb_system::PINNED_TRAY_CHANGED;
+
 use crate::actions::{click_item, launch_file};
 use crate::input::{DockAction, DockMotion, MotionStyle};
 use crate::layout::{DockInputs, DockLayout, ItemHit, StatusHit};
@@ -30,6 +33,7 @@ use crate::paint::{DockScene, StartGlyph};
 use crate::state::DockItem;
 use crate::feeds::{DockServices, Feeds};
 use crate::status::{StatusScene, clock_text};
+use crate::tray_view::{TrayPointer, TrayView};
 use crate::surfaces::{DockMetrics, DockSurfaces, Piece};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -63,6 +67,10 @@ fn route(surfaces: &mut DockSurfaces, piece: Piece, queue: &Queue) {
                 }
                 WM_MOUSELEAVE => tracking = false,
                 // Power source and battery notices (registered by the feeds on the status window).
+                PINNED_TRAY_CHANGED => {
+                    queue.borrow_mut().push((piece, msg, 0, 0));
+                    return Some(LRESULT(0));
+                }
                 WM_POWERBROADCAST => {
                     queue.borrow_mut().push((piece, msg, 0, 0));
                     return Some(LRESULT(1));
@@ -121,6 +129,9 @@ pub struct Dock {
     /// Piece repaints so far (for measurements).
     painted: u64,
     services: DockServices,
+    tray: TrayView,
+    /// The pinned tray's icon count changed: re-lay and re-place the pieces on the next frame.
+    relayout: bool,
     /// Live while shown (subscriptions, power notices, foreground hook); dropped while hidden.
     feeds: Option<Feeds>,
     /// Every action, for the owner: app, search and desktops clicks are already carried out; status clicks,
@@ -162,6 +173,8 @@ impl Dock {
             last_frame: None,
             painted: 0,
             services: DockServices::default(),
+            tray: TrayView::default(),
+            relayout: false,
             feeds: None,
             outbox: Vec::new(),
         })
@@ -173,6 +186,36 @@ impl Dock {
 
     pub fn hwnd(&self, piece: Piece) -> HWND {
         self.hwnds[slot(piece)]
+    }
+
+    fn lay_out(&mut self) {
+        let tray = &mut self.tray;
+        self.layout = DockLayout::compute(&self.inputs, |at, available| tray.layout(at, available));
+    }
+
+    /// The pinned tray to show in the status pill (followed only while shown).
+    pub fn set_tray_source(&mut self, source: Option<Arc<otb_system::PinnedTraySource>>) {
+        self.tray.set_source(source);
+        if self.visible {
+            self.tray.attach(self.hwnd(Piece::Status).0 as usize);
+            self.relayout = true;
+        }
+    }
+
+    /// Puts sample tray icons in (previews); the next change from the source replaces them.
+    #[doc(hidden)]
+    pub fn show_tray_items(&mut self, items: Vec<otb_system::PinnedTrayItem>) {
+        self.tray.show_items(items);
+        self.relayout = true;
+    }
+
+    pub fn tray_count(&self) -> usize {
+        self.tray.count()
+    }
+
+    /// `TaskbarCreated` (Explorer restarted): the pinned tray is read anew.
+    pub fn taskbar_created(&self) {
+        self.tray.invalidate();
     }
 
     /// The audio and Wi-Fi services to follow while shown. With services set, their values replace the Wi-Fi and
@@ -208,9 +251,11 @@ impl Dock {
         let slot = crate::input_lang::input_slot();
         if slot != self.inputs.input_width {
             self.inputs.input_width = slot;
-            self.layout = DockLayout::compute(&self.inputs, |_, _| 0.0);
+            self.lay_out();
         }
         if self.feeds.is_none() {
+            self.tray.attach(self.hwnd(Piece::Status).0 as usize);
+            self.lay_out();
             let feeds = Feeds::start(&self.services, self.hwnd(Piece::Status));
             // The snapshots each subscription queued, before the first paint.
             feeds.poll(&mut self.status);
@@ -228,6 +273,7 @@ impl Dock {
             dark_ink: self.dark_ink,
             status: &self.status,
             motion: &self.motion,
+            tray: Some(&self.tray),
         };
         self.surfaces.show(comp, device, self.monitor, &self.metrics, &self.layout, &scene)?;
         self.visible = true;
@@ -241,6 +287,7 @@ impl Dock {
         self.visible = false;
         self.clock_due = None;
         self.feeds = None;
+        self.tray.detach();
     }
 
     /// Replaces the row (pins merged with windows). Re-lays the pills when the row's shape changed, drops pictures
@@ -257,7 +304,7 @@ impl Dock {
         self.items = items;
         if unpinned != self.inputs.unpinned {
             self.inputs.unpinned = unpinned;
-            self.layout = DockLayout::compute(&self.inputs, |_, _| 0.0);
+            self.lay_out();
             if self.visible {
                 self.show(comp, device)?;
             }
@@ -355,7 +402,7 @@ impl Dock {
 
     /// Handles queued pointer input, carries out clicks, advances motion and the clock, and repaints the pieces
     /// that changed. Call after pumping messages; returns [`Dock::animating`].
-    pub fn frame(&mut self, comp: &WinComp, device: &GraphicsDevice) -> bool {
+    pub fn frame(&mut self, comp: &mut WinComp, device: &GraphicsDevice) -> bool {
         std::mem::swap(&mut *self.queue.borrow_mut(), &mut self.scratch);
         let mut events = std::mem::take(&mut self.scratch);
         for &(piece, message, x, y) in &events {
@@ -363,6 +410,10 @@ impl Dock {
         }
         events.clear();
         self.scratch = events;
+        if std::mem::take(&mut self.relayout) && self.visible {
+            self.lay_out();
+            let _ = self.show(comp, device);
+        }
         if self.clock_due.is_some_and(|due| Instant::now() >= due) {
             self.refresh_clock();
         }
@@ -395,6 +446,7 @@ impl Dock {
                         dark_ink: self.dark_ink,
                         status: &self.status,
                         motion: &self.motion,
+                        tray: Some(&self.tray),
                     };
                     self.painted += 1;
                     // ponytail: a failed repaint keeps the last frame on screen; the next change paints again.
@@ -408,7 +460,43 @@ impl Dock {
 
     fn pointer(&mut self, piece: Piece, message: u32, x: i32, y: i32) {
         let window = self.hwnd(piece);
-        let dip = x as f32 / self.surfaces.surface(piece).scale();
+        let scale = self.surfaces.surface(piece).scale();
+        let dip = x as f32 / scale;
+        if piece == Piece::Status {
+            if message == PINNED_TRAY_CHANGED {
+                let before = self.tray.count();
+                if self.tray.update() {
+                    if self.tray.count() != before {
+                        self.relayout = true;
+                    }
+                    self.dirty[2] = true;
+                }
+                return;
+            }
+            match self.tray.pointer(message, dip, y as f32 / scale) {
+                TrayPointer::Pass => {}
+                TrayPointer::Repaint => self.dirty[2] = true,
+                TrayPointer::Taken => {
+                    self.dirty[2] = true;
+                    // SAFETY: capture while a tray icon is held; released on its button-up.
+                    unsafe {
+                        if message == WM_LBUTTONDOWN {
+                            SetCapture(window);
+                        } else {
+                            let _ = ReleaseCapture();
+                        }
+                    }
+                    return;
+                }
+                TrayPointer::More => {
+                    self.dirty[2] = true;
+                    // SAFETY: releases this thread's capture.
+                    let _ = unsafe { ReleaseCapture() };
+                    self.act(DockAction::TrayMore);
+                    return;
+                }
+            }
+        }
         let action = match (piece, message) {
             (Piece::Apps, WM_MOUSEMOVE) => self.motion.apps_move(self.layout.hit_item(dip), &self.items),
             (Piece::Apps, WM_MOUSELEAVE) => self.motion.apps_leave(&self.items),

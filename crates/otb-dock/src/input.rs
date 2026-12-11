@@ -23,6 +23,8 @@ pub enum DockAction {
     AppMenu(usize),
     /// The pointer arrived on (true) or left (false) the "more" key: the 220 ms overflow timer.
     MoreHover(bool),
+    /// The pinned tray's "···" key was clicked: the owner opens the system tray panel.
+    TrayMore,
 }
 
 /// Motion settings (`style::Reload`): the UI version the motions follow, whether they run, and the hover growth.

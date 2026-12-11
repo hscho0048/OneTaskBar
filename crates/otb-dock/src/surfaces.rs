@@ -172,7 +172,11 @@ impl DockSurfaces {
             let _ = match piece {
                 Piece::Start => draw_start(&mut dc, scene),
                 Piece::Apps => draw_apps(&mut dc, layout, scene, icons, scale),
-                Piece::Status => draw_status(&mut dc, write, layout, scene.status, scene.dark_ink[2], icons, scene.motion),
+                Piece::Status => draw_status(&mut dc, write, layout, scene.status, scene.dark_ink[2], icons, scene.motion).and_then(|()| {
+                    let Some(tray) = scene.tray else { return Ok(()) };
+                    let formats = icons.formats.get_or_insert_with(|| otb_widgets::text::TextFormatCache::new(write));
+                    tray.draw(&mut dc, write, formats, crate::paint::ink(scene.dark_ink[2], 1.0))
+                }),
             };
         })
     }
