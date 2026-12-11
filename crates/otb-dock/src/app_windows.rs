@@ -153,9 +153,36 @@ fn app_process_of(window: HWND) -> u32 {
 /// costs only the enumeration and cheap per-window reads; windows no longer listed are dropped.
 #[derive(Debug, Default)]
 pub struct AppWindowCache {
-    known: HashMap<usize, (String, String, u64)>,
+    /// Per window: (app id, program, start time) and how many reads it has had.
+    known: HashMap<usize, ((String, String, u64), u8)>,
     /// Windows read in full (for measurements).
     pub reads: u64,
+}
+
+/// Reads before an empty app id is taken as final (apps such as Electron's set it after showing the window).
+const EMPTY_ID_READS: u8 = 3;
+
+impl AppWindowCache {
+    /// The facts for `handle`, from the cache once settled, else read with `resolve`. Only settled answers are
+    /// kept for good: a UWP frame not yet hosting its app (`ApplicationFrameHost.exe`) is read every time, and an
+    /// empty app id is read again up to [`EMPTY_ID_READS`] times.
+    pub fn facts(&mut self, handle: usize, resolve: impl FnOnce() -> (String, String, u64)) -> (String, String, u64) {
+        if let Some((facts, reads)) = self.known.get(&handle)
+            && settled(facts, *reads)
+        {
+            return facts.clone();
+        }
+        self.reads += 1;
+        let facts = resolve();
+        let reads = self.known.get(&handle).map_or(0, |(_, n)| *n).saturating_add(1);
+        self.known.insert(handle, (facts.clone(), reads));
+        facts
+    }
+}
+
+fn settled((app_id, executable, _): &(String, String, u64), reads: u8) -> bool {
+    let frame_host = executable.rsplit(['\\', '/']).next().is_some_and(|f| f.eq_ignore_ascii_case("ApplicationFrameHost.exe"));
+    !frame_host && (!app_id.is_empty() || reads >= EMPTY_ID_READS)
 }
 
 /// The taskbar's windows, in Z order (`ListAppWindows`).
@@ -180,20 +207,15 @@ pub fn list_app_windows_cached(all_desktops: bool, cache: &mut AppWindowCache) -
         // SAFETY: the buffer holds the reported length plus the terminator.
         let n = unsafe { GetWindowTextW(window, &mut title) }.max(0) as usize;
         let handle = window.0 as usize;
-        let (app_id, executable, started) = match state.cache.known.get(&handle) {
-            Some(known) => known.clone(),
-            None => {
-                state.cache.reads += 1;
-                let process = app_process_of(window);
-                let (executable, started, process_app_id) = process_facts(process);
-                let mut app_id = app_id_of(window);
-                if app_id.is_empty() {
-                    app_id = process_app_id;
-                }
-                state.cache.known.insert(handle, (app_id.clone(), executable.clone(), started));
-                (app_id, executable, started)
+        let (app_id, executable, started) = state.cache.facts(handle, || {
+            let process = app_process_of(window);
+            let (executable, started, process_app_id) = process_facts(process);
+            let mut app_id = app_id_of(window);
+            if app_id.is_empty() {
+                app_id = process_app_id;
             }
-        };
+            (app_id, executable, started)
+        });
         state.windows.push(AppWindow { handle, title: String::from_utf16_lossy(&title[..n]), app_id, executable, started });
         BOOL(1)
     }
@@ -229,6 +251,28 @@ mod tests {
     }
 
     #[test]
+    fn only_settled_facts_stay_cached() {
+        let mut cache = AppWindowCache::default();
+        let frame = || (String::new(), r"C:\Windows\System32\ApplicationFrameHost.exe".to_owned(), 1);
+        let calculator = || ("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".to_owned(), r"C:\Calc\CalculatorApp.exe".to_owned(), 2);
+        // A UWP frame before its app attached: not kept, so the next read finds the app.
+        assert!(cache.facts(7, frame).0.is_empty());
+        assert_eq!(cache.facts(7, calculator).0, "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App");
+        assert_eq!(cache.facts(7, || unreachable!("settled")).0, "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App");
+        // An empty app id is read again a few times (set late by some apps), then taken as final.
+        let plain = || (String::new(), r"C:\Tool\tool.exe".to_owned(), 3);
+        for _ in 0..EMPTY_ID_READS {
+            cache.facts(9, plain);
+        }
+        assert_eq!(cache.reads, 2 + u64::from(EMPTY_ID_READS));
+        cache.facts(9, || unreachable!("final after its reads"));
+        // Late AUMID: the second read's id is kept.
+        let mut cache = AppWindowCache::default();
+        cache.facts(5, || (String::new(), r"C:\E\electron.exe".to_owned(), 4));
+        assert_eq!(cache.facts(5, || ("Vendor.App".to_owned(), r"C:\E\electron.exe".to_owned(), 4)).0, "Vendor.App");
+    }
+
+    #[test]
     fn lists_live_windows_without_this_process() {
         let windows = list_app_windows(false);
         // A desktop session has some app window (the terminal running this test at least); none of ours.
@@ -242,12 +286,14 @@ mod tests {
             assert_ne!(process, own);
         }
         println!("{} windows; first: {:?}", windows.len(), windows.first().map(|w| (&w.executable, &w.app_id)));
-        // A second read through the cache reads no window in full.
+        // A second read through the cache reads only unsettled windows again.
         let mut cache = AppWindowCache::default();
         let first = list_app_windows_cached(false, &mut cache);
         let full = cache.reads;
         let again = list_app_windows_cached(false, &mut cache);
-        assert_eq!(cache.reads, full, "cached");
+        // Only windows not settled yet (no app id, or a UWP frame still alone) are read again.
+        let unsettled = first.iter().filter(|w| !settled(&(w.app_id.clone(), w.executable.clone(), w.started), 1)).count() as u64;
+        assert!(cache.reads <= full + unsettled, "cached");
         assert_eq!(first.len(), again.len());
     }
 }
