@@ -119,29 +119,50 @@ fn wide(text: &[u16]) -> String {
     String::from_utf16_lossy(&text[..end])
 }
 
-/// The time in zone `id` now and its distance from here in hours (one decimal); `None` when Windows does not know it.
-fn time_there(id: &str) -> Option<(SYSTEMTIME, f64)> {
-    use windows::Win32::System::Time::{DYNAMIC_TIME_ZONE_INFORMATION, EnumDynamicTimeZoneInformation, GetTimeZoneInformationForYear, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime, TIME_ZONE_INFORMATION};
-    // SAFETY: zone records and times into locals.
-    unsafe {
+thread_local! {
+    /// The zone records looked up so far, by Windows zone id (`EnumDynamicTimeZoneInformation` runs once per id).
+    static ZONES_FOUND: std::cell::RefCell<Vec<(String, Option<windows::Win32::System::Time::DYNAMIC_TIME_ZONE_INFORMATION>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Forgets the looked-up zones: the host calls this on WM_TIMECHANGE and WM_SETTINGCHANGE "TimeZone".
+pub fn forget_zones() {
+    ZONES_FOUND.with(|found| found.borrow_mut().clear());
+}
+
+fn zone_record(id: &str) -> Option<windows::Win32::System::Time::DYNAMIC_TIME_ZONE_INFORMATION> {
+    use windows::Win32::System::Time::{DYNAMIC_TIME_ZONE_INFORMATION, EnumDynamicTimeZoneInformation};
+    ZONES_FOUND.with(|found| {
+        if let Some((_, zone)) = found.borrow().iter().find(|(z, _)| z == id) {
+            return *zone;
+        }
         let mut zone = DYNAMIC_TIME_ZONE_INFORMATION::default();
         let mut index = 0;
-        loop {
-            if EnumDynamicTimeZoneInformation(index, &mut zone) != 0 {
-                return None;
+        let record = loop {
+            // SAFETY: zone records into a local.
+            if unsafe { EnumDynamicTimeZoneInformation(index, &mut zone) } != 0 {
+                break None;
             }
             if wide(&zone.TimeZoneKeyName) == id {
-                break;
+                break Some(zone);
             }
             index += 1;
-        }
+        };
+        found.borrow_mut().push((id.to_owned(), record));
+        record
+    })
+}
+
+/// The time in zone `id` now (its dynamic rules, so a year's own daylight-saving dates hold) and its distance from
+/// here in hours (one decimal); `None` when Windows does not know it.
+fn time_there(id: &str) -> Option<(SYSTEMTIME, f64)> {
+    use windows::Win32::System::Time::{SystemTimeToFileTime, SystemTimeToTzSpecificLocalTimeEx};
+    let zone = zone_record(id)?;
+    // SAFETY: times into locals.
+    unsafe {
         let utc = windows::Win32::System::SystemInformation::GetSystemTime();
         let local = windows::Win32::System::SystemInformation::GetLocalTime();
-        let mut for_year = TIME_ZONE_INFORMATION::default();
         let mut there = SYSTEMTIME::default();
-        if GetTimeZoneInformationForYear(utc.wYear, Some(&zone), &mut for_year).is_err() || SystemTimeToTzSpecificLocalTime(Some(&for_year), &utc, &mut there).is_err() {
-            return None;
-        }
+        SystemTimeToTzSpecificLocalTimeEx(Some(&zone), &utc, &mut there).ok()?;
         let ticks = |t: &SYSTEMTIME| {
             let mut file = windows::Win32::Foundation::FILETIME::default();
             let _ = SystemTimeToFileTime(t, &mut file);

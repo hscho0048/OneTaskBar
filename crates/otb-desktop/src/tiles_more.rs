@@ -20,6 +20,9 @@ pub fn draw(tile: &mut WidgetTile, family: &str, p: &mut TilePainter<'_, '_>, sc
         "moon" => crate::tiles_clock::moon(tile, p, scheme, unix_days()),
         "clock-analog" => crate::tiles_clock::analog(tile, p, scheme, now),
         "clock-dual" => crate::tiles_clock::dual(tile, p, scheme, now, &tile.dual_zone.clone()),
+        "system" => crate::tiles_extra::system(tile, p, scheme),
+        "network" => crate::tiles_extra::network(tile, p, scheme),
+        "storage" => crate::tiles_extra::storage(tile, p, scheme),
         "gauges" => crate::tiles_clock::gauges(tile, p, scheme, &tile.levels.clone(), tile.ring),
         _ => {
             // ponytail: until each family is ported its title shows in place of its content.

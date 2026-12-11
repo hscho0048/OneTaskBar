@@ -56,6 +56,8 @@ pub struct WidgetTile {
     pub ring: f32,
     /// The batteries the gauges show, read by the host off the UI thread.
     pub levels: Vec<crate::tiles_clock::Level>,
+    /// The load and network tiles' readings between draws, and the Wi-Fi the host gives.
+    pub live: crate::tiles_extra::Live,
 }
 
 impl WidgetTile {
@@ -111,6 +113,9 @@ impl WidgetTile {
             // The second hand only moves on external power.
             "clock-analog" if !on_battery => 1000 - u32::from(now.wMilliseconds) + 5,
             "care" => 30_000,
+            // The first reading comes a second after the first draw.
+            "system" if self.live.load.is_none() => 1000,
+            "network" if self.live.rates.is_none() => 1000,
             "system" | "network" => {
                 if on_battery {
                     10_000
