@@ -149,6 +149,22 @@ pub fn run(args: &[String]) -> i32 {
         items[0].pin.name = "Preview test".into();
     }
     let mut preview_state = 0u8;
+    // `--island`: the island at the top centre; a volume moment at 1 s, a charge at 2.5 s.
+    let mut island = if args.iter().any(|a| a == "--island") {
+        let services = otb_island::host::IslandServices { audio: Some(Arc::clone(&audio)), media: Some(Arc::new(otb_winrt::media_session::MediaSessionService::new_winrt())) };
+        let mut island = otb_island::host::Island::new(&comp, monitor, &services, true).ok();
+        if let Some(island) = &mut island
+            && let Err(e) = island.show(&mut comp, &device)
+        {
+            eprintln!("island failed: {e}");
+        }
+        island
+    } else {
+        None
+    };
+    let mut island_step = 0u8;
+    // Paints at 7 s, when the island has come to rest: none may follow.
+    let mut island_rest = 0u64;
     // `--topbar`: the top status bar along the top as well.
     let mut topbar = if args.iter().any(|a| a == "--topbar") {
         let services = DockServices { audio: Some(Arc::clone(&audio)), wifi: Some(Arc::new(WifiService::new_win32())) };
@@ -254,6 +270,24 @@ pub fn run(args: &[String]) -> i32 {
             dock.inject(Piece::Apps, WM_LBUTTONUP, px(x2), y);
         }
         let animating = dock.frame(&mut comp, &device);
+        if let Some(island) = &mut island {
+            let at = started.elapsed();
+            if island_step == 0 && at >= Duration::from_secs(1) {
+                island_step = 1;
+                island.state.show_volume(62, false, Instant::now());
+                island.wake();
+            } else if island_step == 1 && at >= Duration::from_millis(2500) {
+                island_step = 2;
+                island.state.show_charge(71, Instant::now());
+                island.wake();
+                println!("island paints by 2.5 s: {}", island.painted());
+            } else if island_step == 2 && at >= Duration::from_secs(7) {
+                island_step = 3;
+                island_rest = island.painted();
+                println!("island at 7 s: {:?}, wake {:?}", island.state.content.kind, island.next_wake());
+            }
+            island.frame(&mut comp, &device);
+        }
         if let Some(bar) = &mut topbar {
             bar.frame(&mut comp, &device);
             for action in bar.take_actions() {
@@ -347,6 +381,18 @@ pub fn run(args: &[String]) -> i32 {
         if let Some(w) = topbar.as_ref().and_then(|b| b.next_wake()) {
             wait = wait.min(w);
         }
+        if let Some(island) = &island {
+            if let Some(w) = island.next_wake() {
+                wait = wait.min(w);
+            }
+            if island_step < 3 {
+                // The checks run on their own clock (the island itself does not wake while resting).
+                wait = wait.min(Duration::from_millis(100));
+            }
+            if island.animating() || island_step < 2 {
+                wait = wait.min(Duration::from_millis(16));
+            }
+        }
         if (auto_hide && !revealed_reported) || (more && !more_reported) || (tip && tip_state < 3) || (previews && preview_state < 3) {
             // The checks below run on their own clock; the dock alone would sleep on.
             wait = wait.min(Duration::from_millis(100));
@@ -361,6 +407,11 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     dock.hide();
+    if let Some(island) = &island
+        && island_step >= 3
+    {
+        println!("island paints while resting: {}", island.painted() - island_rest);
+    }
     println!("animation frames: {frames}, idle wakes: {wakes}, input letter: {:?}, tray icons: {}", dock.status().input_label, dock.tray_count());
     if self_test {
         let expected = [DockAction::Click(ItemHit::App(0)), DockAction::StatusClick(StatusHit::Clock)];

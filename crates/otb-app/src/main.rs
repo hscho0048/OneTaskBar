@@ -269,6 +269,22 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
         (displays, docks)
     };
     let (mut other_displays, mut others) = make_others(&mut comp);
+    // The Dynamic Island at the top centre of the primary monitor (`DynamicIsland`).
+    let mut island = if settings.island {
+        let services = otb_island::host::IslandServices {
+            audio: Some(Arc::new(AudioService::new_win32())),
+            media: Some(Arc::new(otb_winrt::media_session::MediaSessionService::new_winrt())),
+        };
+        let mut island = otb_island::host::Island::new(&comp, primary, &services, true).inspect_err(|e| tracing::warn!(%e, "island")).ok();
+        if let Some(island) = &mut island
+            && let Err(e) = island.show(&mut comp, &device)
+        {
+            tracing::warn!(%e, "island not shown");
+        }
+        island
+    } else {
+        None
+    };
     // The top status bar on the main dock's monitor (`TopStatusBar`, or Dex).
     let mut top_bar = if settings.top_bar {
         let services = DockServices { audio: Some(Arc::new(AudioService::new_win32())), wifi: Some(Arc::new(WifiService::new_win32())) };
@@ -348,6 +364,13 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             dock.conceal(&mut comp, &device, on == Some(monitor.0 as usize))?;
             for (at, other) in &mut others {
                 other.conceal(&mut comp, &device, on == Some(*at))?;
+            }
+            if let Some(island) = &mut island {
+                if on == Some(primary.0 as usize) {
+                    island.hide();
+                } else if !island.visible() {
+                    island.show(&mut comp, &device)?;
+                }
             }
             if let Some(bar) = &mut top_bar {
                 if on == Some(monitor.0 as usize) {
@@ -469,6 +492,10 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             actions.extend(other.take_actions());
             reorders.extend(other.take_reorders());
         }
+        if let Some(island) = &mut island {
+            island.frame(&mut comp, &device);
+            animating |= island.animating();
+        }
         if let Some(bar) = &mut top_bar {
             bar.frame(&mut comp, &device);
             for action in bar.take_actions() {
@@ -495,7 +522,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             pacer.wait_frame();
             continue;
         }
-        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).min();
+        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).min();
         let mut wait = next.map_or(INFINITE, |w| w.min(Duration::from_secs(3600)).as_millis() as u32);
         if tray_pending.is_some() {
             // Waiting for the revealed taskbar's rescan.
@@ -518,6 +545,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     drop(top_band);
     drop(takeover);
     drop(hook);
+    drop(island);
     drop(top_bar);
     drop(others);
     drop(dock);
