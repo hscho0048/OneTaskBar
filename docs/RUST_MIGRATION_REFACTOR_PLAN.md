@@ -641,6 +641,8 @@ C++를 퇴역시킬 때 동등성 차이로 오인하지 않도록, Rust에서 �
 | 업데이트 설치 | 해시 확인 뒤 경로로 다시 열어 `CreateProcessW` | 해시를 읽은 핸들을 쥔 채 실행(64 MiB 상한) | §6.1 P0 #3 |
 | 아이콘 편집기 내보내기 | 창 위에 그려 읽어 냄 | 픽셀로 크기마다 오프스크린에서 만듦 | 창 상태와 무관, 테스트 가능 |
 | 설정 "작업표시줄 자동 숨기기" | 교체 중이 아니면 아무것도 안 함(문구 없음) | 같지만 "Windows 작업표시줄을 대체하는 동안에만 바꿀 수 있습니다"라고 알림 | 누른 결과가 보이도록 |
+| 독 시계 초 표시 | 1초마다 상태 조각 전체를 다시 그림 | 시계 글자만 바뀌면 그 띠만 DComp 부분 갱신(`Surface::draw_part`), 날짜·다른 변화는 전체 | Idle CPU 목표 |
+| 패널 WM_CLOSE·비활성화 | (C++ 설정 창은 별도 창 클래스) | WM_CLOSE는 숨기기, 비활성화로 닫히는 것은 바깥 누르기로 닫히는 패널만 | 일반 창(설정·아이콘 편집기)이 Alt+F4나 다른 앱 클릭으로 파괴·닫히지 않게 |
 | Wi-Fi 비밀번호 | 연결 뒤 `SecureZeroMemory`로 XML만 지움 | 필드는 가림 상태로만 쓰고 복사·잘라내기 없음, 입력 공간을 한 번에 잡아 재할당 없음, 연결 시도 직후와 페이지가 닫힐 때 0으로 지움. 프로필 XML·UTF-16 버퍼도 zeroize, 로그에는 SSID만 | 계획서 G2 비밀번호 입력창 |
 
 ### 9.2 Phase 3 현황 (2026-12-11)
@@ -738,6 +740,45 @@ C++를 퇴역시킬 때 동등성 차이로 오인하지 않도록, Rust에서 �
 - 설정 창 페이지 이동·카드 도착 모션, UI 버전 미리보기 그림, 아이콘 편집기 `--icon-editor` 인자.
 - Phase 7 측정 항목: 설정 창을 한 번 연 뒤 제거해도 VRAM이 ~50 MiB 남음(시작 메뉴 7 MiB, 일반 창 스타일과 무관). Trim의 `ClearResources` 뒤에도 남는지, DirectWrite 쪽(IDWriteFactory 글꼴 컬렉션·글리프 캐시)인지 확인. Idle 목표(< 65 MiB)에 비해 큰 몫이지만 설정 창은 자주 열지 않으므로 Phase 7에서.
 - 실기 확인은 §9.2 목록(설정 창·설치본 전용 동작·아이콘 편집기 추가).
+
+### 9.6 Phase 7 현황 (2026-12-12)
+
+측정(`tools/Measure-Runtime.ps1 -Rust -IsolatedFixture`, release 빌드, 빈 격리 데이터 `.qa-data\runtime`, 교체 모드 아님, main + 가드 합산, 2× 모니터, iGPU라 GPU는 dedicated + shared):
+
+| 상태 | Idle CPU(기기 전체) | 한 코어 기준 | Private WS | Private bytes | GPU |
+| --- | --- | --- | --- | --- | --- |
+| Fresh(패널을 연 적 없음) 수정 전 | 0.0517 % | 0.62 % | 20.8 MiB | 40.7 MiB | — |
+| Fresh 수정 뒤(시계 띠 부분 갱신) | **0.0388 %** | 0.47 % | **19.5 MiB** | 39.9 MiB | 12.3 MiB |
+| Used(모든 패널을 `--open-panel`로 한 번씩 열고 닫은 뒤 40초) | **0.0368 %** | 0.44 % | **84.8 MiB** | 103.3 MiB | 75.2 MiB |
+
+목표 Fresh < 65 MiB, Used < 100 MiB, Idle CPU < 0.05 % 모두 충족. GC·working set trim 없음(IDXGIDevice3::Trim과 D2D ClearResources만, §9.1).
+
+원인 확인:
+- Idle CPU: 시계 초 표시(기본 켜짐, C++와 같음)로 1초마다 깨어나 상태 조각 전체(판·트레이·알약)를 2~3 ms 그렸음 → 시계 띠만 부분 갱신, 독 프레임 ~1 ms. 두 번째 깨어남(보낸 메시지, 짧음)은 그대로.
+- 패널별(새 앱마다 한 패널만 열고 닫은 뒤, Private WS / GPU MiB, 기준 18.5 / 11.4): 알림 센터·시작·모든 앱·달력·아이콘 편집기 기준선으로 돌아옴; 개요 22.6 / 26.9(Phase 3의 ~42 MiB는 지금 ~15 MiB); 전체화면 33.4 / 58.0; 설정 50.7 / 43.0; 빠른 설정 83.5 / 75.1; 검색 82.8 / 74.9.
+- 빠른 설정·검색·설정의 몫은 패널마다 쌓이지 않음: 모든 패널을 연 Used(84.8)가 빠른 설정 하나(83.5)와 같음 → 처음 그 그리기를 한 패널이 내는 공유 1회 비용. 빠른 설정을 나눠 보니(내용 없이 판만: 기준선으로 돌아옴) 슬라이더 ~16 MiB, 미디어 줄 ~16 MiB 등 그리기 종류에 따라 생기고, 패널의 geometry·paint·glyph·text format 캐시를 모두 버리고 ClearResources·Trim을 해도 남으며, 반복해 열어도 늘지 않음(Phase 6 반복 측정). D2D/DirectWrite 장치 수준 캐시(DComp 장치 공유)로 판단. 장치를 다시 만드는 해제는 비용 대비 이득이 작아(Used 목표 안) 하지 않음.
+- 쉬는 동안 깨어남: 기본 설정(섬·TopBar 꺼짐)에서는 독 시계 1 Hz뿐(측정 trace로 확인, 다른 next_wake 없음). 게이트(OSD·토스트)는 교체 모드에서만 서므로 이 측정 범위 밖 — 실기 목록.
+
+곡률 감사:
+
+| 요소 | 기대 | 코드 | 캡처 |
+| --- | --- | --- | --- |
+| 패널 판(달력·빠른 설정·알림·시작·모든 앱·검색·갤러리·설정·아이콘 편집기) | G2 | `draw_glass_plate(CornerShape::g2)`, `Panel::glass` 외곽선 | `otb-qa captures` 1×/2× 라이트·다크 36장, 2× 모서리 400% 확대에 이음새 없음 |
+| 카드·타일·버튼·입력창·목록 | G2 | `Painter::fill/outline` → `CornerShape::g2` 47곳, `clipped_g2`(아이콘 편집기 목록) | 위 캡처 |
+| 위젯 카드·테두리·사진 클립 | G2 | **원호 rounded rect였음 → G2로 수정**(card.rs, picture.rs) | widget-pictures(--scale 1/2) |
+| 슬라이더 트랙·알약·Dex 알약·섬 트랙 | Pill | `CornerShape::Pill` 36곳 | 빠른 설정 캡처 |
+| 빠른 설정 44×44 키·DND·8.5 원형 토글 | Circle | quick.rs:624/665 `p.circle` | 빠른 설정 캡처 |
+| 달력 오늘/선택일 | Circle | calendar.rs:175 | 달력 캡처 |
+| 섬 위성·원형 버튼 | Circle | island host.rs:714/1007, squircle.rs:120 | (섬 캡처는 남음) |
+| 설정 스위치 썸·색 점, 아이콘 편집기 썸·색 원 | Circle | blocks.rs:407/545, icon_studio | 설정·아이콘 편집기 캡처 |
+| 독 시작 조각 | Circle | surfaces.rs:196 | dock-preview |
+| 앱 아이콘 | IconSquircle(n=2.8) | icon_theme, `CornerShape::IconSquircle` 11곳 | 아이콘 편집기·dock-preview |
+| 남은 원호 rounded rect | 그림 안의 아이콘 획(독 그리드 9px·0.5, 시작 글리프 1~3px), Dex 알약(반원 끝 = Pill과 같음) | paint.rs | 예외로 둠 |
+
+완료 기준 대비 남은 것:
+- 독 4변·Dex·TopBar·섬의 1×/2× 오프스크린 캡처: 패널·위젯은 오프스크린 경로가 생겼으나 독·섬 그리기는 살아 있는 표면에 묶여 있어 2× dock-preview 캡처만 있음. C++ 나란히 비교는 저장소에 네이티브 빌드·프로브 도구가 없어 최종 목록(네이티브 빌드 뒤 격리 데이터·비교체 모드로).
+- 프레임 타임 P99(<4 ms @120Hz) 측정 도구 없음: 패널 모션은 FramePacer, 실측은 실기 목록.
+- 위 공유 1회 캐시(~65 MiB)의 정확한 소유자.
 
 ## 10. 검증 전략 및 완료 기준 (Verification & Done Criteria)
 
