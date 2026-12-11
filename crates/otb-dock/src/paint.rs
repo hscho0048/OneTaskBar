@@ -105,7 +105,10 @@ type Arrivals = Arc<Mutex<HashMap<IconKey, Option<Arc<DecodedIcon>>>>>;
 /// [`DockIcons::take_arrived`] says when to paint again.
 pub struct DockIcons {
     /// By the item's key: the decoded size and its device bitmap (looked up by `&str`, no per-frame allocation).
-    bitmaps: HashMap<String, (u32, ID2D1Bitmap)>,
+    /// Each with when it was last drawn (a use count): past `capacity` the least recently used goes (LRU).
+    bitmaps: HashMap<String, (u32, ID2D1Bitmap, u64)>,
+    capacity: usize,
+    uses: u64,
     generation: DeviceGeneration,
     stroke: Option<ID2D1StrokeStyle>,
     pub(crate) glyphs: GlyphPathCache,
@@ -129,6 +132,8 @@ impl Default for DockIcons {
     fn default() -> Self {
         Self {
             bitmaps: HashMap::new(),
+            capacity: 96,
+            uses: 0,
             generation: DeviceGeneration::default(),
             stroke: None,
             glyphs: GlyphPathCache::new(24),
@@ -225,24 +230,43 @@ impl DockIcons {
     }
 
     pub(crate) fn bitmap(&mut self, dc: &DrawCtx<'_>, item: &DockItem, pixels: u32) -> Option<ID2D1Bitmap> {
-        if let Some((size, found)) = self.bitmaps.get(item.key.as_str())
+        let source = || icon_path(item);
+        self.bitmap_for(dc, &item.key, source, pixels)
+    }
+
+    /// Icons for a panel with many apps (Start, all apps): kept up to `capacity`, the least recently drawn going
+    /// first.
+    pub fn with_capacity(capacity: usize) -> Self {
+        let mut icons = Self::default();
+        icons.capacity = capacity.max(8);
+        icons
+    }
+
+    /// The picture of `source` (a file, a `shell:AppsFolder` entry), kept under `key`, at `pixels`; `None`
+    /// until the worker has it (it wakes the window then) or when it failed (asked again after a while).
+    pub fn bitmap_for(&mut self, dc: &DrawCtx<'_>, key: &str, source: impl FnOnce() -> String, pixels: u32) -> Option<ID2D1Bitmap> {
+        self.uses += 1;
+        let uses = self.uses;
+        if let Some((size, found, used)) = self.bitmaps.get_mut(key)
             && *size == pixels
         {
+            *used = uses;
             return Some(found.clone());
         }
-        if let Some(at) = self.failed.get(item.key.as_str()) {
+        if let Some(at) = self.failed.get(key) {
             if at.elapsed() < otb_shell::FAILED_ICON_RETRY_TTL {
                 return None;
             }
-            self.failed.remove(item.key.as_str());
+            self.failed.remove(key);
         }
-        let key = IconKey { source: icon_path(item), requested_pixels: pixels, theme: String::new(), badged: false };
+        let item_key = key;
+        let key = IconKey { source: source(), requested_pixels: pixels, theme: String::new(), badged: false };
         let arrived = self.arrivals.lock().remove(&key);
         let icon = match arrived {
             Some(Some(icon)) => icon,
             Some(None) => {
                 self.pending.remove(&key);
-                self.failed.insert(item.key.clone(), Instant::now());
+                self.failed.insert(item_key.to_owned(), Instant::now());
                 return None;
             }
             None => {
@@ -273,12 +297,14 @@ impl DockIcons {
         .ok()?
         .cast::<ID2D1Bitmap>()
         .ok()?;
-        // ponytail: whole-map reset past 96 (rare for a dock); the worker's LRU keeps the pixels, so a rebuild is one
-        // CreateBitmap. Switch to an LRU if docks with that many apps show up.
-        if self.bitmaps.len() >= 96 {
-            self.bitmaps.clear();
+        // Full: the least recently drawn goes (the worker's own LRU keeps its pixels, so it comes back in one
+        // CreateBitmap).
+        if self.bitmaps.len() >= self.capacity
+            && let Some(oldest) = self.bitmaps.iter().min_by_key(|(_, v)| v.2).map(|(k, _)| k.clone())
+        {
+            self.bitmaps.remove(&oldest);
         }
-        self.bitmaps.insert(item.key.clone(), (pixels, bitmap.clone()));
+        self.bitmaps.insert(item_key.to_owned(), (pixels, bitmap.clone(), uses));
         Some(bitmap)
     }
 }
