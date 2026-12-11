@@ -15,7 +15,8 @@
 //!   removed).
 //!
 //! - Power: the battery card and whether it charges, the three Windows performance modes and the power plans,
-//!   read again every second while the page shows.
+//!   read again when Windows reports a change of power source, charge, plan or effective mode (every second only
+//!   on a Windows without the mode notice).
 //!
 //! ponytail: the registered device's own menu (manage, remove with a question) comes with the panels' menu host;
 //! the Samsung performance modes and the battery's charge rate in watts (with the Samsung key), the desktop draw
@@ -168,8 +169,11 @@ pub struct Detail {
     /// The list is read again then (1.8 s after a link, at once after a pairing).
     reload_at: Option<Instant>,
     power: PowerView,
-    /// The power page's next reading (every second while it shows).
+    /// The power page's next reading on a timer (only when the mode cannot be watched).
     power_at: Option<Instant>,
+    /// Windows' power notices while the power page shows; each asks for a reading.
+    power_watch: Option<otb_system::power_mode::PowerWatch>,
+    power_stale: Arc<AtomicBool>,
     window: isize,
     scroll: f32,
     list_height: f32,
@@ -236,6 +240,8 @@ impl Detail {
             reload_at: None,
             power: PowerView::default(),
             power_at: None,
+            power_watch: None,
+            power_stale: Arc::new(AtomicBool::new(false)),
             window: 0,
             scroll: 0.0,
             list_height: 0.0,
@@ -698,7 +704,13 @@ impl PanelContent for Detail {
             }
             Page::Power => {
                 self.power = PowerView::read();
-                self.power_at = Some(Instant::now() + Duration::from_secs(1));
+                let (stale, window) = (Arc::clone(&self.power_stale), self.window);
+                let watch = otb_system::power_mode::watch(move || {
+                    stale.store(true, Ordering::Release);
+                    wake_window(window);
+                });
+                self.power_at = (!watch.watches_mode()).then(|| Instant::now() + Duration::from_secs(1));
+                self.power_watch = Some(watch);
                 self.status = otb_i18n::t("Windows의 실제 전원 관리 옵션을 표시합니다.");
             }
         }
@@ -708,7 +720,7 @@ impl PanelContent for Detail {
     fn left(&mut self) {
         (self.audio_sub, self.wifi_sub, self.radio_sub) = (None, None, None);
         self.dragging = false;
-        (self.scan, self.reload_at, self.power_at) = (None, None, None);
+        (self.scan, self.reload_at, self.power_at, self.power_watch) = (None, None, None, None);
         if let Some((cancel, _)) = self.peer_scan.take() {
             cancel.store(true, Ordering::Release);
         }
@@ -730,6 +742,11 @@ impl PanelContent for Detail {
         if let Some(s) = self.radio_sub.as_ref().and_then(|s| s.receiver().try_iter().last()) {
             changed |= s != self.radio;
             self.radio = s;
+        }
+        if self.power_stale.swap(false, Ordering::AcqRel) && self.power_watch.is_some() {
+            let next = PowerView::read();
+            changed |= next != self.power;
+            self.power = next;
         }
         changed | self.take_peers()
     }

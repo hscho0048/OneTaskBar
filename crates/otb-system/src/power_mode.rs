@@ -95,6 +95,85 @@ pub fn set_plan(plan: GUID) -> bool {
     unsafe { PowerSetActiveScheme(None, Some(&plan)) == ERROR_SUCCESS }
 }
 
+type Wake = Box<dyn Fn() + Send + Sync>;
+type RegisterMode = unsafe extern "system" fn(u32, windows::Win32::System::Power::EFFECTIVE_POWER_MODE_CALLBACK, *const core::ffi::c_void, *mut *mut core::ffi::c_void) -> windows::core::HRESULT;
+type UnregisterMode = unsafe extern "system" fn(*const core::ffi::c_void) -> windows::core::HRESULT;
+
+/// Calls `wake` when the power source, the battery's charge, the active plan or the effective performance mode
+/// changes; unregisters on drop. Its callbacks run on Windows' threads, so `wake` should only post a message.
+pub struct PowerWatch {
+    settings: Vec<windows::Win32::System::Power::HPOWERNOTIFY>,
+    /// The effective mode's registration and its unregister function.
+    mode: Option<(*mut core::ffi::c_void, UnregisterMode)>,
+    /// The callbacks' context; freed after every registration has ended.
+    wake: Box<Wake>,
+    params: Box<windows::Win32::System::Power::DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS>,
+}
+
+impl PowerWatch {
+    /// False when the effective mode cannot be watched (before Windows 10 1809): the caller reads again on a timer.
+    pub fn watches_mode(&self) -> bool {
+        self.mode.is_some()
+    }
+}
+
+unsafe extern "system" fn setting_changed(context: *const core::ffi::c_void, _kind: u32, _setting: *const core::ffi::c_void) -> u32 {
+    // SAFETY: the context is the watch's boxed wake, alive until every registration has ended.
+    unsafe { (*(context as *const Wake))() };
+    0
+}
+
+unsafe extern "system" fn mode_changed(_mode: windows::Win32::System::Power::EFFECTIVE_POWER_MODE, context: *const core::ffi::c_void) {
+    // SAFETY: as above.
+    unsafe { (*(context as *const Wake))() };
+}
+
+/// Starts watching (see [`PowerWatch`]).
+pub fn watch(wake: impl Fn() + Send + Sync + 'static) -> PowerWatch {
+    use windows::Win32::System::Power::{DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS, HPOWERNOTIFY, PowerSettingRegisterNotification};
+    use windows::Win32::System::SystemServices::{GUID_ACDC_POWER_SOURCE, GUID_BATTERY_PERCENTAGE_REMAINING, GUID_POWERSCHEME_PERSONALITY};
+    use windows::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_CALLBACK;
+    let wake: Box<Wake> = Box::new(Box::new(wake));
+    let context = (&*wake as *const Wake).cast::<core::ffi::c_void>();
+    let mut params = Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS { Callback: Some(setting_changed), Context: context.cast_mut() });
+    let mut settings = Vec::new();
+    for setting in [GUID_ACDC_POWER_SOURCE, GUID_BATTERY_PERCENTAGE_REMAINING, GUID_POWERSCHEME_PERSONALITY] {
+        let mut handle: *mut core::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: the parameters and the context outlive the registration (unregistered in drop before they go).
+        let code = unsafe { PowerSettingRegisterNotification(&setting, DEVICE_NOTIFY_CALLBACK, windows::Win32::Foundation::HANDLE((&mut *params as *mut DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS).cast()), &mut handle) };
+        if code == ERROR_SUCCESS {
+            settings.push(HPOWERNOTIFY(handle as isize));
+        }
+    }
+    // SAFETY: both exports, when present, have the documented signatures; the context outlives the registration.
+    let mode = unsafe {
+        LoadLibraryW(w!("powrprof.dll")).ok().and_then(|module| {
+            let register = GetProcAddress(module, s!("PowerRegisterForEffectivePowerModeNotifications")).map(|f| std::mem::transmute::<_, RegisterMode>(f))?;
+            let unregister = GetProcAddress(module, s!("PowerUnregisterFromEffectivePowerModeNotifications")).map(|f| std::mem::transmute::<_, UnregisterMode>(f))?;
+            let mut handle: *mut core::ffi::c_void = std::ptr::null_mut();
+            register(windows::Win32::System::Power::EFFECTIVE_POWER_MODE_V2, Some(mode_changed), context, &mut handle).is_ok().then_some((handle, unregister))
+        })
+    };
+    PowerWatch { settings, mode, wake, params }
+}
+
+impl Drop for PowerWatch {
+    fn drop(&mut self) {
+        use windows::Win32::System::Power::PowerSettingUnregisterNotification;
+        // SAFETY: ends every registration made in `watch`; Windows waits for running callbacks, so the context is
+        // freed only after.
+        unsafe {
+            for handle in self.settings.drain(..) {
+                let _ = PowerSettingUnregisterNotification(handle);
+            }
+            if let Some((handle, unregister)) = self.mode.take() {
+                let _ = unregister(handle);
+            }
+        }
+        let _ = (&self.wake, &self.params);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,5 +183,19 @@ mod tests {
     #[ignore = "live power settings (read-only)"]
     fn live_read_readonly() {
         println!("mode {:?}; plans {:?}", read_mode(), plans().iter().map(|p| (&p.name, p.current)).collect::<Vec<_>>());
+    }
+
+    /// Registers and unregisters the power notices (Windows calls once at registration); changes nothing.
+    #[test]
+    #[ignore = "live power notices (read-only)"]
+    fn live_watch_registers_and_ends() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&calls);
+        let watch = watch(move || {
+            seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        println!("mode watched {}; calls {}", watch.watches_mode(), calls.load(std::sync::atomic::Ordering::Relaxed));
+        drop(watch);
     }
 }
