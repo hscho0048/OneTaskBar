@@ -1,8 +1,9 @@
 //! The desktop widgets (`DesktopWidgets.cpp`, `WidgetPresent.cpp`; C# DesktopWidgets / DesktopWidgetView): the rows
 //! of desktop-widgets.json on their monitors, each a layered child window of the desktop's icon view (never a top-level
 //! window), drawn whole on its own canvas: the blurred wallpaper (made once per widget), the card, the tile. A tile
-//! redraws only when it changes (`next_change`); a tile that reads the machine skips its redraw while a maximized or
-//! full-screen window covers its monitor. Windows only queue what happens to them; [`DesktopWidgets::pump`] handles it
+//! redraws only when it changes (`next_change`). A widget whose monitor a maximized or full-screen window covers has no
+//! timer at all (plan §5.3; C++ kept the clocks ticking): the host hooks the foreground, minimize and move-size-end
+//! events only while something is covered, and draws a widget again once its cover is gone. Windows only queue what happens to them; [`DesktopWidgets::pump`] handles it
 //! on the owner's thread. Dropping the host destroys every window and frees every canvas and cache.
 //!
 //! ponytail: no arrival / press motion, selection, dragging, menus or gallery yet (the editing piece adds them).
@@ -32,6 +33,9 @@ use crate::wallpaper::Wallpaper;
 
 const CLASS: windows::core::PCWSTR = w!("OneTaskBar.Rust.DesktopWidget");
 const TIMER: usize = 1;
+/// While something is covered: a backstop look at the cover every minute (a maximized window restored down raises
+/// only location changes, which are not hooked).
+const RECHECK: usize = 2;
 /// A worker's result is in (the photo, the icons, the weather).
 const ARRIVED: u32 = WM_APP + 41;
 
@@ -39,6 +43,7 @@ const ARRIVED: u32 = WM_APP + 41;
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Event {
     Timer,
+    Recheck,
     Down(POINT),
     Up(POINT),
     Wheel(i32),
@@ -47,6 +52,16 @@ enum Event {
 
 thread_local! {
     static EVENTS: RefCell<Vec<(HWND, Event)>> = const { RefCell::new(Vec::new()) };
+    /// A window came to the front, was minimized or restored, or the front one was moved or sized.
+    static COVER_MAY_CHANGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+unsafe extern "system" fn cover_event(_hook: windows::Win32::UI::Accessibility::HWINEVENTHOOK, event: u32, window: HWND, object: i32, _child: i32, _thread: u32, _time: u32) {
+    // Only a window itself (OBJID_WINDOW), and a move or size only of the front one.
+    // SAFETY: a plain foreground read.
+    if object == 0 && (event != EVENT_SYSTEM_MOVESIZEEND || unsafe { GetForegroundWindow() } == window) {
+        COVER_MAY_CHANGE.with(|c| c.set(true));
+    }
 }
 
 fn queue(window: HWND, event: Event) {
@@ -61,6 +76,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             WM_TIMER if w.0 == TIMER => {
                 let _ = KillTimer(Some(window), TIMER);
                 queue(window, Event::Timer);
+                LRESULT(0)
+            }
+            WM_TIMER if w.0 == RECHECK => {
+                queue(window, Event::Recheck);
                 LRESULT(0)
             }
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
@@ -117,6 +136,8 @@ struct Widget {
     pressed_at: Option<POINT>,
     opened: Option<Instant>,
     painted: u32,
+    /// Covered: no timer until the cover is gone.
+    asleep: bool,
 }
 
 impl Widget {
@@ -227,11 +248,6 @@ impl Drop for Worker {
     }
 }
 
-/// Kinds that redraw by the clock more often than their content changes, or read the machine to do it.
-fn live(family: &str) -> bool {
-    matches!(family, "system" | "network" | "gauges" | "power-list" | "care" | "storage" | "clock-analog")
-}
-
 /// A maximized or full-screen window of another process in front, on `widget`'s monitor (`CoveredBy`).
 fn covered(widget: HWND) -> bool {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow};
@@ -340,6 +356,17 @@ pub struct DesktopWidgets {
     pins: Vec<(String, String)>,
     worker: Worker,
     actions: Vec<Action>,
+    /// The cover hooks, held only while a widget sleeps.
+    hooks: Vec<windows::Win32::UI::Accessibility::HWINEVENTHOOK>,
+    /// Timer wake-ups handled (checks), and a check's stand-in for a covering window.
+    wakes: u32,
+    assume_covered: Option<bool>,
+}
+
+impl Drop for DesktopWidgets {
+    fn drop(&mut self) {
+        self.unhook();
+    }
 }
 
 impl DesktopWidgets {
@@ -420,6 +447,9 @@ impl DesktopWidgets {
                 .collect(),
             worker: Worker::start(),
             actions: Vec::new(),
+            hooks: Vec::new(),
+            wakes: 0,
+            assume_covered: None,
         };
         let ring = settings.widget_ring_thickness.clamp(2, 12) as f32;
         for row in crate::layout::rows(&file) {
@@ -501,6 +531,7 @@ impl DesktopWidgets {
             pressed_at: None,
             opened: None,
             painted: 0,
+            asleep: false,
         });
         self.ask(index);
         self.paint(index);
@@ -655,24 +686,26 @@ impl DesktopWidgets {
 
     /// Handles what the widgets' windows queued, and what the worker finished. Call after dispatching messages.
     pub fn pump(&mut self) {
+        self.wake_uncovered();
         let events = EVENTS.with(|e| std::mem::take(&mut *e.borrow_mut()));
         for (window, event) in events {
             let Some(index) = self.widgets.iter().position(|w| w.window == window) else { continue };
             match event {
                 Event::Timer => {
-                    // Nobody sees a covered widget: a live one looks again later instead of drawing.
-                    if live(&self.widgets[index].tile.family) && covered(window) {
-                        // SAFETY: a plain clock read, and a timer on the widget's own window.
-                        unsafe {
-                            let now = windows::Win32::System::SystemInformation::GetLocalTime();
-                            SetTimer(Some(window), TIMER, self.widgets[index].tile.next_change(&now), None);
-                        }
+                    self.wakes += 1;
+                    // Nobody sees a covered widget: it sleeps, with no timer, until its cover is gone.
+                    if self.is_covered(window) {
+                        self.sleep_covered();
                         continue;
                     }
                     if self.widgets[index].tile.family == "photo" {
                         self.ask(index);
                     }
                     self.paint(index);
+                }
+                Event::Recheck => {
+                    self.wakes += 1;
+                    COVER_MAY_CHANGE.with(|c| c.set(true));
                 }
                 Event::Down(at) => self.widgets[index].pressed_at = Some(at),
                 Event::Up(at) => {
@@ -692,6 +725,92 @@ impl DesktopWidgets {
                 }
             }
         }
+    }
+
+    fn is_covered(&self, window: HWND) -> bool {
+        self.assume_covered.unwrap_or_else(|| covered(window))
+    }
+
+    /// Every widget under a cover sleeps now, its timer gone (not one by one as their timers come due).
+    fn sleep_covered(&mut self) {
+        for index in 0..self.widgets.len() {
+            let window = self.widgets[index].window;
+            if !self.widgets[index].asleep && self.is_covered(window) {
+                self.widgets[index].asleep = true;
+                // SAFETY: the widget's own window.
+                unsafe {
+                    let _ = KillTimer(Some(window), TIMER);
+                }
+            }
+        }
+        self.watch_cover();
+    }
+
+    /// Hooks what may lift a cover (once), and the minute's backstop on the first sleeping widget.
+    fn watch_cover(&mut self) {
+        use windows::Win32::UI::Accessibility::SetWinEventHook;
+        if !self.hooks.is_empty() {
+            return;
+        }
+        for (from, to) in [(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND), (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND), (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND)] {
+            // SAFETY: out-of-context hooks delivered through this thread's message loop; removed in `unhook`.
+            let hook = unsafe { SetWinEventHook(from, to, None, Some(cover_event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS) };
+            if !hook.is_invalid() {
+                self.hooks.push(hook);
+            }
+        }
+        if let Some(first) = self.widgets.iter().find(|w| w.asleep) {
+            // SAFETY: a timer on the widget's own window.
+            unsafe { SetTimer(Some(first.window), RECHECK, 60_000, None) };
+        }
+    }
+
+    fn unhook(&mut self) {
+        for hook in self.hooks.drain(..) {
+            // SAFETY: a hook made in `watch_cover`, removed once.
+            unsafe {
+                let _ = windows::Win32::UI::Accessibility::UnhookWinEvent(hook);
+            }
+        }
+        for widget in &self.widgets {
+            // SAFETY: the widget's own window.
+            unsafe {
+                let _ = KillTimer(Some(widget.window), RECHECK);
+            }
+        }
+    }
+
+    /// Wakes the sleeping widgets whose cover is gone; with none left asleep, lets the hooks go.
+    fn wake_uncovered(&mut self) {
+        if !COVER_MAY_CHANGE.with(|c| c.replace(false)) {
+            return;
+        }
+        for index in 0..self.widgets.len() {
+            if self.widgets[index].asleep && !self.is_covered(self.widgets[index].window) {
+                self.widgets[index].asleep = false;
+                self.paint(index);
+            }
+        }
+        if self.widgets.iter().all(|w| !w.asleep) {
+            self.unhook();
+        }
+    }
+
+    /// Checks: acts as if a maximized window covered every monitor (`Some(true)`), none (`Some(false)`), or looks
+    /// (`None`).
+    pub fn assume_covered(&mut self, on: Option<bool>) {
+        self.assume_covered = on;
+        COVER_MAY_CHANGE.with(|c| c.set(true));
+    }
+
+    /// How many widgets sleep under a cover (checks).
+    pub fn sleeping(&self) -> usize {
+        self.widgets.iter().filter(|w| w.asleep).count()
+    }
+
+    /// Timer wake-ups handled so far (checks).
+    pub fn wakes(&self) -> u32 {
+        self.wakes
     }
 
     /// Puts what the worker finished on the widgets' canvases.

@@ -75,6 +75,19 @@ pub fn run(args: &[String]) -> i32 {
     let parented = host.windows().iter().all(|&window| unsafe { GetParent(window) }.ok() == Some(parent));
     let saved = host.save_pictures(&folder);
     let showing = memory();
+    // Covered: the timers still due go to sleep within a minute's change at most (the system tile's 3 s here); then
+    // ten seconds without a single wake-up; uncovered, each sleeping widget is drawn again.
+    host.assume_covered(Some(true));
+    pump(&mut host, 4.0);
+    let (_, before_sleep) = host.counts();
+    let wakes = host.wakes();
+    pump(&mut host, 10.0);
+    let covered_wakes = host.wakes() - wakes;
+    let asleep = host.sleeping();
+    host.assume_covered(Some(false));
+    pump(&mut host, 0.5);
+    let (_, after_wake) = host.counts();
+    println!("covered: wake-ups in 10 s {covered_wakes}, asleep {asleep}; uncovered: drawn again {}", after_wake - before_sleep);
     let written = std::fs::read_to_string(data.join(otb_desktop::layout::FILE)).map(|t| t.matches("\"Key\"").count()).unwrap_or(0);
     drop(host);
     pump_plain(3.0);
@@ -101,7 +114,7 @@ pub fn run(args: &[String]) -> i32 {
     println!("widgets shown: {shown}, drawings: {painted}, children of the given parent: {parented}, pictures: {saved}");
 
     println!("private WS MiB: before {before:.1}, shown {showing:.1}, dropped {after:.1}");
-    let ok = steady && shown > 0 && shown == written && parented && saved == shown && painted as usize >= shown;
+    let ok = covered_wakes == 0 && steady && shown > 0 && shown == written && parented && saved == shown && painted as usize >= shown;
     println!("widget host: {}", if ok { "PASS" } else { "FAIL" });
     if ok { 0 } else { 1 }
 }
