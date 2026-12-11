@@ -6,6 +6,7 @@ pub mod glyphs;
 pub mod icon_shape;
 pub mod lru;
 pub mod material;
+pub mod named_glyph;
 pub mod paint_cache;
 pub mod windows_look;
 
@@ -22,6 +23,7 @@ pub use glyphs::{GlyphPathCache, SvgCommand, SvgFigure, WifiMark, figures_to_d2d
 pub use icon_shape::{ICON_SUPERELLIPSE_EXPONENT, IconSquircleCache, build_icon_squircle_contour};
 pub use lru::LruCache;
 pub use windows_look::WindowsLook;
+pub use named_glyph::draw_named_glyph;
 pub use material::{
     DrawCtx, ThemeStyle, TransformGuard, card_edge_stops, card_film_stops, draw_card, draw_film,
     build_linear_gradient_brush, draw_dock_plate, draw_glass_plate, draw_rim, fill_shape, glass_plate_fill, lens_rim_stops, light_dock_stops,
