@@ -140,6 +140,7 @@ mod tests {
     fn layout(items: &[DockItem]) -> DockLayout {
         let inputs = DockInputs {
             screen_width: 1440.0,
+            vertical: false,
             edge_gap: 12.0,
             start_gap: 12.0,
             search_button: true,

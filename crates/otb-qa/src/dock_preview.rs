@@ -91,6 +91,7 @@ pub fn run(args: &[String]) -> i32 {
     };
     let inputs = DockInputs {
         screen_width: (info.rcMonitor.right - info.rcMonitor.left) as f32 / scale,
+        vertical: false,
         edge_gap: 12.0,
         start_gap: 12.0,
         search_button: true,

@@ -1035,6 +1035,7 @@ mod tests {
     fn inputs() -> DockInputs {
         DockInputs {
             screen_width: 1440.0,
+            vertical: false,
             edge_gap: 12.0,
             start_gap: 12.0,
             search_button: true,

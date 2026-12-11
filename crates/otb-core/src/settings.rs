@@ -463,6 +463,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dock_edge_is_clamped_and_dex_keeps_the_dock_at_the_bottom() {
+        let read = |json: &str| serde_json::from_str::<Settings>(json).unwrap();
+        assert_eq!(read(r#"{"DockEdge":0}"#).effective_dock_edge(true), 0);
+        assert_eq!(read(r#"{"DockEdge":9}"#).effective_dock_edge(true), 3);
+        assert_eq!(read(r#"{"DockEdge":-2}"#).effective_dock_edge(true), 0);
+        let dex = read(r#"{"DockEdge":2,"UIVersion":100,"DexDesktop":true}"#);
+        assert_eq!(dex.effective_dock_edge(true), 3, "Dex shows at the bottom");
+        assert_eq!(dex.dock_edge, 2, "the saved edge is kept");
+    }
+
+    #[test]
     fn defaults_and_unregistered_keys_round_trip() {
         let input = r#"{
             "UIVersion": 100,

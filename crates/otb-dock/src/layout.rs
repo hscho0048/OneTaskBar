@@ -1,7 +1,8 @@
 //! Pure geometry of the horizontal (bottom/top) dock: start piece, apps pill, status pill, the overflow split and
 //! hit testing, all in DIPs (`native/src/dock/Dock.cpp:279-386`, `DockOverflowRow.cpp`, `DockSides.cpp:210`).
 //!
-//! Nothing here touches windows or monitors; the surfaces read the result. Dex and vertical docks are separate.
+//! Nothing here touches windows or monitors; the surfaces read the result. A vertical (left/right) dock runs along
+//! the monitor's height with its own status column (`DockSides.cpp:37`); Dex is separate.
 
 pub const HEIGHT: f32 = 44.0;
 pub const APP_PITCH: f32 = 46.0;
@@ -44,7 +45,10 @@ impl ClockMode {
 
 #[derive(Debug, Clone)]
 pub struct DockInputs {
+    /// Length of the monitor along the dock: its width, or its height for a vertical dock.
     pub screen_width: f32,
+    /// Left or right edge (`DockEdge` 0/2): apps and status run down the side.
+    pub vertical: bool,
     pub edge_gap: f32,
     pub start_gap: f32,
     pub search_button: bool,
@@ -94,6 +98,7 @@ pub struct DockLayout {
     unpinned: Vec<bool>,
     pub search_button: bool,
     pub desktops_button: bool,
+    pub vertical: bool,
 }
 
 /// Left edge of the apps pill at its narrowest: start piece, gap, and the media capsule's room.
@@ -105,6 +110,9 @@ pub fn minimum_apps(edge_gap: f32, start_gap: f32, media_space: f32, status_at: 
 impl DockLayout {
     /// `pinned_tray(at, available)` returns the width the pinned tray icons add to the status pill.
     pub fn compute(i: &DockInputs, pinned_tray: impl FnOnce(f32, f32) -> f32) -> Self {
+        if i.vertical {
+            return Self::compute_side(i, pinned_tray);
+        }
         let search = if i.search_button { SEARCH_WIDTH } else { 0.0 };
         let desktops_x = SEARCH_X + search;
         let apps_first = SEARCH_X + search + if i.desktops_button { SEARCH_WIDTH } else { 0.0 };
@@ -177,7 +185,58 @@ impl DockLayout {
             unpinned: i.unpinned.clone(),
             search_button: i.search_button,
             desktops_button: i.desktops_button,
+            vertical: false,
         }
+    }
+
+    /// The vertical dock (`Dock::LayoutSide`): status column of tray, quick, battery, extras and a stacked clock at
+    /// the bottom, apps centred above it. Positions are along the monitor's height.
+    fn compute_side(i: &DockInputs, pinned_tray: impl FnOnce(f32, f32) -> f32) -> Self {
+        let mut flat = DockInputs { vertical: false, ..i.clone() };
+        flat.power = PowerSlot::None;
+        flat.duo_status = false;
+        // A plain fn (not a closure): the same instance of `compute` either way, no endless generic recursion.
+        fn no_tray(_: f32, _: f32) -> f32 {
+            0.0
+        }
+        let mut l = Self::compute(&flat, no_tray);
+        let power_width = if !i.duo_status && i.power != PowerSlot::None { 22.0 } else { 0.0 };
+        let extras = EXTRA_WIDTH * i.extras as f32;
+        let base_status = 2.0 + 22.0 + 34.0 + power_width + extras + 50.0;
+        let pinned = pinned_tray(24.0, (i.screen_width - base_status - 250.0).clamp(24.0, 240.0));
+        let clock_width = match i.clock_mode {
+            ClockMode::Both => 48.0,
+            ClockMode::TimeOnly => 34.0,
+            ClockMode::DateOnly => 20.0,
+        };
+        l.power_width = power_width;
+        l.clock_width = clock_width;
+        l.input_width = 0.0;
+        l.strip_width = 0.0;
+        l.lead = 0.0;
+        l.pinned_tray = pinned;
+        l.quick_x = 24.0 + pinned;
+        l.power_x = 2.0 + 22.0 + 34.0 + pinned;
+        l.input_x = l.power_x;
+        l.extras_x = l.power_x + power_width;
+        l.clock_x = l.extras_x + extras;
+        l.status_width = l.clock_x + clock_width + 2.0;
+        l.status_x = i.screen_width - l.status_width - 12.0;
+        // The overflow split and centring as the bottom dock, against the side status column.
+        let min_apps = minimum_apps(i.edge_gap, i.start_gap, i.media_space, l.status_x);
+        let fixed = l.apps_first + 22.0;
+        let mut capacity = ((fixed.max(l.status_x - min_apps - 12.0) - fixed) / APP_PITCH).floor().max(0.0) as usize;
+        if let Some(forced) = i.forced_capacity.filter(|f| *f > 0) {
+            capacity = capacity.min(forced);
+        }
+        let total = i.unpinned.len();
+        (l.visible, l.hidden) = if total > capacity && capacity > 0 { (capacity - 1, total - (capacity - 1)) } else { (total, 0) };
+        l.more_x = l.apps_first + APP_PITCH * l.visible as f32 + APP_GROUP_GAP;
+        l.apps_width = l.apps_first + APP_PITCH * (l.visible + usize::from(l.hidden > 0)) as f32 + TRAILING;
+        l.apps_x = min_apps.max(((i.screen_width - l.apps_width) / 2.0).min(l.status_x - l.apps_width - 12.0));
+        l.start_x = l.apps_x - i.start_gap - START_SIZE;
+        l.vertical = true;
+        l
     }
 
     /// Left of app `index` on the pill: pitch steps plus the group gap before an unpinned app.
@@ -208,6 +267,9 @@ impl DockLayout {
 
     /// What is under `dip` (x on the status window), `Dock::HitStatus`.
     pub fn hit_status(&self, dip: f32) -> StatusHit {
+        if self.vertical {
+            return self.hit_side_status(dip);
+        }
         if self.strip_width > 0.0 && dip >= self.clock_x + self.clock_width && dip < self.status_width {
             return StatusHit::DesktopStrip;
         }
@@ -234,6 +296,30 @@ impl DockLayout {
         }
         if dip < self.clock_x {
             let index = (((dip - self.extras_x) / EXTRA_WIDTH) as usize).min(self.extras.saturating_sub(1));
+            return StatusHit::Extra(index);
+        }
+        StatusHit::Clock
+    }
+
+    /// What is under `dip` (y on the side status window), `Dock::SideStatusHit`.
+    fn hit_side_status(&self, dip: f32) -> StatusHit {
+        if dip < 2.0 || dip >= self.status_width - 2.0 {
+            return StatusHit::None;
+        }
+        if dip < 24.0 {
+            return StatusHit::Tray;
+        }
+        if dip < self.quick_x {
+            return StatusHit::None;
+        }
+        if dip < self.power_x {
+            return StatusHit::Quick;
+        }
+        if dip < self.extras_x {
+            return StatusHit::Power;
+        }
+        if dip < self.clock_x && self.extras > 0 {
+            let index = (((dip - self.extras_x) / EXTRA_WIDTH) as usize).min(self.extras - 1);
             return StatusHit::Extra(index);
         }
         StatusHit::Clock
@@ -269,6 +355,7 @@ mod tests {
     fn inputs(apps: usize) -> DockInputs {
         DockInputs {
             screen_width: 1440.0,
+            vertical: false,
             edge_gap: 12.0,
             start_gap: 12.0,
             search_button: true,
@@ -286,6 +373,27 @@ mod tests {
             desktop_strip: false,
             extras: 0,
         }
+    }
+
+    #[test]
+    fn a_vertical_dock_stacks_its_status_column_at_the_bottom_of_the_side() {
+        let side = DockInputs { screen_width: 1080.0, vertical: true, extras: 1, ..inputs(5) };
+        let l = DockLayout::compute(&side, |at, available| {
+            assert_eq!((at, available), (24.0, 240.0), "tray at 24, at most 240");
+            24.0
+        });
+        // DockSides.cpp:42-51: battery 22, a tray icon 24, one extra 24, both-lines clock 48.
+        assert_eq!((l.quick_x, l.power_x, l.extras_x, l.clock_x), (48.0, 82.0, 104.0, 128.0));
+        assert_eq!(l.status_width, 128.0 + 48.0 + 2.0);
+        assert_eq!(l.status_x, 1080.0 - l.status_width - 12.0);
+        assert!((l.apps_x - (1080.0 - l.apps_width) / 2.0).abs() < 0.01, "centred along the height");
+        assert_eq!(l.start_x, l.apps_x - 12.0 - START_SIZE);
+        let hits: Vec<_> = [1.0, 10.0, 30.0, 60.0, 90.0, 110.0, 150.0, 177.0].iter().map(|d| l.hit_status(*d)).collect();
+        use StatusHit::*;
+        assert_eq!(hits, [None, Tray, None, Quick, Power, Extra(0), Clock, None]);
+        // Not enough height: apps go behind the "more" key, as on the bottom.
+        let short = DockLayout::compute(&DockInputs { screen_width: 600.0, unpinned: vec![false; 12], ..side }, |_, _| 0.0);
+        assert!(short.hidden > 0 && short.apps_x + short.apps_width <= short.status_x - 12.0 + 0.01);
     }
 
     #[test]

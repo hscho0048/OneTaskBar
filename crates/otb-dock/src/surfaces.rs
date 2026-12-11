@@ -307,6 +307,7 @@ mod tests {
     fn boxes_sit_on_the_work_area_bottom_and_scale_with_dpi() {
         let inputs = DockInputs {
             screen_width: 1440.0,
+            vertical: false,
             edge_gap: 12.0,
             start_gap: 12.0,
             search_button: true,
