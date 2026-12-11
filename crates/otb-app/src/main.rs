@@ -211,6 +211,14 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     let mut last_check = std::time::Instant::now();
     let started = std::time::Instant::now();
     let mut tray_logged = false;
+    // A full-screen app in front: the dock and its reveal strip go away (feeds stopped) until it leaves.
+    let _fullscreen_watch = control::FullscreenWatch::start(control.hwnd());
+    let mut concealed = false;
+    if control::fullscreen_now() {
+        dock.hide();
+        concealed = true;
+        tracing::info!("full screen at start: dock concealed");
+    }
 
     let pacer = FramePacer::new();
     let mut msg = MSG::default();
@@ -224,6 +232,17 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+        }
+        if let Some(fullscreen) = control::take_fullscreen()
+            && fullscreen != concealed
+        {
+            concealed = fullscreen;
+            if fullscreen {
+                dock.hide();
+            } else {
+                dock.show(&mut comp, &device)?;
+            }
+            tracing::info!(fullscreen, "dock concealed for a full-screen app");
         }
         let events = control::take_events();
         if events & control::TASKBAR_CREATED != 0 {

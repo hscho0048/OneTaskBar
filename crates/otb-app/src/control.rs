@@ -7,6 +7,10 @@ use std::cell::Cell;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::Shell::{
+    ABM_NEW, ABM_REMOVE, ABN_FULLSCREENAPP, APPBARDATA, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+    SHAppBarMessage, SHQueryUserNotificationState,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EVENT_OBJECT_SHOW, EVENT_OBJECT_STATECHANGE, FindWindowW, GetClassNameW,
     GetWindowThreadProcessId, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, PBT_APMRESUMEAUTOMATIC, PostQuitMessage, RegisterClassW,
@@ -24,9 +28,48 @@ pub const INPUT_CHANGED: u32 = 4;
 /// Settings, display, theme or DPI changed, or a taskbar window showed or changed state: check the hold.
 pub const SHELL_CHANGED: u32 = 8;
 
+/// The appbar notice message (`ABN_FULLSCREENAPP` arrives through it).
+pub const APPBAR: u32 = WM_APP + 92;
+
 thread_local! {
+    /// A full-screen app came (true) or went (false) since the last look; `None` for no change.
+    static FULLSCREEN: Cell<Option<bool>> = const { Cell::new(None) };
     static EVENTS: Cell<u32> = const { Cell::new(0) };
     static TASKBAR_MESSAGE: Cell<u32> = const { Cell::new(0) };
+}
+
+/// The full-screen state reported since the last call, if any.
+pub fn take_fullscreen() -> Option<bool> {
+    FULLSCREEN.with(Cell::take)
+}
+
+/// Whether a full-screen app (a game, a video, a presentation) is in front now (`SHQueryUserNotificationState`).
+pub fn fullscreen_now() -> bool {
+    // SAFETY: a plain state query.
+    unsafe { SHQueryUserNotificationState() }.is_ok_and(|state| matches!(state, QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE))
+}
+
+/// Registers the control window as an appbar that reserves nothing, only to hear `ABN_FULLSCREENAPP`
+/// (`Dock::Reserve`'s notices); removed in `Drop`.
+pub struct FullscreenWatch {
+    window: HWND,
+}
+
+impl FullscreenWatch {
+    pub fn start(window: HWND) -> Self {
+        let mut data = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: window, uCallbackMessage: APPBAR, ..Default::default() };
+        // SAFETY: registers this app's own window; no area is asked for.
+        unsafe { SHAppBarMessage(ABM_NEW, &mut data) };
+        Self { window }
+    }
+}
+
+impl Drop for FullscreenWatch {
+    fn drop(&mut self) {
+        let mut data = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: self.window, ..Default::default() };
+        // SAFETY: removes the registration made in `start`.
+        unsafe { SHAppBarMessage(ABM_REMOVE, &mut data) };
+    }
 }
 
 /// What happened since the last call (bits above).
@@ -75,6 +118,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             return LRESULT(1);
         }
         WM_INPUTLANGCHANGE => note(INPUT_CHANGED),
+        APPBAR if wparam.0 as u32 == ABN_FULLSCREENAPP => {
+            FULLSCREEN.with(|f| f.set(Some(lparam.0 != 0)));
+            return LRESULT(0);
+        }
         NOTICE if wparam.0 == otb_shell::start_key_hook::CMD_INPUT_CHANGED => {
             note(INPUT_CHANGED);
             return LRESULT(0);
@@ -191,5 +238,14 @@ mod tests {
         }
         assert_eq!(take_events(), TIME_CHANGED | INPUT_CHANGED | TASKBAR_CREATED | SHELL_CHANGED, "intl settings also re-check the hold");
         assert_eq!(take_events(), 0);
+        // A full-screen app's notice: the last state wins, read once.
+        // SAFETY: direct calls of this window's procedure.
+        unsafe {
+            procedure(control.hwnd(), APPBAR, WPARAM(ABN_FULLSCREENAPP as usize), LPARAM(1));
+            procedure(control.hwnd(), APPBAR, WPARAM(ABN_FULLSCREENAPP as usize), LPARAM(0));
+            procedure(control.hwnd(), APPBAR, WPARAM(ABN_FULLSCREENAPP as usize), LPARAM(1));
+        }
+        assert_eq!(take_fullscreen(), Some(true));
+        assert_eq!(take_fullscreen(), None);
     }
 }
