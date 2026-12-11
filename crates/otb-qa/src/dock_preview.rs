@@ -278,6 +278,15 @@ pub fn run(args: &[String]) -> i32 {
         otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} page", otb_launcher::detail::RADIUS, otb_launcher::PanelStyle::Rise, page).ok()
     }).flatten();
     let mut sound_step = 0u8;
+    // `--overview`: the desktop overview at 1 s over this PC's windows (commands only close it). With
+    // `--overview-release` the memory is read before, open, hidden and after the release, and once dropped.
+    let overview_release = args.iter().any(|a| a == "--overview-release");
+    let mut overview = (overview_release || args.iter().any(|a| a == "--overview")).then(|| {
+        let mut sheet = otb_launcher::overview::Overview::new();
+        sheet.set_probing(true);
+        otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} overview", 0.0, otb_launcher::PanelStyle::Appear, sheet).ok()
+    }).flatten();
+    let mut overview_step = 0u8;
     let mut quick_rest = 0u64;
     let mut calendar_rest = 0u64;
     // `--topbar`: the top status bar along the top as well.
@@ -521,6 +530,34 @@ pub fn run(args: &[String]) -> i32 {
             row.set_line(Some(otb_launcher::now_bar::NowBarDock { monitor, start }), now_bar.as_ref().and_then(|b| b.capsule_right()));
             row.frame(&mut comp, &device);
         }
+        if let Some(panel) = &mut overview {
+            let at = started.elapsed();
+            if overview_step == 0 && at >= Duration::from_secs(1) {
+                overview_step = 1;
+                if overview_release {
+                    println!("before the overview: {}", memory(&device));
+                }
+                let _ = panel.open(&mut comp, &device, dock_side);
+                println!("overview open: {}", panel.visible());
+            } else if overview_step == 1 && at >= Duration::from_millis(2500) {
+                overview_step = 2;
+                if overview_release {
+                    println!("overview open: {}", memory(&device));
+                    panel.close();
+                }
+            } else if overview_release && overview_step == 2 && at >= Duration::from_secs(4) {
+                overview_step = 3;
+                println!("hidden, surfaces kept ({}): {}", panel.holds_surfaces(), memory(&device));
+            } else if overview_release && overview_step == 3 && at >= Duration::from_secs(5) + otb_launcher::panel::RELEASE_AFTER {
+                overview_step = 4;
+                println!("released ({}): {}", !panel.holds_surfaces(), memory(&device));
+            }
+            panel.frame(&mut comp, &device);
+        }
+        if overview_release && overview_step == 4 && overview.is_some() && started.elapsed() >= Duration::from_secs(7) + otb_launcher::panel::RELEASE_AFTER {
+            overview = None;
+            println!("overview dropped: {}", memory(&device));
+        }
         if let Some(panel) = &mut sound_page {
             if sound_step == 0 && started.elapsed() >= Duration::from_secs(1) {
                 sound_step = 1;
@@ -721,7 +758,7 @@ pub fn run(args: &[String]) -> i32 {
             actions.push(action);
         }
         // The island moves in step with the display, as in the app's loop.
-        if animating || island.as_ref().is_some_and(|i| i.animating()) || calendar.as_ref().is_some_and(|c| c.animating()) || quick.as_ref().is_some_and(|q| q.animating()) || notice_panel.as_ref().is_some_and(|n| n.animating()) || now_bar.as_ref().is_some_and(|b| b.animating()) || start_panel.as_ref().is_some_and(|s| s.animating()) || search_panel.as_ref().is_some_and(|s| s.animating()) || sound_page.as_ref().is_some_and(|s| s.animating()) {
+        if animating || island.as_ref().is_some_and(|i| i.animating()) || calendar.as_ref().is_some_and(|c| c.animating()) || quick.as_ref().is_some_and(|q| q.animating()) || notice_panel.as_ref().is_some_and(|n| n.animating()) || now_bar.as_ref().is_some_and(|b| b.animating()) || start_panel.as_ref().is_some_and(|s| s.animating()) || search_panel.as_ref().is_some_and(|s| s.animating()) || sound_page.as_ref().is_some_and(|s| s.animating()) || overview.as_ref().is_some_and(|s| s.animating()) {
             frames += 1;
             pacer.wait_frame();
             continue;
@@ -764,6 +801,9 @@ pub fn run(args: &[String]) -> i32 {
         }
         if let Some(w) = search_panel.as_ref().and_then(|s| s.next_wake()) {
             wait = wait.min(w);
+        }
+        if overview.is_some() && (overview_step < 2 || (overview_release && overview_step < 5)) {
+            wait = wait.min(Duration::from_millis(50));
         }
         if sound_page.is_some() && sound_step < 1 {
             wait = wait.min(Duration::from_millis(50));

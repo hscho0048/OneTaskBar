@@ -187,6 +187,8 @@ enum PanelIntent {
     Notices,
     Start,
     Drawer,
+    /// The desktop overview (toggles).
+    Overview,
     /// A quick settings page in place of quick settings.
     Page(otb_launcher::detail::Page),
     /// The search window with this question typed.
@@ -260,7 +262,8 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                     s.take_start = false;
                     s.take_search = false;
                     s.switcher_enabled = false;
-                    s.task_view_enabled = false;
+                    // Win+Tab opens the overview in replace mode, unless the settings keep Windows' task view.
+                    s.task_view_enabled = replace.is_some() && !settings.native_task_view;
                 });
             }
             None => tracing::warn!("start key hook not installed"),
@@ -348,6 +351,9 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     let mut search_panel: Option<otb_launcher::Panel<otb_launcher::search::Search>> = None;
     // All apps (`AppDrawer`): from Start's "모든 앱" and the search window's "앱 화면".
     let mut drawer: Option<otb_launcher::Panel<otb_launcher::drawer::Drawer>> = None;
+    // The desktop overview (`Overview`): made on first use, its surfaces released 30 s after it hides.
+    let mut overview: Option<otb_launcher::Panel<otb_launcher::overview::Overview>> = None;
+    let mut intents_early: Vec<PanelIntent> = Vec::new();
     // The quick settings pages (`DetailPanel`): the sound page from the players' output keys.
     let mut detail: Option<otb_launcher::Panel<otb_launcher::detail::Detail>> = None;
     let quick_services = otb_launcher::QuickServices {
@@ -587,6 +593,9 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             tray_logged = true;
             tracing::info!(tray_icons = dock.tray_count(), replace = takeover.is_some(), "tray after start");
         }
+        if events & control::TASK_VIEW != 0 {
+            intents_early.push(PanelIntent::Overview);
+        }
         if events & control::INPUT_CHANGED != 0 {
             dock.input_changed();
             others.iter().for_each(|(_, d)| d.input_changed());
@@ -680,12 +689,16 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                 }
             }
         }
-        let mut intents: Vec<PanelIntent> = Vec::new();
+        let mut intents: Vec<PanelIntent> = std::mem::take(&mut intents_early);
         for action in actions {
             match action {
                 // The start piece (`SetStartAction`): Windows' own Start with NativeStartButton, else this app's.
                 DockAction::StartClick if settings.system_start => otb_shell::start_key_hook::system_start(),
                 DockAction::StartClick => intents.push(PanelIntent::Start),
+                // The desktops key (`desktopsAction`): the overview in replace mode, else (or with NativeTaskView) Windows'
+                // task view, as C++.
+                DockAction::Click(otb_dock::layout::ItemHit::Desktops) if replacing && !settings.native_task_view => intents.push(PanelIntent::Overview),
+                DockAction::Click(otb_dock::layout::ItemHit::Desktops) => otb_shell::start_key_hook::system_chord(otb_shell::start_key::VK_TAB),
                 DockAction::StatusClick(otb_dock::layout::StatusHit::Quick) => intents.push(PanelIntent::Quick),
                 // The clock: the notification centre (`ToggleNotifications`). As in C++ (`main.cpp`): the dock's clock opens
                 // the notification centre, the top bar's clock the calendar (`top->openCalendar`).
@@ -746,6 +759,10 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                     otb_launcher::detail::DetailRequest::Back => intents.push(PanelIntent::Quick),
                 }
             }
+        }
+        if let Some(panel) = &mut overview {
+            panel.frame(&mut comp, &device);
+            animating |= panel.animating();
         }
         if let Some(panel) = &mut drawer {
             panel.frame(&mut comp, &device);
@@ -831,6 +848,36 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                         panel.set_owned(vec![status]);
                         if let Err(e) = panel.toggle(&mut comp, &device, dock_side(&settings)) {
                             tracing::warn!(%e, "notification centre not shown");
+                        }
+                    }
+                }
+                PanelIntent::Overview => {
+                    if overview.is_none() {
+                        overview = otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} 데스크톱 전환", 0.0, otb_launcher::PanelStyle::Appear, otb_launcher::overview::Overview::new())
+                            .inspect_err(|e| tracing::warn!(%e, "overview"))
+                            .ok();
+                    }
+                    if let Some(panel) = &mut overview {
+                        if !panel.visible() {
+                            // Panels and popups close before it appears (`prepare`).
+                            quick.iter_mut().for_each(|q| q.hide_now());
+                            notice_panel.iter_mut().for_each(|n| n.hide_now());
+                            calendar.iter_mut().for_each(|d| d.hide_now());
+                            start_panel.iter_mut().for_each(|p| p.hide_now());
+                            search_panel.iter_mut().for_each(|p| p.hide_now());
+                            drawer.iter_mut().for_each(|p| p.hide_now());
+                            detail.iter_mut().for_each(|p| p.hide_now());
+                        }
+                        panel.set_look(style, motion);
+                        // The pointer's monitor.
+                        let mut cursor = windows::Win32::Foundation::POINT::default();
+                        // SAFETY: plain cursor query.
+                        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut cursor) };
+                        // SAFETY: plain monitor query.
+                        let under = unsafe { windows::Win32::Graphics::Gdi::MonitorFromPoint(cursor, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY) };
+                        let side = otb_launcher::DockSide { monitor: under, ..dock_side(&settings) };
+                        if let Err(e) = panel.toggle(&mut comp, &device, side) {
+                            tracing::warn!(%e, "overview not shown");
                         }
                     }
                 }
@@ -935,7 +982,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             pacer.wait_frame();
             continue;
         }
-        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(start_panel.as_ref().and_then(|p| p.next_wake())).chain(search_panel.as_ref().and_then(|p| p.next_wake())).chain(drawer.as_ref().and_then(|p| p.next_wake())).chain(detail.as_ref().and_then(|p| p.next_wake())).chain(now_bar.as_ref().and_then(|b| b.next_wake())).chain(chips.as_ref().and_then(|c| c.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
+        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(start_panel.as_ref().and_then(|p| p.next_wake())).chain(search_panel.as_ref().and_then(|p| p.next_wake())).chain(drawer.as_ref().and_then(|p| p.next_wake())).chain(detail.as_ref().and_then(|p| p.next_wake())).chain(overview.as_ref().and_then(|p| p.next_wake())).chain(now_bar.as_ref().and_then(|b| b.next_wake())).chain(chips.as_ref().and_then(|c| c.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
         let mut wait = next.map_or(INFINITE, |w| w.min(Duration::from_secs(3600)).as_millis() as u32);
         if tray_pending.is_some() {
             // Waiting for the revealed taskbar's rescan.
@@ -969,6 +1016,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     drop(search_panel);
     drop(drawer);
     drop(detail);
+    drop(overview);
     drop(calendar);
     otb_launcher::panel::shutdown_hook();
     drop(top_bar);

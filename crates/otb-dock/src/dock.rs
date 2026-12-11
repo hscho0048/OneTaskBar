@@ -1267,7 +1267,6 @@ impl Dock {
     /// Carries out what the dock does itself (`Dock::Click`) and reports every action to the owner.
     fn act(&mut self, action: DockAction) {
         self.outbox.push(action);
-        use otb_shell::start_key::VK_TAB;
         use otb_shell::start_key_hook::system_chord;
         match action {
             DockAction::Click(ItemHit::App(i)) => {
@@ -1276,7 +1275,6 @@ impl Dock {
                 }
             }
             DockAction::Click(ItemHit::Search) => system_chord(u32::from(b'S')),
-            DockAction::Click(ItemHit::Desktops) => system_chord(VK_TAB),
             // The key toggles the panel at once (next frame, where the composition is at hand).
             DockAction::Click(ItemHit::More) => self.more_at = Some(Instant::now()),
             // Resting on the key opens the panel after 220 ms and keeps an open one; leaving lets it close.

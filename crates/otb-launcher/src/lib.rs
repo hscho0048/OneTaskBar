@@ -4,6 +4,7 @@ pub mod activity_chips;
 pub mod calendar;
 pub mod detail;
 pub mod drawer;
+pub mod overview;
 pub mod search;
 pub mod start;
 pub mod media_card;

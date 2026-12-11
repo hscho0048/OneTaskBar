@@ -27,6 +27,8 @@ pub const TIME_CHANGED: u32 = 2;
 pub const INPUT_CHANGED: u32 = 4;
 /// Settings, display, theme or DPI changed, or a taskbar window showed or changed state: check the hold.
 pub const SHELL_CHANGED: u32 = 8;
+/// Win+Tab, taken from Windows by the keyboard hook: the overview.
+pub const TASK_VIEW: u32 = 16;
 
 /// The appbar notice message (`ABN_FULLSCREENAPP` arrives through it).
 pub const APPBAR: u32 = WM_APP + 92;
@@ -120,6 +122,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
         WM_INPUTLANGCHANGE => note(INPUT_CHANGED),
         APPBAR if wparam.0 as u32 == ABN_FULLSCREENAPP => {
             FULLSCREEN.with(|f| f.set(Some(lparam.0 != 0)));
+            return LRESULT(0);
+        }
+        NOTICE if wparam.0 == otb_shell::start_key_hook::CMD_TASK_VIEW => {
+            note(TASK_VIEW);
             return LRESULT(0);
         }
         NOTICE if wparam.0 == otb_shell::start_key_hook::CMD_INPUT_CHANGED => {

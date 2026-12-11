@@ -183,6 +183,10 @@ pub trait PanelContent {
     fn left(&mut self) {}
     /// The panel's surfaces were let go after it stayed hidden: device pictures the content keeps go too.
     fn released(&mut self) {}
+    /// True for a sheet over the whole monitor (the overview): no work-area clamp, no dock band, at the corner.
+    fn covers_monitor(&self) -> bool {
+        false
+    }
     /// Pointer messages (panel DIPs) before the buttons see them; true when used (a slider drag).
     fn pointer(&mut self, _message: u32, _at: Point) -> bool {
         false
@@ -399,7 +403,7 @@ impl<C: PanelContent> Panel<C> {
     }
 
     /// Hidden for [`RELEASE_AFTER`]: the drawing surfaces and caches are let go (made again at the next opening).
-    fn release_idle(&mut self, now: Instant) {
+    fn release_idle(&mut self, now: Instant, comp: &WinComp, device: &GraphicsDevice) {
         let Some(at) = self.hidden_at else { return };
         if now.saturating_duration_since(at) < RELEASE_AFTER || self.surface.visible() {
             return;
@@ -411,6 +415,10 @@ impl<C: PanelContent> Panel<C> {
         self.paint_cache.clear();
         self.glyphs.clear();
         self.formats = None;
+        // The driver keeps the freed surfaces' memory pooled until asked to give it back (`IDXGIDevice3::Trim`, then
+        // the composition device's): without it a full-monitor sheet's surfaces stay counted after their release.
+        device.trim();
+        comp.trim();
         tracing::debug!(title = %self.title(), "panel surfaces released");
     }
 
@@ -586,10 +594,14 @@ impl<C: PanelContent> Panel<C> {
         self.height = ph.min(work.height().max(1.0));
         let placing = Placing { work, screen: (sw, sh), origin: (m.left, m.top), scale: s, band: dock.band, vertical: dock.edge == 0 || dock.edge == 2 };
         let mut at = self.content.position((self.width, self.height), &placing);
+        let covers = self.content.covers_monitor();
+        if covers {
+            (self.width, self.height, at) = (sw, sh, Point::new(0.0, 0.0));
+        }
         if mirrored {
             at.y = sh - at.y - self.height;
         }
-        if (dock.edge == 0 || dock.edge == 2) && self.content.mirrors() && self.top_side == 0 {
+        if !covers && (dock.edge == 0 || dock.edge == 2) && self.content.mirrors() && self.top_side == 0 {
             at = Point::new(if dock.edge == 0 { work.left } else { work.right - self.width }, at.y.clamp(work.top, (work.bottom - self.height).max(work.top)));
         }
         if self.top_side == 1 || self.top_side == 2 {
@@ -787,7 +799,7 @@ impl<C: PanelContent> Panel<C> {
             }
         }
         let now = Instant::now();
-        self.release_idle(now);
+        self.release_idle(now, comp, device);
         if self.surface.visible() && !self.closing && self.content.poll() {
             self.dirty = true;
         }
@@ -1053,6 +1065,39 @@ impl Painter<'_, '_> {
                 None,
             )
         };
+    }
+
+    /// A picture filling `rect` cut to a G2 shape of `corner` (`draw::Cover`): the source cropped to the rect's shape.
+    pub fn cover(&mut self, bitmap: &windows::Win32::Graphics::Direct2D::ID2D1Bitmap, rect: Rect, corner: f32) -> WinResult<()> {
+        let shape = build_contour(rect, CornerShape::g2(corner)).to_d2d_geometry(self.dc.factory)?;
+        // SAFETY: the picture cut to the shape on the live context; the layer is popped below.
+        unsafe {
+            let size = bitmap.GetSize();
+            let k = (size.width / rect.width()).min(size.height / rect.height());
+            let (sw, sh) = (rect.width() * k, rect.height() * k);
+            let source = D2D_RECT_F { left: (size.width - sw) / 2.0, top: (size.height - sh) / 2.0, right: (size.width + sw) / 2.0, bottom: (size.height + sh) / 2.0 };
+            let params = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: D2D_RECT_F { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom },
+                geometricMask: std::mem::ManuallyDrop::new(Some(shape.cast()?)),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            self.dc.ctx.PushLayer(&params, None);
+            self.dc.ctx.DrawBitmap(
+                bitmap,
+                Some(&D2D_RECT_F { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom }),
+                1.0,
+                windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                Some(&source),
+                None,
+            );
+            self.dc.ctx.PopLayer();
+            drop(std::mem::ManuallyDrop::into_inner(params.geometricMask));
+        }
+        Ok(())
     }
 
     /// The film face (`material::Film`): a row's quieter plate.
