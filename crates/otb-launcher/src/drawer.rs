@@ -215,7 +215,7 @@ impl PanelContent for Drawer {
         })?;
         let hidden = self.hidden_present();
         if hidden > 0 || self.show_hidden {
-            let text = if self.show_hidden { otb_i18n::t("숨긴 앱 감추기") } else { format!("{} {hidden}{}", otb_i18n::t("숨긴 앱"), if otb_i18n::is_korean() { "개" } else { "" }) };
+            let text = if self.show_hidden { otb_i18n::t("숨긴 앱 감추기") } else { otb_i18n::t(&format!("숨긴 앱 {hidden}개")) };
             let pill = p.text_width(&text, 13.0, 400) + 24.0;
             let toggle = Rect::from_ltrb(close.left - 8.0 - pill, TOP + 5.0, close.left - 8.0, TOP + 37.0);
             p.press(HIDDEN_TOGGLE, toggle, |p| {

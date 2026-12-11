@@ -332,7 +332,7 @@ impl Search {
                 row
             });
             card(self, p, otb_i18n::t("웹"), &mut |s, _p, top| {
-                let text = if otb_search::url::looks_like_site(&s.query) { format!("{} {}", s.query, otb_i18n::t("열기")) } else { format!("{} {} {}", otb_i18n::t("웹에서"), s.query, otb_i18n::t("검색")) };
+                let text = if otb_search::url::looks_like_site(&s.query) { otb_i18n::t(&format!("{} 열기", s.query)) } else { otb_i18n::t(&format!("웹에서 {} 검색", s.query)) };
                 s.items.push(Item { kind: Kind::Web, id: WEB_ID, rect: Rect::from_ltrb(PAD, top, width - PAD, top + 41.0), text, detail: String::new() });
                 s.navigation.push(WEB_ID);
                 top + 41.0

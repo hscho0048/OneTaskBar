@@ -284,7 +284,7 @@ impl PanelContent for Start {
             y += 40.0;
         } else {
             p.label(&otb_i18n::t("고정됨"), 16.0, 600, TextAlign::Leading, Rect::from_ltrb(LEFT + 8.0, y, right - 8.0, y + HEADING), ink)?;
-            let all = format!("{}  ›", otb_i18n::t("모든 앱"));
+            let all = otb_i18n::t("모든 앱  ›");
             let pill = p.text_width(&all, 13.0, 400) + 24.0;
             let action = Rect::from_ltrb(right - 8.0 - pill, y + 1.5, right - 8.0, y + 32.5);
             p.press(ALL_APPS, action, |p| {

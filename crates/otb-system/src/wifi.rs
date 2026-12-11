@@ -306,7 +306,7 @@ impl Win32WifiBackend {
 fn error_text(code: u32) -> String {
     let text = windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(code)).message();
     let text = text.trim_end().to_string();
-    if text.is_empty() { format!("{} {code}", otb_i18n::t("오류")) } else { text }
+    if text.is_empty() { otb_i18n::t(&format!("오류 {code}")) } else { text }
 }
 
 /// Whether an attempt's end removes its profile: only the one made here for that attempt, and only on failure
@@ -415,7 +415,7 @@ impl Win32WifiBackend {
         let profile = match &req.profile_name {
             Some(name) if !name.is_empty() => name.clone(),
             _ => {
-                let xml = build_wlan_profile_xml(req).map_err(|e| e.to_string())?;
+                let xml = build_wlan_profile_xml(req).map_err(|e| otb_i18n::t(&e.to_string()))?;
                 // UTF-16 is never longer in units than UTF-8 in bytes: the room is made once.
                 let mut wide = Zeroizing::new(Vec::<u16>::with_capacity(xml.len() + 1));
                 wide.extend(xml.encode_utf16());

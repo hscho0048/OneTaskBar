@@ -582,7 +582,7 @@ impl Detail {
         p.film(r, 22.0)?;
         let (x0, x1) = (r.left + 13.0, r.right - 13.0);
         let mut y = r.top + 13.0;
-        let label = format!("{} {}", self.wifi.networks[i].name, otb_i18n::t("비밀번호"));
+        let label = otb_i18n::t(&format!("{} 비밀번호", self.wifi.networks[i].name));
         p.label(&label, 13.0, 400, TextAlign::Leading, Rect::from_ltrb(x0, y, x1, y + 18.0), ink)?;
         y += 28.0;
         let field = Rect::from_ltrb(x0, y, x1, y + 38.0);
@@ -816,7 +816,7 @@ impl PanelContent for Detail {
             }
             OUTPUTS..PEERS => {
                 if let Some(output) = self.audio.endpoints.get((id - OUTPUTS) as usize) {
-                    self.status = format!("{} {}", output.name, otb_i18n::t("(으)로 바꾸는 중…"));
+                    self.status = otb_i18n::t("출력 장치를 전환하는 중…");
                     self.send(AudioCommand::SetDefaultEndpoint(output.id.clone()));
                 }
             }
@@ -935,6 +935,14 @@ mod tests {
         assert_eq!(d.status, "페어링 중…");
         settle(&mut d);
         assert_eq!(d.status, "페어링했습니다");
+    }
+
+    #[test]
+    fn composed_lines_translate_by_their_pieces() {
+        use otb_i18n::{Language, translate};
+        assert_eq!(translate(Language::English, "Home&5G 비밀번호"), "Home&5G Password");
+        assert_eq!(translate(Language::English, "페어링했습니다"), "Paired");
+        assert!(!translate(Language::English, "저장하지 않았습니다. 비밀번호를 다시 입력해 주세요.").chars().any(|c| ('가'..='힣').contains(&c)));
     }
 
     #[test]
