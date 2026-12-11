@@ -99,7 +99,8 @@ impl Weather {
         });
     }
 
-    /// Asks for a report on a worker when one is due; `done` runs there when it is in (or failed).
+    /// Asks for a report on a worker when one is due; `done` runs there when it is in (or failed). Called only while a
+    /// weather or rain tile is shown (as the C++ asked from the tile's drawing): no tile, no location read, no request.
     pub fn request(&self, done: impl FnOnce() + Send + 'static) {
         let due = self.with(|s| {
             if s.busy || s.next_at.is_some_and(|at| Instant::now() < at) || !Self::configured() {
@@ -212,7 +213,12 @@ impl Weather {
     }
 }
 
-/// HTTPS GET with a 10 s limit and a 256 KiB cap (C# Download); `None` unless the answer is 200.
+/// The most an answer may hold; a longer one counts as a failure.
+const MAX_BODY: usize = 1024 * 1024;
+
+/// HTTPS GET to one of the fixed hosts above (TLS only, never redirected from HTTPS to HTTP) with a 10 s limit (C#
+/// Download); `None` unless the answer is 200 and within `MAX_BODY`. A failure is never logged with its path (it may
+/// hold the key).
 fn download(host: &str, path: &str) -> Option<Vec<u8>> {
     use windows::Win32::Networking::WinHttp::*;
     use windows::core::{HSTRING, w};
@@ -230,6 +236,8 @@ fn download(host: &str, path: &str) -> Option<Vec<u8>> {
     unsafe {
         let session = open(WinHttpOpen(w!("One TaskBar"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0))?;
         WinHttpSetTimeouts(session.0, 10_000, 10_000, 10_000, 10_000).ok()?;
+        let policy = crate::software_update::REDIRECT_POLICY;
+        WinHttpSetOption(Some(session.0), WINHTTP_OPTION_REDIRECT_POLICY, Some(&policy.to_ne_bytes())).ok()?;
         let connection = open(WinHttpConnect(session.0, &HSTRING::from(host), INTERNET_DEFAULT_HTTPS_PORT, 0))?;
         let request = open(WinHttpOpenRequest(connection.0, w!("GET"), &HSTRING::from(path), None, None, std::ptr::null(), WINHTTP_FLAG_SECURE))?;
         WinHttpSendRequest(request.0, None, None, 0, 0, 0).ok()?;
@@ -242,8 +250,11 @@ fn download(host: &str, path: &str) -> Option<Vec<u8>> {
         let mut body = Vec::new();
         loop {
             let mut available = 0u32;
-            if WinHttpQueryDataAvailable(request.0, &mut available).is_err() || available == 0 || body.len() >= 262_144 {
+            if WinHttpQueryDataAvailable(request.0, &mut available).is_err() || available == 0 {
                 break;
+            }
+            if body.len() + available as usize > MAX_BODY {
+                return None;
             }
             let mut chunk = vec![0u8; available as usize];
             let mut read = 0u32;

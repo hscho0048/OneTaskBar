@@ -42,23 +42,23 @@ fn load_todo() -> Vec<String> {
     todo_items(otb_storage::DataStore::from_env().load_value(TODO_FILE).ok().flatten().as_ref())
 }
 
-/// Removes the `index`th reminder (counted as the list shows them) under the store's locks; false when it was not there
-/// or the file could not be written (the C# app running, or the disk).
-pub fn finish_todo(index: usize) -> bool {
+/// Removes the `index`th non-blank reminder of `file` when it still reads `shown` (trimmed and cut as the list shows it).
+fn remove_shown(file: &mut Value, index: usize, shown: &str) -> bool {
+    let Value::Array(values) = file else { return false };
+    let at = values.iter().enumerate().filter(|(_, v)| v.as_str().is_some_and(|t| !t.trim().is_empty())).nth(index).map(|(at, _)| at);
+    let Some(at) = at.filter(|&at| values[at].as_str().is_some_and(|t| t.trim().chars().take(TODO_TEXT).eq(shown.chars()))) else { return false };
+    values.remove(at);
+    true
+}
+
+/// Removes the `index`th reminder (counted as the list shows them) under the store's locks, only when it still reads
+/// `shown` (the file may have changed since it was drawn: then nothing goes and the tile reads it again); false when it
+/// was not removed or the file could not be written (the C# app running, or the disk).
+pub fn finish_todo(index: usize, shown: &str) -> bool {
     let edited = otb_storage::DataStore::from_env().edit_json_value(
         TODO_FILE,
         || Value::Array(Vec::new()),
-        |file| {
-            let Value::Array(values) = file else { return Ok(false) };
-            let mut shown = 0;
-            let found = values.iter().position(|v| {
-                let counts = v.as_str().is_some_and(|t| !t.trim().is_empty());
-                let hit = counts && shown == index;
-                shown += usize::from(counts);
-                hit
-            });
-            Ok(found.map(|at| values.remove(at)).is_some())
-        },
+        |file| Ok(remove_shown(file, index, shown)),
     );
     if let Err(e) = &edited {
         tracing::warn!(target: "widgets", "reminder not saved: {e}");
@@ -199,5 +199,9 @@ mod tests {
         assert_eq!(items[0], "milk");
         assert_eq!(items[1].chars().count(), TODO_TEXT);
         assert!(todo_items(None).is_empty());
+        let mut file = serde_json::json!(["a", " ", "b", "c"]);
+        assert!(!remove_shown(&mut file, 1, "c"), "the list moved: nothing goes");
+        assert!(remove_shown(&mut file, 1, "b"));
+        assert_eq!(file, serde_json::json!(["a", " ", "c"]));
     }
 }
