@@ -74,6 +74,8 @@ pub fn run(args: &[String]) -> i32 {
     // SAFETY: plain window queries.
     let parented = host.windows().iter().all(|&window| unsafe { GetParent(window) }.ok() == Some(parent));
     let saved = host.save_pictures(&folder);
+    let edits = host.edit_test();
+    println!("edit steps (add, resize, drop, snap, arrange, remove): {edits}");
     let showing = memory();
     // Covered: the timers still due go to sleep within a minute's change at most (the system tile's 3 s here); then
     // ten seconds without a single wake-up; uncovered, each sleeping widget is drawn again.
@@ -114,7 +116,7 @@ pub fn run(args: &[String]) -> i32 {
     println!("widgets shown: {shown}, drawings: {painted}, children of the given parent: {parented}, pictures: {saved}");
 
     println!("private WS MiB: before {before:.1}, shown {showing:.1}, dropped {after:.1}");
-    let ok = covered_wakes == 0 && steady && shown > 0 && shown == written && parented && saved == shown && painted as usize >= shown;
+    let ok = !edits.is_empty() && !edits.contains('0') && covered_wakes == 0 && steady && shown > 0 && shown == written && parented && saved == shown && painted as usize >= shown;
     println!("widget host: {}", if ok { "PASS" } else { "FAIL" });
     if ok { 0 } else { 1 }
 }

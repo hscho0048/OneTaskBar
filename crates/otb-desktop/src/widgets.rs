@@ -6,7 +6,9 @@
 //! events only while something is covered, and draws a widget again once its cover is gone. Windows only queue what happens to them; [`DesktopWidgets::pump`] handles it
 //! on the owner's thread. Dropping the host destroys every window and frees every canvas and cache.
 //!
-//! ponytail: no arrival / press motion, selection, dragging, menus or gallery yet (the editing piece adds them).
+//! Moving, sizes, colours, adding, tidying and removing live in `widgets_edit.rs`.
+//!
+//! ponytail: no arrival / press motion, group selection or gallery yet.
 
 use std::cell::RefCell;
 use std::sync::mpsc;
@@ -45,7 +47,9 @@ enum Event {
     Timer,
     Recheck,
     Down(POINT),
+    Move,
     Up(POINT),
+    Menu,
     Wheel(i32),
     Arrived,
 }
@@ -93,6 +97,24 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 queue(window, Event::Up(at()));
                 LRESULT(0)
             }
+            WM_MOUSEMOVE if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() == window => {
+                // One move a turn is enough: the pointer is read when it is handled.
+                EVENTS.with(|e| {
+                    let mut e = e.borrow_mut();
+                    if e.last() != Some(&(window, Event::Move)) {
+                        e.push((window, Event::Move));
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED => {
+                queue(window, Event::Up(POINT { x: i32::MIN, y: i32::MIN }));
+                LRESULT(0)
+            }
+            WM_RBUTTONUP => {
+                queue(window, Event::Menu);
+                LRESULT(0)
+            }
             WM_MOUSEWHEEL => {
                 queue(window, Event::Wheel(i32::from((w.0 >> 16) as i16) / 120));
                 LRESULT(0)
@@ -107,33 +129,39 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
 }
 
 /// A monitor with its wallpaper (half detail) and the tiles' colours there.
-struct Screen {
-    screen: WidgetScreen,
+pub(crate) struct Screen {
+    pub(crate) screen: WidgetScreen,
     wallpaper: Wallpaper,
     scheme: TileScheme,
 }
 
-struct Widget {
-    row: Row,
-    window: HWND,
-    tile: WidgetTile,
-    screen: usize,
-    /// Screen pixels.
-    px: i32,
-    py: i32,
-    pw: i32,
-    ph: i32,
+pub(crate) struct Widget {
+    pub(crate) row: Row,
+    pub(crate) window: HWND,
+    pub(crate) tile: WidgetTile,
+    pub(crate) screen: usize,
+    /// DIPs from the monitor's work area corner, and the same in screen pixels.
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) width: f32,
+    pub(crate) height: f32,
+    pub(crate) px: i32,
+    pub(crate) py: i32,
+    pub(crate) pw: i32,
+    pub(crate) ph: i32,
     /// Where the window sits in the desktop view's client area.
-    at: POINT,
-    canvas: Option<Canvas>,
+    pub(crate) at: POINT,
+    pub(crate) canvas: Option<Canvas>,
     /// The blur cache: the wallpaper behind the widget blurred, on its own canvas.
-    blurred: Option<ID2D1Bitmap>,
+    pub(crate) blurred: Option<ID2D1Bitmap>,
     /// The bitmaps the tile draws (the cover, the icons, the photo), made on this canvas.
     made_cover: Option<usize>,
     /// Where the tile lies in the card (x, y, scale) and where a press lands.
     place: (f32, f32, f32),
     spots: Vec<Spot>,
     pressed_at: Option<POINT>,
+    /// A press that may become a drag: where the pointer and the window were (screen pixels), and whether it moves.
+    pub(crate) grabbed: Option<(POINT, POINT, bool)>,
     opened: Option<Instant>,
     painted: u32,
     /// Covered: no timer until the cover is gone.
@@ -141,8 +169,12 @@ struct Widget {
 }
 
 impl Widget {
-    /// Drops the drawing (a lost target, or the end).
-    fn release(&mut self) {
+    pub(crate) fn area(&self) -> crate::editing::Area {
+        crate::editing::Area { x: self.x, y: self.y, w: self.width, h: self.height }
+    }
+
+    /// Drops the drawing (a lost target, a move to a monitor of another scale, or the end).
+    pub(crate) fn release(&mut self) {
         self.tile.apps.iter_mut().for_each(|a| *a = None);
         self.tile.photo = None;
         if let Some(m) = self.tile.media.as_mut() {
@@ -170,6 +202,8 @@ pub enum Action {
     Media(otb_winrt::MediaCommand),
     OpenSearch,
     OpenApp(String),
+    /// "위젯 추가": the gallery, opened where the menu was.
+    Gallery(POINT),
 }
 
 /// What plays, as the owner reads it.
@@ -343,8 +377,15 @@ fn cover_tone(cover: &otb_winrt::media_cover::CoverPixels) -> (u32, u32) {
 
 /// The desktop widgets of one session.
 pub struct DesktopWidgets {
-    screens: Vec<Screen>,
-    widgets: Vec<Widget>,
+    pub(crate) screens: Vec<Screen>,
+    pub(crate) widgets: Vec<Widget>,
+    /// The desktop's icon view the windows live in, and the rings' thickness for new tiles.
+    pub(crate) view: HWND,
+    ring: f32,
+    /// The widgets are laid out from the file again at the end of this turn (after an edit).
+    pub(crate) rebuild_pending: bool,
+    /// A menu for the owner to run (its items, where, and for which widget), and the gallery's request.
+    pub(crate) menu: Option<(Vec<otb_widgets::glass_menu::GlassMenuItem>, POINT, String)>,
     kit: Kit,
     look: CardLook,
     style: ThemeStyle,
@@ -355,7 +396,7 @@ pub struct DesktopWidgets {
     zone: String,
     pins: Vec<(String, String)>,
     worker: Worker,
-    actions: Vec<Action>,
+    pub(crate) actions: Vec<Action>,
     /// The cover hooks, held only while a widget sleeps.
     hooks: Vec<windows::Win32::UI::Accessibility::HWINEVENTHOOK>,
     /// The monitors and their pictures when the widgets were laid out.
@@ -429,6 +470,10 @@ impl DesktopWidgets {
         let mut host = Self {
             screens,
             widgets: Vec::new(),
+            view,
+            ring: settings.widget_ring_thickness.clamp(2, 12) as f32,
+            rebuild_pending: false,
+            menu: None,
             kit,
             look,
             style,
@@ -454,15 +499,25 @@ impl DesktopWidgets {
             wakes: 0,
             assume_covered: None,
         };
-        let ring = settings.widget_ring_thickness.clamp(2, 12) as f32;
         for row in crate::layout::rows(&file) {
-            host.add(view, row, ring);
+            host.add(row);
         }
         tracing::info!(target: "widgets", "shown {}", host.widgets.len());
         Some(host)
     }
 
-    fn add(&mut self, view: HWND, row: Row, ring: f32) {
+    /// Lays the widgets out from the file again (after an edit); the monitors and wallpapers stay as read.
+    pub(crate) fn rebuild(&mut self) {
+        self.unhook();
+        self.widgets.clear();
+        let file = otb_storage::DataStore::from_env().load_value(crate::layout::FILE).ok().flatten().unwrap_or_default();
+        for row in crate::layout::rows(&file) {
+            self.add(row);
+        }
+    }
+
+    fn add(&mut self, row: Row) {
+        let (view, ring) = (self.view, self.ring);
         // A widget whose monitor is not connected is not shown (it keeps its saved place); with a single display it is
         // shown there instead, so a changed display does not empty the desktop.
         let screen = match crate::screens::find(&self.screens.iter().map(|s| s.screen.clone()).collect::<Vec<_>>(), &row.monitor) {
@@ -521,6 +576,10 @@ impl DesktopWidgets {
             window,
             tile,
             screen,
+            x,
+            y,
+            width,
+            height,
             px,
             py,
             pw,
@@ -532,6 +591,7 @@ impl DesktopWidgets {
             place: (0.0, 0.0, 1.0),
             spots: Vec::new(),
             pressed_at: None,
+            grabbed: None,
             opened: None,
             painted: 0,
             asleep: false,
@@ -594,7 +654,7 @@ impl DesktopWidgets {
     }
 
     /// Draws a widget again and schedules its next redraw.
-    fn paint(&mut self, index: usize) {
+    pub(crate) fn paint(&mut self, index: usize) {
         // SAFETY: a plain clock read.
         let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
         self.feed(index);
@@ -691,6 +751,13 @@ impl DesktopWidgets {
     pub fn pump(&mut self) {
         self.wake_uncovered();
         let events = EVENTS.with(|e| std::mem::take(&mut *e.borrow_mut()));
+        self.handle(events);
+        if std::mem::take(&mut self.rebuild_pending) {
+            self.rebuild();
+        }
+    }
+
+    fn handle(&mut self, events: Vec<(HWND, Event)>) {
         for (window, event) in events {
             let Some(index) = self.widgets.iter().position(|w| w.window == window) else { continue };
             match event {
@@ -710,13 +777,29 @@ impl DesktopWidgets {
                     self.wakes += 1;
                     COVER_MAY_CHANGE.with(|c| c.set(true));
                 }
-                Event::Down(at) => self.widgets[index].pressed_at = Some(at),
+                Event::Down(at) => {
+                    let widget = &mut self.widgets[index];
+                    widget.pressed_at = Some(at);
+                    let mut pointer = POINT::default();
+                    // SAFETY: a plain pointer read.
+                    let _ = unsafe { GetCursorPos(&mut pointer) };
+                    widget.grabbed = Some((pointer, POINT { x: widget.px, y: widget.py }, false));
+                }
+                Event::Move => self.drag(index),
                 Event::Up(at) => {
-                    let Some(down) = self.widgets[index].pressed_at.take() else { continue };
-                    if (at.x - down.x).abs() <= 6 && (at.y - down.y).abs() <= 6 {
+                    let dragged = self.widgets[index].grabbed.take().is_some_and(|(_, _, moving)| moving);
+                    let down = self.widgets[index].pressed_at.take();
+                    if dragged {
+                        self.drop_widget(index);
+                    } else if let Some(down) = down
+                        && at.x != i32::MIN
+                        && (at.x - down.x).abs() <= 6
+                        && (at.y - down.y).abs() <= 6
+                    {
                         self.click(index, at);
                     }
                 }
+                Event::Menu => self.open_menu(index),
                 Event::Wheel(steps) => {
                     if crate::tiles_action::scroll(&mut self.widgets[index].tile, steps) {
                         self.paint(index);
@@ -768,7 +851,7 @@ impl DesktopWidgets {
         }
     }
 
-    fn unhook(&mut self) {
+    pub(crate) fn unhook(&mut self) {
         for hook in self.hooks.drain(..) {
             // SAFETY: a hook made in `watch_cover`, removed once.
             unsafe {

@@ -888,6 +888,14 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                 host.set_wifi(otb_desktop::tiles_extra::WifiView { present: state.available, connected: state.connected, name: state.ssid, quality: state.signal });
             }
             host.pump();
+            // A widget's right-click menu: run here (it needs the composition), blocking as the panels' menus; the
+            // choice goes back to the widgets, which may lay themselves out again.
+            if let Some((items, at)) = host.take_menu() {
+                let style = settings.theme_style(otb_theme::WindowsLook::read());
+                let chosen = otb_widgets::glass_menu_host::GlassMenuHost::new(&device, style).run(&mut comp, &device, items, at);
+                host.menu_chosen(chosen);
+                host.pump();
+            }
             for action in host.take_actions() {
                 match action {
                     otb_desktop::widgets::Action::Media(command) => {
@@ -896,6 +904,8 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                         }
                     }
                     otb_desktop::widgets::Action::OpenSearch => intents_early.push(PanelIntent::Search(String::new())),
+                    // ponytail: the widget gallery is not ported yet; "위젯 추가" does nothing until it is.
+                    otb_desktop::widgets::Action::Gallery(_) => tracing::debug!("widget gallery asked for"),
                     otb_desktop::widgets::Action::OpenApp(app) => {
                         otb_desktop::catalog::launch(&format!("app:{app}"));
                     }
