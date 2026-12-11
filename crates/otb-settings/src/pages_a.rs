@@ -370,7 +370,7 @@ pub fn display(w: &Writer) -> Section {
     rows.push(heading("앱 아이콘"));
     rows.push(pref(w, "스퀘어클 앱 아이콘", "독·시작·앱·검색에 적용합니다. 이미 스퀘어클인 아이콘은 유지합니다", "SquircleIcons", false));
     let wa = w.clone();
-    rows.push(buttons(&["아이콘 편집기"], move |_| wa.act("icon-editor", 0), [15.0, 4.0, 15.0, 12.0]).missing());
+    rows.push(buttons(&["아이콘 편집기"], move |_| wa.act("icon-editor", 0), [15.0, 4.0, 15.0, 12.0]));
     rows.push(heading("상태 영역"));
     rows.push(pref(w, "듀오 스타일 상태 아이콘", "배터리 원 게이지 · Wi-Fi · 음량 네 점을 하나로 표시합니다", "DuoStatusIcon", false));
     // StatusItemsSetting: the choices, at most four, in the order chosen.

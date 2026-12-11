@@ -1045,6 +1045,7 @@ mod release_table {
     fn every() -> Vec<(&'static str, Make)> {
         use otb_launcher::PanelStyle::{Appear, Launcher, Rise};
         vec![
+            ("icon editor", |c| entry(c, "icon editor", 28.0, Launcher, otb_settings::icon_studio::IconStudio::new(Box::new(|_| {})), |_| {})),
             ("settings", |c| {
                 struct Quiet;
                 impl otb_settings::model::Host for Quiet {

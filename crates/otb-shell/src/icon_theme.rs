@@ -348,30 +348,40 @@ fn pixels_of(source: &IWICBitmapSource) -> windows::core::Result<DecodedIcon> {
     }
 }
 
-/// The icon scaled to fit 64 x 64 (Fant, as WPF's high-quality downscale), centred, straight alpha.
-fn sample(icon: &DecodedIcon) -> Vec<u8> {
-    let mut data = vec![0u8; SAMPLE * SAMPLE * 4];
+/// `icon` scaled to fit a `size` square (Fant), centred, premultiplied; transparent where it does not reach.
+pub fn fit(icon: &DecodedIcon, size: u32) -> DecodedIcon {
+    let mut out = DecodedIcon { width: size, height: size, bgra: vec![0u8; (size * size * 4) as usize] };
     let (w, h) = (icon.width.max(1), icon.height.max(1));
-    let scale = 64.0 / f64::from(w.max(h));
-    let (sw, sh) = (((f64::from(w) * scale).round() as u32).clamp(1, 64), ((f64::from(h) * scale).round() as u32).clamp(1, 64));
-    let scaled = (|| -> windows::core::Result<DecodedIcon> {
-        let wic = wic()?;
-        let source = source_of(&wic, icon)?;
-        // SAFETY: WIC objects on this thread.
-        let scaler = unsafe {
-            let scaler = wic.CreateBitmapScaler()?;
-            scaler.Initialize(&source, sw, sh, WICBitmapInterpolationModeFant)?;
-            scaler
-        };
-        pixels_of(&windows::core::Interface::cast(&scaler)?)
-    })();
-    let Ok(scaled) = scaled else { return data };
-    let (left, top) = ((64 - scaled.width) / 2, (64 - scaled.height) / 2);
+    let scale = f64::from(size) / f64::from(w.max(h));
+    let (sw, sh) = (((f64::from(w) * scale).round() as u32).clamp(1, size), ((f64::from(h) * scale).round() as u32).clamp(1, size));
+    let scaled = if (sw, sh) == (icon.width, icon.height) {
+        Ok(icon.clone())
+    } else {
+        (|| -> windows::core::Result<DecodedIcon> {
+            let wic = wic()?;
+            let source = source_of(&wic, icon)?;
+            // SAFETY: WIC objects on this thread.
+            let scaler = unsafe {
+                let scaler = wic.CreateBitmapScaler()?;
+                scaler.Initialize(&source, sw, sh, WICBitmapInterpolationModeFant)?;
+                scaler
+            };
+            pixels_of(&windows::core::Interface::cast(&scaler)?)
+        })()
+    };
+    let Ok(scaled) = scaled else { return out };
+    let (left, top) = ((size - scaled.width) / 2, (size - scaled.height) / 2);
     for y in 0..scaled.height {
         let from = (y * scaled.width * 4) as usize;
-        let to = (((top + y) * 64 + left) * 4) as usize;
-        data[to..to + (scaled.width * 4) as usize].copy_from_slice(&scaled.bgra[from..from + (scaled.width * 4) as usize]);
+        let to = (((top + y) * size + left) * 4) as usize;
+        out.bgra[to..to + (scaled.width * 4) as usize].copy_from_slice(&scaled.bgra[from..from + (scaled.width * 4) as usize]);
     }
+    out
+}
+
+/// The icon scaled to fit 64 x 64 (Fant, as WPF's high-quality downscale), centred, straight alpha.
+fn sample(icon: &DecodedIcon) -> Vec<u8> {
+    let mut data = fit(icon, SAMPLE as u32).bgra;
     for p in data.chunks_exact_mut(4) {
         let a = u32::from(p[3]);
         if a != 0 && a != 255 {
@@ -585,6 +595,74 @@ pub fn load_image(path: &Path, fit: u32) -> Option<DecodedIcon> {
     }
 }
 
+/// The editor's file for `identity`'s own image: the SHA-256 of the identity (UTF-8) in lowercase hex, `.png`
+/// (AppIconOverrides).
+pub fn image_file_name(identity: &str) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(identity.as_bytes());
+    let mut name: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    name.push_str(".png");
+    name
+}
+
+/// A PNG of premultiplied pixels (stored straight, as WIC's PNG encoder wants).
+pub fn png(icon: &DecodedIcon) -> Option<Vec<u8>> {
+    use windows::Win32::Graphics::Imaging::{GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapPaletteTypeCustom};
+    use windows::Win32::System::Com::{STATFLAG_NONAME, STREAM_SEEK_SET};
+    let wic = wic().ok()?;
+    let source = source_of(&wic, icon).ok()?;
+    // SAFETY: WIC objects and a memory stream on this thread; the read is sized from the stream's own length.
+    unsafe {
+        let straight = wic.CreateFormatConverter().ok()?;
+        straight.Initialize(&source, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        let stream = windows::Win32::UI::Shell::SHCreateMemStream(None)?;
+        let encoder = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null()).ok()?;
+        encoder.Initialize(&stream, WICBitmapEncoderNoCache).ok()?;
+        let mut frame = None;
+        encoder.CreateNewFrame(&mut frame, std::ptr::null_mut()).ok()?;
+        let frame = frame?;
+        frame.Initialize(None).ok()?;
+        frame.SetSize(icon.width, icon.height).ok()?;
+        let mut format = GUID_WICPixelFormat32bppBGRA;
+        frame.SetPixelFormat(&mut format).ok()?;
+        frame.WriteSource(&straight, std::ptr::null()).ok()?;
+        frame.Commit().ok()?;
+        encoder.Commit().ok()?;
+        let mut stat = Default::default();
+        stream.Stat(&mut stat, STATFLAG_NONAME).ok()?;
+        stream.Seek(0, STREAM_SEEK_SET, None).ok()?;
+        let mut bytes = vec![0u8; usize::try_from(stat.cbSize).ok()?];
+        let mut read = 0u32;
+        stream.Read(bytes.as_mut_ptr().cast(), bytes.len() as u32, Some(&mut read)).ok().ok()?;
+        bytes.truncate(read as usize);
+        Some(bytes)
+    }
+}
+
+/// The sizes of an exported icon file.
+pub const ICO_SIZES: [u32; 9] = [16, 20, 24, 32, 40, 48, 64, 128, 256];
+
+/// An .ico holding PNG images (`IconStudio::Export`): `(side, png)` each.
+pub fn ico(images: &[(u32, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0, 0, 1, 0]);
+    out.extend_from_slice(&(images.len() as u16).to_le_bytes());
+    let mut offset = 6 + 16 * images.len() as u32;
+    for (side, png) in images {
+        let side = if *side >= 256 { 0 } else { *side as u8 };
+        out.extend_from_slice(&[side, side, 0, 0]);
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(&(png.len() as u32).to_le_bytes());
+        out.extend_from_slice(&offset.to_le_bytes());
+        offset += png.len() as u32;
+    }
+    for (_, png) in images {
+        out.extend_from_slice(png);
+    }
+    out
+}
+
 /// `Icons::Get`'s theme step for a decoded shell icon: `theme` is [`theme_key`]'s value.
 pub fn themed(icon: DecodedIcon, pixels: u32, theme: &str) -> DecodedIcon {
     let Some(squircle) = theme.chars().next().map(|c| c == 's') else { return icon };
@@ -659,6 +737,18 @@ mod tests {
     }
 
     #[test]
+    fn ico_directory_points_at_each_png() {
+        let file = ico(&[(16, vec![1, 2, 3]), (256, vec![4, 5])]);
+        assert_eq!(&file[..6], &[0, 0, 1, 0, 2, 0]);
+        // The 256 entry stores 0 as its side; the second image starts after the header, the directory and the first.
+        assert_eq!(file[6 + 16], 0);
+        assert_eq!(u32::from_le_bytes(file[6 + 16 + 12..6 + 16 + 16].try_into().expect("4")), 6 + 32 + 3);
+        assert_eq!(&file[file.len() - 5..], &[1, 2, 3, 4, 5]);
+        assert_eq!(image_file_name("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.png");
+        assert!(valid_image_name(&image_file_name("Spotify.exe")));
+    }
+
+    #[test]
     fn a_tile_is_drawn_at_the_asked_size() {
         // SAFETY: COM for WIC on this test thread.
         let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
@@ -669,6 +759,14 @@ mod tests {
         assert_eq!(out.bgra[3], 0);
         let centre = ((32 * 64 + 32) * 4) as usize;
         assert!(out.bgra[centre + 2] > 200 && out.bgra[centre] < 50);
+        // It encodes as a PNG that reads back at its size.
+        let bytes = png(&out).expect("png");
+        assert_eq!(&bytes[1..4], b"PNG");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("t.png");
+        std::fs::write(&file, &bytes).expect("written");
+        let back = load_image(&file, 512).expect("read");
+        assert_eq!((back.width, back.height), (64, 64));
         // The option off and no rule: the original, untouched.
         assert_eq!(apply(Some(&icon), 64, "app.exe", Choice::default(), None, false), Some(icon));
     }

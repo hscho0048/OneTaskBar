@@ -262,6 +262,8 @@ enum PanelIntent {
     Fullscreen,
     /// The settings window.
     Settings,
+    /// The icon editor (the settings' "아이콘 편집기").
+    IconEditor,
 }
 
 /// What the media window flight asks of the app: something plays (the Now Bar's track), the option and motion are on;
@@ -562,6 +564,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     let mut fullscreen: Option<otb_launcher::Panel<otb_launcher::fullscreen::Fullscreen>> = None;
     // The settings window (`SettingsWindow`): an ordinary window, made on first use; what its pages ask is queued here.
     let mut settings_window: Option<otb_launcher::Panel<otb_settings::window::Settings>> = None;
+    let mut icon_editor: Option<otb_launcher::Panel<otb_settings::icon_studio::IconStudio>> = None;
     let settings_queue: settings_host::Queue = Rc::default();
     let settings_states: Rc<RefCell<std::collections::HashMap<&'static str, bool>>> = Rc::default();
     // The playing app's window folding into the Now Bar's capsule (`MediaFlight`): only with the guard's lease (which
@@ -1149,6 +1152,10 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             panel.frame(&mut comp, &device);
             animating |= panel.animating();
         }
+        if let Some(panel) = &mut icon_editor {
+            panel.frame(&mut comp, &device);
+            animating |= panel.animating();
+        }
         let asked: Vec<settings_host::SettingsEvent> = settings_queue.borrow_mut().drain(..).collect();
         let mut said: Vec<String> = Vec::new();
         for event in asked {
@@ -1225,6 +1232,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                     }
                     // The settings card plays it itself.
                     "charge-preview" => {}
+                    "icon-editor" => intents_early.push(PanelIntent::IconEditor),
                     "replace" if (value != 0) != replacing => {
                         // `RestartApp`: the sign-in task follows, then a new run takes this one's place with the settings open.
                         if settings_host::restart(value != 0) {
@@ -1448,7 +1456,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                         let services = otb_settings::window::SettingsServices {
                             host: Box::new(settings_host::AppHost { queue: Rc::clone(&settings_queue), states: Rc::clone(&settings_states) }),
                             ask: Rc::new(settings_host::AppAsk),
-                            classic: false,
+                            classic: otb_shell::maintenance::classic_present(),
                         };
                         settings_window = otb_launcher::Panel::new(&comp, "One TaskBar \u{c124}\u{c815}", 28.0, otb_launcher::PanelStyle::Launcher, otb_settings::window::Settings::new(services))
                             .inspect_err(|e| tracing::warn!(%e, "settings"))
@@ -1469,6 +1477,26 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                             && let Err(e) = panel.toggle(&mut comp, &device, dock_side(&settings))
                         {
                             tracing::warn!(%e, "settings not shown");
+                        }
+                    }
+                }
+                PanelIntent::IconEditor => {
+                    if icon_editor.is_none() {
+                        // What it saves reaches the dock and the widgets as the settings' own writes do.
+                        let queue = Rc::clone(&settings_queue);
+                        let changed = Box::new(move |key: &str| queue.borrow_mut().push(settings_host::SettingsEvent::Changed(key.to_owned())));
+                        icon_editor = otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} \u{c544}\u{c774}\u{cf58} \u{d3b8}\u{c9d1}\u{ae30}", 28.0, otb_launcher::PanelStyle::Launcher, otb_settings::icon_studio::IconStudio::new(changed))
+                            .inspect_err(|e| tracing::warn!(%e, "icon editor"))
+                            .ok();
+                    }
+                    if let Some(panel) = &mut icon_editor {
+                        let look = otb_theme::WindowsLook::read();
+                        panel.content.set_dark(style.dark || look.apps_dark);
+                        panel.set_look(style, motion);
+                        if !panel.visible()
+                            && let Err(e) = panel.toggle(&mut comp, &device, dock_side(&settings))
+                        {
+                            tracing::warn!(%e, "icon editor not shown");
                         }
                     }
                 }
@@ -1629,7 +1657,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             pacer.wait_frame();
             continue;
         }
-        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(start_panel.as_ref().and_then(|p| p.next_wake())).chain(search_panel.as_ref().and_then(|p| p.next_wake())).chain(drawer.as_ref().and_then(|p| p.next_wake())).chain(detail.as_ref().and_then(|p| p.next_wake())).chain(overview.as_ref().and_then(|p| p.next_wake())).chain(gallery.as_ref().and_then(|p| p.next_wake())).chain(fullscreen.as_ref().and_then(|p| p.next_wake())).chain(settings_window.as_ref().and_then(|p| p.next_wake())).chain(flight.as_ref().and_then(|f| f.next_wake())).chain(switcher.as_ref().and_then(|p| p.next_wake())).chain(banners.as_ref().and_then(|b| b.next_wake())).chain(buds_popup.as_ref().and_then(|p| p.next_wake())).chain(hud.as_ref().and_then(|h| h.next_wake())).chain(now_bar.as_ref().and_then(|b| b.next_wake())).chain(chips.as_ref().and_then(|c| c.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
+        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(start_panel.as_ref().and_then(|p| p.next_wake())).chain(search_panel.as_ref().and_then(|p| p.next_wake())).chain(drawer.as_ref().and_then(|p| p.next_wake())).chain(detail.as_ref().and_then(|p| p.next_wake())).chain(overview.as_ref().and_then(|p| p.next_wake())).chain(gallery.as_ref().and_then(|p| p.next_wake())).chain(fullscreen.as_ref().and_then(|p| p.next_wake())).chain(settings_window.as_ref().and_then(|p| p.next_wake())).chain(icon_editor.as_ref().and_then(|p| p.next_wake())).chain(flight.as_ref().and_then(|f| f.next_wake())).chain(switcher.as_ref().and_then(|p| p.next_wake())).chain(banners.as_ref().and_then(|b| b.next_wake())).chain(buds_popup.as_ref().and_then(|p| p.next_wake())).chain(hud.as_ref().and_then(|h| h.next_wake())).chain(now_bar.as_ref().and_then(|b| b.next_wake())).chain(chips.as_ref().and_then(|c| c.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
         let mut wait = next.map_or(INFINITE, |w| w.min(Duration::from_secs(3600)).as_millis() as u32);
         if tray_pending.is_some() {
             // Waiting for the revealed taskbar's rescan.
@@ -1667,6 +1695,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     drop(gallery);
     drop(fullscreen);
     drop(settings_window);
+    drop(icon_editor);
     drop(flight);
     drop(switcher);
     drop(banners);

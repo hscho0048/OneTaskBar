@@ -7,3 +7,4 @@ pub mod pages_a;
 pub mod pages_b;
 pub mod blocks;
 pub mod window;
+pub mod icon_studio;

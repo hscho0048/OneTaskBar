@@ -1119,6 +1119,32 @@ impl Painter<'_, '_> {
         out
     }
 
+    /// [`Painter::clipped`] cut to a G2 rounded `view` of `radius` (a list in a rounded card): rows scrolled past it
+    /// follow the card's corners instead of a square edge.
+    pub fn clipped_g2(&mut self, view: Rect, radius: f32, body: impl FnOnce(&mut Self) -> WinResult<()>) -> WinResult<()> {
+        let shape = build_contour(view, CornerShape::g2(radius)).to_d2d_geometry(self.dc.factory)?;
+        let params = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: D2D_RECT_F { left: view.left, top: view.top, right: view.right, bottom: view.bottom },
+            geometricMask: std::mem::ManuallyDrop::new(Some(windows::core::Interface::cast(&shape)?)),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2::identity(),
+            opacity: 1.0,
+            opacityBrush: std::mem::ManuallyDrop::new(None),
+            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+        };
+        // SAFETY: the layer is popped below on the same context.
+        unsafe { self.dc.ctx.PushLayer(&params, None) };
+        drop(std::mem::ManuallyDrop::into_inner(params.geometricMask));
+        let from = self.spots.len();
+        let out = body(self);
+        // SAFETY: pops the layer pushed above.
+        unsafe { self.dc.ctx.PopLayer() };
+        for (r, _) in &mut self.spots[from..] {
+            *r = Rect::from_ltrb(r.left.max(view.left), r.top.max(view.top), r.right.min(view.right), r.bottom.min(view.bottom));
+        }
+        out
+    }
+
     /// Shifted by (`dx`, `dy`) at `opacity` (a card being swiped away).
     pub fn moved(&mut self, dx: f32, dy: f32, opacity: f32, body: impl FnOnce(&mut Self) -> WinResult<()>) -> WinResult<()> {
         self.layer(Matrix3x2::translation(dx, dy), opacity, body)

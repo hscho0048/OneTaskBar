@@ -31,6 +31,35 @@ pub fn pick_file(owner: isize, title: &str, filter: &str) -> String {
     String::from_utf16_lossy(&path[..end])
 }
 
+/// The save dialog (asks before replacing a file); `extension` is added when none is typed. Empty when cancelled.
+pub fn pick_save(owner: isize, title: &str, filter: &str, name: &str, extension: &str) -> String {
+    use windows::Win32::UI::Controls::Dialogs::{GetSaveFileNameW, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OPENFILENAMEW};
+    let title: Vec<u16> = otb_i18n::t(title).encode_utf16().chain(std::iter::once(0)).collect();
+    let filter: Vec<u16> = filter.encode_utf16().collect();
+    let extension: Vec<u16> = extension.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut path = [0u16; 260];
+    for (slot, c) in path.iter_mut().zip(name.encode_utf16().take(200)) {
+        *slot = c;
+    }
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: HWND(owner as *mut _),
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: windows::core::PWSTR(path.as_mut_ptr()),
+        nMaxFile: path.len() as u32,
+        lpstrDefExt: PCWSTR(extension.as_ptr()),
+        Flags: OFN_OVERWRITEPROMPT | OFN_HIDEREADONLY | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    // SAFETY: the dialog writes at most nMaxFile characters into the local buffer; the strings outlive the call.
+    if !unsafe { GetSaveFileNameW(&mut dialog) }.as_bool() {
+        return String::new();
+    }
+    let end = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+    String::from_utf16_lossy(&path[..end])
+}
+
 /// The colour dialog, starting from "#FFRRGGBB"; "#FFRRGGBB" or empty when cancelled.
 pub fn pick_color(owner: isize, current: &str) -> String {
     use windows::Win32::UI::Controls::Dialogs::{CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW};
