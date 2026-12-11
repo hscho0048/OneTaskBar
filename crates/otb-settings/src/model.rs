@@ -158,12 +158,13 @@ pub struct Section {
     pub icon: &'static str,
     pub blocks: Vec<Block>,
     pub visible: Option<Flag>,
+    pub summary: String,
     pub keywords: String,
 }
 
 impl Section {
     pub fn new(name: &str, icon: &'static str, blocks: Vec<Block>) -> Self {
-        Self { name: name.to_owned(), icon, blocks, visible: None, keywords: String::new() }
+        Self { name: name.to_owned(), icon, blocks, visible: None, summary: String::new(), keywords: String::new() }
     }
 }
 

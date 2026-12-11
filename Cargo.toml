@@ -54,6 +54,7 @@ windows = { version = "0.62", features = [
     "Graphics",
     "Graphics_DirectX",
     "Graphics_Effects",
+    "Management_Deployment",
     "Media_Control",
     "Storage_Streams",
     "System",

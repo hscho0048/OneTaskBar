@@ -121,7 +121,7 @@ pub fn widgets(w: &Writer) -> Section {
     rows.push(pref(w, "바탕화면 위젯 표시", "시계, 배터리, 미디어와 빠른 설정 기능을 바탕화면에 배치합니다", "DesktopWidgets", false));
     // The switch shows what is in the registry, not what was saved: it is written only when turned here.
     let (wg, ws) = (w.clone(), w.clone());
-    rows.push(toggle("바탕화면 우클릭 메뉴에 위젯 추가", "Windows 11에서는 우클릭 후 ‘더 많은 옵션 표시’ 안에 나타납니다", move || wg.state("desktop-menu"), move |v| ws.act("desktop-menu", v.into())));
+    rows.push(toggle("바탕화면 우클릭 메뉴에 위젯 추가", "Windows 11에서는 우클릭 후 ‘더 많은 옵션 표시’ 안에 나타납니다", move || wg.state("desktop-menu"), move |v| ws.act("desktop-menu", v.into())).missing());
     let wa = w.clone();
     rows.push(buttons(
         &["위젯 추가 및 배치 편집", "위젯 정리", "기본 배치로 바꾸기"],
@@ -314,7 +314,7 @@ pub fn hardware(w: &Writer) -> Section {
         "관리자 권한으로 실행한 게임에서도 Alt+Tab 창 전환이 되고, 최소화된 관리자 권한 창을 독에서 눌러 다시 켤 수 있습니다. 켜거나 끌 때 Windows 확인이 한 번 나옵니다. One TaskBar 본체는 일반 권한으로 실행되므로 알림 연결도 그대로 쓸 수 있습니다",
         move || wg.state("admin"),
         move |v| ws.act("admin", v.into()),
-    ));
+    ).missing());
     rows.push(heading("전력 표시"));
     let mut power = Block {
         title: "배터리 없는 PC 전력 표시".into(),
@@ -401,7 +401,7 @@ pub fn about(w: &Writer, ask: &Rc<dyn Ask>, answer: &Line, classic: bool) -> Sec
         let wa = w.clone();
         let mut remove = buttons(&["이전 C# 버전 삭제"], move |_| wa.act("remove-classic", 0), [12.0, 2.0, 12.0, 12.0]);
         remove.stretch = true;
-        rows.push(remove);
+        rows.push(remove.missing());
     }
     Section::new("소프트웨어 정보", "settings", rows)
 }
@@ -431,24 +431,24 @@ fn gather(sections: &mut [Section]) -> Section {
 /// The pages in the C# window's order (each with its search words), and the "미구현 기능" page above the last while
 /// anything is gathered there.
 pub fn build_sections(w: &Writer, ask: &Rc<dyn Ask>, place_line: &Line, answer: &Line, classic: bool) -> Vec<Section> {
-    let with = |mut s: Section, keywords: &str| {
-        s.keywords = keywords.to_owned();
+    let with = |mut s: Section, summary: &str, keywords: &str| {
+        (s.summary, s.keywords) = (summary.to_owned(), keywords.to_owned());
         s
     };
     let mut sections = vec![
-        with(crate::pages_a::desktop(w), "독 작업표시줄 바탕화면 UI 버전 dock taskbar desktop theme ui version"),
-        with(crate::pages_a::island(w), "나우바 다이나믹 아일랜드 아일랜드와 상단 상태 표시줄 상단바 라이브 액티비티 미디어 플레이어 디스코드 Claude 다운로드 방해 금지 스팀 now bar island dynamic topbar status bar live activity"),
-        with(panels(w), "알림 빠른 설정 트레이 패널 선택 notification quick settings tray"),
-        with(launcher(w), "시작 검색 휴대폰 앱 폴더 start search phone link apps folder launcher"),
-        with(widgets(w), "위젯 위젯배치 바탕화면 위젯 widget layout material"),
-        with(media(w, ask, place_line), "미디어 음악 전체화면 유튜브 YouTube 고화질 커버 타이머 스톱워치 녹화 시계 날씨 도시 위치 media music fullscreen cover timer stopwatch recording clock weather city time zone location"),
-        with(crate::pages_a::fluid(w), "플루이드 리퀴드 블러 흐림 투명 글로우 fluid glass blur transparency color glow"),
-        with(crate::pages_a::motion(w), "애니메이션 속도 플루이드 애니메이션 앱 실행 효과 블러 흐림 모션 충전 애니메이션 미디어 앱 전환 나우바 animation motion transition speed fluid"),
-        with(crate::pages_a::display(w), "화면 색 모드 배경 잠금화면 아이콘 상태 영역 display wallpaper lock screen preset"),
-        with(hardware(w), "하드웨어 배터리 표시 출력 와트 W 전력 외장 모니터 블루투스 버즈 Galaxy Buds hardware battery power device bluetooth monitor"),
-        with(charge_sound(w), "소리 알림음 충전 sound audio charging battery"),
-        with(recovery(w), "복구 초기화 관리자 창 recovery reset administrator window"),
-        with(about(w, ask, answer, classic), "정보 업데이트 언어 버전 about update language version"),
+        with(crate::pages_a::desktop(w), "독 위치와 데스크톱 스타일", "독 작업표시줄 바탕화면 UI 버전 dock taskbar desktop theme ui version"),
+        with(crate::pages_a::island(w), "Now Bar와 Dynamic Island", "나우바 다이나믹 아일랜드 아일랜드와 상단 상태 표시줄 상단바 라이브 액티비티 미디어 플레이어 디스코드 Claude 다운로드 방해 금지 스팀 now bar island dynamic topbar status bar live activity"),
+        with(panels(w), "알림과 빠른 설정 패널", "알림 빠른 설정 트레이 패널 선택 notification quick settings tray"),
+        with(launcher(w), "시작 화면, 검색과 앱 정리", "시작 검색 휴대폰 앱 폴더 start search phone link apps folder launcher"),
+        with(widgets(w), "위젯 배치와 재질", "위젯 위젯배치 바탕화면 위젯 widget layout material"),
+        with(media(w, ask, place_line), "미디어, 시계와 날씨", "미디어 음악 전체화면 유튜브 YouTube 고화질 커버 타이머 스톱워치 녹화 시계 날씨 도시 위치 media music fullscreen cover timer stopwatch recording clock weather city time zone location"),
+        with(crate::pages_a::fluid(w), "유리, 색상과 빛", "플루이드 리퀴드 블러 흐림 투명 글로우 fluid glass blur transparency color glow"),
+        with(crate::pages_a::motion(w), "전환과 움직임", "애니메이션 속도 플루이드 애니메이션 앱 실행 효과 블러 흐림 모션 충전 애니메이션 미디어 앱 전환 나우바 animation motion transition speed fluid"),
+        with(crate::pages_a::display(w), "화면과 배경 프리셋", "화면 색 모드 배경 잠금화면 아이콘 상태 영역 display wallpaper lock screen preset"),
+        with(hardware(w), "배터리와 장치", "하드웨어 배터리 표시 출력 와트 W 전력 외장 모니터 블루투스 버즈 Galaxy Buds hardware battery power device bluetooth monitor"),
+        with(charge_sound(w), "알림음과 충전 효과", "소리 알림음 충전 sound audio charging battery"),
+        with(recovery(w), "복구와 창 동작", "복구 초기화 관리자 창 recovery reset administrator window"),
+        with(about(w, ask, answer, classic), "업데이트와 앱 정보", "정보 업데이트 언어 버전 about update language version"),
     ];
     let missing = gather(&mut sections);
     if missing.blocks.len() > 1 {

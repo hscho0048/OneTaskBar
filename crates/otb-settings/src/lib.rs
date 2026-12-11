@@ -5,3 +5,5 @@ pub mod model;
 pub mod dialogs;
 pub mod pages_a;
 pub mod pages_b;
+pub mod blocks;
+pub mod window;

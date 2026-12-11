@@ -1041,6 +1041,24 @@ mod release_table {
     fn every() -> Vec<(&'static str, Make)> {
         use otb_launcher::PanelStyle::{Appear, Launcher, Rise};
         vec![
+            ("settings", |c| {
+                struct Quiet;
+                impl otb_settings::model::Host for Quiet {
+                    fn changed(&self, _key: &str) {}
+                    fn action(&self, _name: &str, _value: i32) -> String {
+                        String::new()
+                    }
+                    fn state(&self, _name: &str) -> bool {
+                        false
+                    }
+                }
+                impl otb_settings::pages_b::Ask for Quiet {
+                    fn place(&self, _place: String, _reply: otb_settings::pages_b::Reply) {}
+                    fn update(&self, _betas: bool, _reply: otb_settings::pages_b::Reply) {}
+                }
+                let services = otb_settings::window::SettingsServices { host: Box::new(Quiet), ask: std::rc::Rc::new(Quiet), classic: false };
+                entry(c, "settings", 28.0, Launcher, otb_settings::window::Settings::new(services), |_| {})
+            }),
             ("full-screen media", |c| {
                 entry(c, "fullscreen", 0.0, Appear, otb_launcher::fullscreen::Fullscreen::new(otb_launcher::fullscreen::FullscreenServices::default()), |f| {
                     // SAFETY: plain monitor query.

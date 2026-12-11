@@ -13,6 +13,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+serde_json.workspace = true
 otb-core = { path = "../otb-core" }
 otb-i18n = { path = "../otb-i18n" }
 otb-search = { path = "../otb-search" }

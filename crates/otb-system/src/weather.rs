@@ -219,7 +219,7 @@ const MAX_BODY: usize = 1024 * 1024;
 /// HTTPS GET to one of the fixed hosts above (TLS only, never redirected from HTTPS to HTTP) with a 10 s limit (C#
 /// Download); `None` unless the answer is 200 and within `MAX_BODY`. A failure is never logged with its path (it may
 /// hold the key).
-fn download(host: &str, path: &str) -> Option<Vec<u8>> {
+pub fn download(host: &str, path: &str) -> Option<Vec<u8>> {
     use windows::Win32::Networking::WinHttp::*;
     use windows::core::{HSTRING, w};
     struct Handle(*mut core::ffi::c_void);

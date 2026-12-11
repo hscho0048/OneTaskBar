@@ -191,6 +191,10 @@ pub trait PanelContent {
     fn extra(&mut self, _w: usize, _l: isize) -> bool {
         false
     }
+    /// True for an ordinary window (the settings): it takes the keyboard, shows on the taskbar, others may cover it.
+    fn ordinary_window(&self) -> bool {
+        false
+    }
     /// False for a popup that stays when the user presses elsewhere (a notification's card).
     fn closes_outside(&self) -> bool {
         true
@@ -295,6 +299,24 @@ pub struct Panel<C: PanelContent> {
 impl<C: PanelContent> Panel<C> {
     pub fn new(comp: &WinComp, title: &str, radius: f32, style: PanelStyle, content: C) -> WinResult<Self> {
         let mut surface = Surface::new(comp, title, false, true)?;
+        if content.ordinary_window() {
+            use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongPtrW, SetWindowLongPtrW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST};
+            // SAFETY: this panel's own window, before it is shown.
+            unsafe {
+                let style = GetWindowLongPtrW(surface.hwnd(), GWL_EXSTYLE);
+                let style = (style & !((WS_EX_NOACTIVATE.0 | WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0) as isize)) | WS_EX_APPWINDOW.0 as isize;
+                SetWindowLongPtrW(surface.hwnd(), GWL_EXSTYLE, style);
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                    surface.hwnd(),
+                    Some(windows::Win32::UI::WindowsAndMessaging::HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE | windows::Win32::UI::WindowsAndMessaging::SWP_FRAMECHANGED,
+                );
+            }
+        }
         let queue: Queue = Rc::default();
         let sink = Rc::clone(&queue);
         let hwnd = surface.hwnd();

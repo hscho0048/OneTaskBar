@@ -198,6 +198,11 @@ impl DesktopWidgets {
         });
     }
 
+    /// The settings page's "위젯 추가 및 배치 편집": the gallery, opened at `at` (handled with the widgets' actions).
+    pub fn request_gallery(&mut self, at: POINT) {
+        self.actions.push(crate::widgets::Action::Gallery(at));
+    }
+
     /// How many monitors the widgets know, and the one under `point` (screen pixels).
     pub fn screen_count(&self) -> usize {
         self.screens.len()

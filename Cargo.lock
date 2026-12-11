@@ -220,6 +220,7 @@ dependencies = [
  "otb-theme",
  "otb-widgets",
  "otb-winrt",
+ "serde_json",
  "tracing",
  "tracing-subscriber",
  "windows",
@@ -243,6 +244,7 @@ name = "otb-desktop"
 version = "10.0.2"
 dependencies = [
  "otb-core",
+ "otb-dock",
  "otb-gfx",
  "otb-guard",
  "otb-i18n",
@@ -252,6 +254,7 @@ dependencies = [
  "otb-theme",
  "otb-widgets",
  "otb-winrt",
+ "serde_json",
  "tracing",
  "windows",
  "windows-core",
@@ -368,6 +371,7 @@ version = "10.0.2"
 dependencies = [
  "otb-activity",
  "otb-core",
+ "otb-desktop",
  "otb-dock",
  "otb-gfx",
  "otb-i18n",
@@ -427,13 +431,19 @@ name = "otb-settings"
 version = "10.0.2"
 dependencies = [
  "otb-core",
+ "otb-desktop",
  "otb-gfx",
  "otb-i18n",
+ "otb-launcher",
  "otb-shell",
  "otb-storage",
  "otb-system",
  "otb-theme",
  "otb-widgets",
+ "serde_json",
+ "tracing",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]
@@ -444,6 +454,7 @@ dependencies = [
  "otb-i18n",
  "otb-search",
  "otb-storage",
+ "otb-system",
  "parking_lot",
  "quick-xml",
  "serde",

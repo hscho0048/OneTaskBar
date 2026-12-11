@@ -1393,5 +1393,22 @@
   "휴대폰과 연결 통화": "Phone Link calls",
   "휴대폰과 연결로 PC에서 통화하는 동안 통화 시간을 표시합니다": "Shows the call time while you take a call on the PC through Phone Link",
   "휴지통": "Recycle Bin",
-  "흐림": "Cloudy"
+  "흐림": "Cloudy",
+  "날씨 위치를 지웠습니다": "Weather location cleared",
+  "날씨 위치를 저장했습니다": "Weather location saved",
+  "그 지역을 찾지 못했습니다": "That place was not found",
+  "GitHub에서 릴리스 정보를 받지 못했습니다": "Could not get release information from GitHub",
+  "새 버전이 있습니다:": "A new version is available:",
+  "최신 버전입니다": "You have the latest version",
+  "릴리스 정보를 읽지 못했습니다": "Could not read the release information",
+  "Windows 알림을 연결했습니다. One TaskBar를 다시 시작하면 적용됩니다": "Windows notifications are linked. Restart One TaskBar to apply",
+  "Windows가 관리자 권한을 요구해 연결하지 못했습니다": "Windows asked for administrator rights, so it was not linked",
+  "재생할 소리 파일이 없습니다": "There is no sound file to play",
+  "이 버전에서 아직 동작하지 않는 설정입니다": "This setting does not work in this version yet",
+  "입력": "Input",
+  "창 전환": "Switch windows",
+  "찾는 중…": "Searching…",
+  "연결되지 않은 모니터": "Monitor not connected",
+  "Claude 답변 중": "Claude is answering",
+  "접힌 화면의 위젯을 오른쪽 클릭하면 크기를 바꾸거나 순서를 옮기고, 추가·제거할 수 있습니다.": "Right-click a widget on the folded screen to resize, reorder, add or remove it."
 }

@@ -13,6 +13,7 @@ otb-core = { path = "../otb-core" }
 otb-i18n = { path = "../otb-i18n" }
 otb-search = { path = "../otb-search" }
 otb-storage = { path = "../otb-storage" }
+otb-system = { path = "../otb-system" }
 parking_lot.workspace = true
 quick-xml.workspace = true
 serde.workspace = true

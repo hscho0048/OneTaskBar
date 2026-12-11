@@ -10,7 +10,10 @@
 //! - `--stop` closes the running copy (its control window).
 
 mod control;
+mod settings_host;
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -49,6 +52,23 @@ fn run() -> i32 {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--stop") {
         return stop();
+    }
+    // Maintenance paths (`main.cpp:305-318`), each run once without a window: 0 done, 2 an administrator needed, 1 not done.
+    let word = |name: &str| args.iter().position(|a| a == name).map(|i| args.get(i + 1).cloned().unwrap_or_default());
+    let code = |outcome| match outcome {
+        otb_shell::maintenance::Outcome::Done => 0,
+        otb_shell::maintenance::Outcome::NeedsAdministrator => 2,
+        otb_shell::maintenance::Outcome::Failed => 1,
+    };
+    if let Some(digest) = word("--install-update") {
+        return code(otb_shell::maintenance::install_update(&digest));
+    }
+    if word("--remove-classic").is_some() {
+        return code(otb_shell::maintenance::remove_classic());
+    }
+    if word("--link-notifications").is_some() {
+        let Ok(_com) = ComApartment::sta() else { return 1 };
+        return code(otb_shell::maintenance::link_notifications(&DataStore::from_env().data_dir().join("notification-identity")));
     }
     let instance = instance_mutex_name();
     // SAFETY: the mutex lives until the process ends; its existence is the single-instance test.
@@ -202,8 +222,9 @@ enum PanelIntent {
     /// The calendar beside this window.
     Calendar(isize),
     /// The full-screen media sheet on the pointer's monitor (the settings' "전체화면 미디어").
-    #[allow(dead_code)]
     Fullscreen,
+    /// The settings window.
+    Settings,
 }
 
 /// What the media window flight asks of the app: something plays (the Now Bar's track), the option and motion are on;
@@ -499,6 +520,10 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     let mut gallery: Option<otb_launcher::Panel<otb_launcher::gallery::Gallery>> = None;
     // The full-screen media sheet (`FullscreenMedia`): made on first use, everything large let go as it hides.
     let mut fullscreen: Option<otb_launcher::Panel<otb_launcher::fullscreen::Fullscreen>> = None;
+    // The settings window (`SettingsWindow`): an ordinary window, made on first use; what its pages ask is queued here.
+    let mut settings_window: Option<otb_launcher::Panel<otb_settings::window::Settings>> = None;
+    let settings_queue: settings_host::Queue = Rc::default();
+    let settings_states: Rc<RefCell<std::collections::HashMap<&'static str, bool>>> = Rc::default();
     // The playing app's window folding into the Now Bar's capsule (`MediaFlight`): only with the guard's lease (which
     // gives Windows' minimise animation back after a crash) and the option on.
     let flight_on = settings.animations && system_animations() && settings.theme_style(otb_theme::WindowsLook::read()).glass95();
@@ -1009,7 +1034,8 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                     otb_launcher::QuickRequest::Calendar => intents.push(PanelIntent::Calendar(panel.hwnd().0 as isize)),
                     otb_launcher::QuickRequest::Notices => intents.push(PanelIntent::Notices),
                     otb_launcher::QuickRequest::Page(page) => intents.push(PanelIntent::Page(page)),
-                    // ponytail: the settings window and the power menu come with their panels.
+                    otb_launcher::QuickRequest::Settings => intents.push(PanelIntent::Settings),
+                    // ponytail: the power menu comes with its panel.
                     other => tracing::debug!(?other, "quick settings request"),
                 }
             }
@@ -1067,6 +1093,92 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                 device.trim();
                 comp.trim();
             }
+        }
+        if let Some(panel) = &mut settings_window {
+            panel.frame(&mut comp, &device);
+            animating |= panel.animating();
+        }
+        let asked: Vec<settings_host::SettingsEvent> = settings_queue.borrow_mut().drain(..).collect();
+        let mut said: Vec<String> = Vec::new();
+        for event in asked {
+            let mut say = |line: &str| said.push(line.to_owned());
+            match event {
+                settings_host::SettingsEvent::Changed(key) => {
+                    tracing::info!(%key, "setting changed");
+                    if key == "Language"
+                        && let Ok(core) = DataStore::from_env().load_settings()
+                    {
+                        otb_shell::i18n::reload_from_settings(&core);
+                    }
+                    if key.starts_with("Widget") || key == "DesktopWidgets" || key == "DualClockZone" {
+                        drop((widget_media.take(), widget_wifi.take(), widgets.take()));
+                        widgets = start_widgets();
+                        (widget_media, widget_wifi) = widget_feeds(&widgets);
+                    }
+                }
+                settings_host::SettingsEvent::Action(name, value) => match name.as_str() {
+                    "quit" => {
+                        // SAFETY: ends this thread's loop.
+                        unsafe { windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0) };
+                    }
+                    "fullscreen-media" => intents_early.push(PanelIntent::Fullscreen),
+                    "widgets-add" | "widgets-arrange" | "widgets-default" => match &mut widgets {
+                        None => say(&otb_i18n::t("바탕화면 위젯이 꺼져 있습니다")),
+                        Some(host) if name == "widgets-arrange" => say(&otb_i18n::t(if host.arrange() { "위젯을 정리했습니다" } else { "C# One TaskBar이 실행 중이라 저장하지 않습니다" })),
+                        Some(host) if name == "widgets-default" => say(&otb_i18n::t(if host.reset_default() { "기본 배치로 바꿨습니다" } else { "C# One TaskBar이 실행 중이라 저장하지 않습니다" })),
+                        Some(host) => {
+                            let mut at = windows::Win32::Foundation::POINT::default();
+                            // SAFETY: a plain pointer read.
+                            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut at) };
+                            host.request_gallery(at);
+                        }
+                    },
+                    "notification-access" => {
+                        if settings_host::has_identity() {
+                            // With the identity only Windows' consent is left: ask for it (only on this press), and show its page.
+                            let feed = notices.clone().unwrap_or_else(|| Arc::new(otb_winrt::notification_feed::NotificationFeedService::new_winrt()));
+                            feed.send(otb_winrt::notification_feed::NotificationCommand::RequestAccess);
+                            otb_desktop::catalog::launch("ms-settings:privacy-notifications");
+                        } else if !otb_shell::maintenance::can_link_notifications() {
+                            say(&otb_i18n::t("설치 프로그램으로 설치한 One TaskBar에서만 Windows 알림을 연결할 수 있습니다"));
+                        } else if let Some(panel) = &settings_window {
+                            settings_host::link_notifications(panel.content.reply());
+                            say(&otb_i18n::t("Windows 확인을 기다립니다"));
+                        }
+                    }
+                    "remove-classic" => {
+                        if let Some(panel) = &settings_window
+                            && settings_host::confirm(panel.hwnd().0 as isize, "이전 C# 버전을 삭제할까요? 설정, 고정한 앱, 위젯 배치는 그대로 남습니다.")
+                        {
+                            settings_host::remove_classic(panel.content.reply());
+                            say(&otb_i18n::t("이전 C# 버전을 삭제하는 중입니다"));
+                        }
+                    }
+                    "sound-notification" | "sound-charge" => {
+                        let key = if name == "sound-charge" { "ChargeSoundFile" } else { "NotificationSoundFile" };
+                        let file = DataStore::from_env().load_value("settings.json").ok().flatten().and_then(|v| v.get(key).and_then(|f| f.as_str()).map(str::to_owned));
+                        if !otb_system::sound_file::play_chosen_sound(true, file.as_deref().map(std::path::Path::new), key, &otb_system::sound_file::WaveSoundPlayer) {
+                            say(&otb_i18n::t("재생할 소리 파일이 없습니다"));
+                        }
+                    }
+                    "releases" => {
+                        otb_desktop::catalog::launch("https://github.com/Bundelldebug/OneTaskBar/releases");
+                    }
+                    "feedback" => {
+                        otb_desktop::catalog::launch(&format!("https://github.com/Bundelldebug/OneTaskBar/issues/new?title=&body=One%20TaskBar%20{}%20(Rust,%20UI%20{value})", env!("CARGO_PKG_VERSION")));
+                    }
+                    other => {
+                        tracing::debug!(other, value, "settings action not native yet");
+                        say(&otb_i18n::t("이 버전에서 아직 동작하지 않는 설정입니다"));
+                    }
+                },
+            }
+        }
+        if let Some(panel) = &mut settings_window
+            && let Some(line) = said.last()
+        {
+            panel.content.say(line);
+            panel.repaint();
         }
         if let Some(panel) = &mut fullscreen {
             panel.frame(&mut comp, &device);
@@ -1229,6 +1341,29 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                         panel.hide_now();
                     }
                 }
+                PanelIntent::Settings => {
+                    if settings_window.is_none() {
+                        let services = otb_settings::window::SettingsServices {
+                            host: Box::new(settings_host::AppHost { queue: Rc::clone(&settings_queue), states: Rc::clone(&settings_states) }),
+                            ask: Rc::new(settings_host::AppAsk),
+                            classic: false,
+                        };
+                        settings_window = otb_launcher::Panel::new(&comp, "One TaskBar \u{c124}\u{c815}", 28.0, otb_launcher::PanelStyle::Launcher, otb_settings::window::Settings::new(services))
+                            .inspect_err(|e| tracing::warn!(%e, "settings"))
+                            .ok();
+                    }
+                    if let Some(panel) = &mut settings_window {
+                        settings_states.borrow_mut().insert("replace", replacing);
+                        let look = otb_theme::WindowsLook::read();
+                        panel.content.set_dark(style.dark || look.apps_dark);
+                        panel.set_look(style, motion);
+                        if !panel.visible()
+                            && let Err(e) = panel.toggle(&mut comp, &device, dock_side(&settings))
+                        {
+                            tracing::warn!(%e, "settings not shown");
+                        }
+                    }
+                }
                 PanelIntent::Fullscreen => {
                     if fullscreen.is_none() {
                         let services = otb_launcher::fullscreen::FullscreenServices { media: quick_services.media.clone(), audio: quick_services.audio.clone(), dnd: quick_services.dnd.clone() };
@@ -1386,7 +1521,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             pacer.wait_frame();
             continue;
         }
-        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(start_panel.as_ref().and_then(|p| p.next_wake())).chain(search_panel.as_ref().and_then(|p| p.next_wake())).chain(drawer.as_ref().and_then(|p| p.next_wake())).chain(detail.as_ref().and_then(|p| p.next_wake())).chain(overview.as_ref().and_then(|p| p.next_wake())).chain(gallery.as_ref().and_then(|p| p.next_wake())).chain(fullscreen.as_ref().and_then(|p| p.next_wake())).chain(flight.as_ref().and_then(|f| f.next_wake())).chain(switcher.as_ref().and_then(|p| p.next_wake())).chain(banners.as_ref().and_then(|b| b.next_wake())).chain(buds_popup.as_ref().and_then(|p| p.next_wake())).chain(hud.as_ref().and_then(|h| h.next_wake())).chain(now_bar.as_ref().and_then(|b| b.next_wake())).chain(chips.as_ref().and_then(|c| c.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
+        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(start_panel.as_ref().and_then(|p| p.next_wake())).chain(search_panel.as_ref().and_then(|p| p.next_wake())).chain(drawer.as_ref().and_then(|p| p.next_wake())).chain(detail.as_ref().and_then(|p| p.next_wake())).chain(overview.as_ref().and_then(|p| p.next_wake())).chain(gallery.as_ref().and_then(|p| p.next_wake())).chain(fullscreen.as_ref().and_then(|p| p.next_wake())).chain(settings_window.as_ref().and_then(|p| p.next_wake())).chain(flight.as_ref().and_then(|f| f.next_wake())).chain(switcher.as_ref().and_then(|p| p.next_wake())).chain(banners.as_ref().and_then(|b| b.next_wake())).chain(buds_popup.as_ref().and_then(|p| p.next_wake())).chain(hud.as_ref().and_then(|h| h.next_wake())).chain(now_bar.as_ref().and_then(|b| b.next_wake())).chain(chips.as_ref().and_then(|c| c.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
         let mut wait = next.map_or(INFINITE, |w| w.min(Duration::from_secs(3600)).as_millis() as u32);
         if tray_pending.is_some() {
             // Waiting for the revealed taskbar's rescan.
@@ -1423,6 +1558,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     drop(overview);
     drop(gallery);
     drop(fullscreen);
+    drop(settings_window);
     drop(flight);
     drop(switcher);
     drop(banners);

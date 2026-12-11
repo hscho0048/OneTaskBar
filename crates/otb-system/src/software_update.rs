@@ -142,7 +142,29 @@ pub fn verify_and_launch_held(
     launcher: &dyn InstallerLauncher,
 ) -> Result<String, UpdateVerifyError> {
     offer.validate()?;
+    verify_held(path, &offer.sha256_hex, Some(offer.size), launcher)
+}
 
+/// `--install-update <sha256>` (`Maintenance.cpp:88-100`): only the digest crosses the command line; the setup
+/// program is read through the held handle up to the 64 MiB cap and started from it.
+pub fn verify_digest_and_launch_held(
+    path: &Path,
+    sha256_hex: &str,
+    launcher: &dyn InstallerLauncher,
+) -> Result<String, UpdateVerifyError> {
+    if sha256_hex.len() != 64 || !sha256_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(UpdateVerifyError::MalformedDigest);
+    }
+    verify_held(path, sha256_hex, None, launcher)
+}
+
+fn verify_held(
+    path: &Path,
+    sha256_hex: &str,
+    size: Option<u64>,
+    launcher: &dyn InstallerLauncher,
+) -> Result<String, UpdateVerifyError> {
+    let limit = size.unwrap_or(MAX_SETUP_BYTES);
     let mut file = OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ.0)
@@ -160,20 +182,22 @@ pub fn verify_and_launch_held(
             break;
         }
         total = total.saturating_add(n as u64);
-        if total > offer.size {
+        if total > limit {
             return Err(UpdateVerifyError::SizeMismatch {
-                expected: offer.size,
+                expected: limit,
                 actual: total,
             });
         }
         hasher.update(&buf[..n]);
     }
 
-    if total != offer.size {
-        return Err(UpdateVerifyError::SizeMismatch {
-            expected: offer.size,
-            actual: total,
-        });
+    if let Some(expected) = size
+        && total != expected
+    {
+        return Err(UpdateVerifyError::SizeMismatch { expected, actual: total });
+    }
+    if total == 0 {
+        return Err(UpdateVerifyError::InvalidSize);
     }
 
     let digest = hasher.finalize();
@@ -181,7 +205,7 @@ pub fn verify_and_launch_held(
     for b in digest {
         let _ = write!(actual_hex, "{b:02x}");
     }
-    let expected_lower = offer.sha256_hex.to_ascii_lowercase();
+    let expected_lower = sha256_hex.to_ascii_lowercase();
     if actual_hex != expected_lower {
         return Err(UpdateVerifyError::DigestMismatch);
     }
