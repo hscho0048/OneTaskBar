@@ -616,10 +616,17 @@ mod diagnosis {
         let _com = otb_winrt::ComApartment::mta();
         let source = PinnedTraySource::start();
         source.set_host_visible(true);
+        let mut detailed = false;
         for second in 1..=20 {
             std::thread::sleep(std::time::Duration::from_secs(1));
             let counts = source.counts();
-            println!("{second:>2}s: icons={} scans={} captures={} | {}", source.items().len(), counts.scans, counts.captures, diagnose_once(false));
+            let summary = diagnose_once(false);
+            println!("{second:>2}s: icons={} scans={} captures={} | {summary}", source.items().len(), counts.scans, counts.captures);
+            // The first time the taskbar shows buttons, list them once (ids, classes, bounds).
+            if !detailed && !summary.contains(" buttons=0 ") {
+                detailed = true;
+                diagnose_once(true);
+            }
         }
     }
 
@@ -664,6 +671,9 @@ mod diagnosis {
                 let bounds = e.CurrentBoundingRectangle().unwrap_or_default();
                 let in_classic = classic.is_some_and(|c| rect_contains(&c, &bounds));
                 if !is_pinned_tray_peer(&id, &class, in_classic) {
+                    if verbose {
+                        println!("  other id={id:?} class={class:?} bounds={bounds:?}");
+                    }
                     not_peer += 1;
                     continue;
                 }
