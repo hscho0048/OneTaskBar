@@ -170,6 +170,8 @@ pub struct DockSettings {
     pub replace_live_tray: bool,
     /// The edge the dock sits on (`DockEdge`, clamped; Dex keeps it at the bottom without changing the saved value).
     pub edge: crate::layout::Edge,
+    /// The Dex bar (`DexDesktop` with UI 9.5 or later, `style::dexStyle`).
+    pub dex: bool,
 }
 
 impl Default for DockSettings {
@@ -194,6 +196,7 @@ impl DockSettings {
                 }
             }
         }
+        let core = serde_json::from_value::<otb_core::Settings>(if settings.is_object() { settings.clone() } else { serde_json::json!({}) }).ok();
         Self {
             hover_grow: flag("Hover", true),
             running_dots: flag("RunningDots", true),
@@ -216,10 +219,8 @@ impl DockSettings {
             desktop_strip: flag("ShowDesktopButton", false),
             extras,
             replace_live_tray: flag("DockReplaceLiveTray", false),
-            edge: crate::layout::Edge::from_setting(
-                serde_json::from_value::<otb_core::Settings>(if settings.is_object() { settings.clone() } else { serde_json::json!({}) })
-                    .map_or(3, |s| s.effective_dock_edge(true)),
-            ),
+            edge: crate::layout::Edge::from_setting(core.as_ref().map_or(3, |s| s.effective_dock_edge(true))),
+            dex: core.as_ref().is_some_and(|s| s.effective_ui_version(true) >= 95 && s.dex_desktop),
         }
     }
 }
@@ -293,6 +294,8 @@ mod tests {
         use crate::layout::Edge;
         assert_eq!(s.edge, Edge::Bottom);
         assert_eq!(DockSettings::from_json(&json!({"DockEdge": 0})).edge, Edge::Left);
-        assert_eq!(DockSettings::from_json(&json!({"DockEdge": 2, "UIVersion": 100, "DexDesktop": true})).edge, Edge::Bottom, "Dex");
+        let dex = DockSettings::from_json(&json!({"DockEdge": 2, "UIVersion": 100, "DexDesktop": true}));
+        assert_eq!((dex.edge, dex.dex), (Edge::Bottom, true), "Dex");
+        assert!(!s.dex && !DockSettings::from_json(&json!({"UIVersion": 90, "DexDesktop": true})).dex, "Dex needs UI 9.5");
     }
 }

@@ -129,6 +129,7 @@ fn inputs_from(settings: &DockSettings, screen_width: f32) -> DockInputs {
     DockInputs {
         screen_width,
         edge: settings.edge,
+        dex: settings.dex,
         edge_gap: settings.edge_gap,
         start_gap: settings.start_gap,
         search_button: settings.search_button,

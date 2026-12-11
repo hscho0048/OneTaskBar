@@ -1017,6 +1017,10 @@ impl Dock {
             }
             DockAction::Click(ItemHit::Search) => system_chord(u32::from(b'S')),
             DockAction::Click(ItemHit::Desktops) => system_chord(VK_TAB),
+            // Dex bar keys (`Dock::Click`): the start key is the start piece's click (the owner opens Start); show
+            // desktop is Win+D; the app list goes to the owner.
+            DockAction::Click(ItemHit::DexStart) => self.outbox.push(DockAction::StartClick),
+            DockAction::Click(ItemHit::ShowDesktop) => system_chord(u32::from(b'D')),
             _ => {}
         }
     }
@@ -1046,6 +1050,7 @@ mod tests {
         DockInputs {
             screen_width: 1440.0,
             edge: crate::layout::Edge::Bottom,
+            dex: false,
             edge_gap: 12.0,
             start_gap: 12.0,
             search_button: true,

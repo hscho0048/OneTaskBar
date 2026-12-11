@@ -64,6 +64,8 @@ fn sample_tray() -> Vec<otb_system::PinnedTrayItem> {
 pub fn run(args: &[String]) -> i32 {
     let self_test = args.iter().any(|a| a == "--self-test");
     let auto_hide = args.iter().any(|a| a == "--auto-hide");
+    // `--dex`: the Dex bar (always at the bottom).
+    let dex = args.iter().any(|a| a == "--dex");
     // `--edge N`: DockEdge 0 left, 1 top, 2 right, 3 bottom (default).
     let edge = args.iter().position(|a| a == "--edge").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).map_or(otb_dock::layout::Edge::Bottom, otb_dock::layout::Edge::from_setting);
     let seconds: u64 = args
@@ -99,6 +101,7 @@ pub fn run(args: &[String]) -> i32 {
     let inputs = DockInputs {
         screen_width: if edge.vertical() { (info.rcWork.bottom - info.rcWork.top) as f32 } else { (info.rcMonitor.right - info.rcMonitor.left) as f32 } / scale,
         edge,
+        dex,
         edge_gap: 12.0,
         start_gap: 12.0,
         search_button: true,

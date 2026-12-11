@@ -48,6 +48,8 @@ pub struct DockSurfaces {
     ghost: Option<Surface>,
     /// Place and paint without showing (the dock is slid away): nothing flashes on screen.
     keep_hidden: bool,
+    /// The Dex bar: the apps piece alone, square, its own tint instead of the plate.
+    dex: bool,
 }
 
 fn index(piece: Piece) -> usize {
@@ -76,6 +78,7 @@ impl DockSurfaces {
             bounds: [Rect::from_xywh(0.0, 0.0, 0.0, 0.0); 3],
             ghost: None,
             keep_hidden: false,
+            dex: false,
         };
         dock.icons.set_wake(dock.apps.hwnd());
         Ok(dock)
@@ -93,6 +96,13 @@ impl DockSurfaces {
     pub fn boxes(layout: &DockLayout, metrics: &DockMetrics, scale: f32) -> [(Piece, RECT); 3] {
         let rect = |left: i32, top: i32, w: i32, h: i32| RECT { left, top, right: left + w, bottom: top + h };
         let size = |dip: f32| (dip * scale + 0.5) as i32;
+        if layout.dex_left.is_some() {
+            // `Dock::LayoutDex`: the whole monitor width on its bottom edge; start and status stay hidden (they share
+            // the bar's box so the in-use area is the bar).
+            let height = size(crate::layout::DEX_BAR);
+            let bar = rect(metrics.monitor.left, metrics.monitor.bottom - height, metrics.monitor.right - metrics.monitor.left, height);
+            return [(Piece::Start, bar), (Piece::Apps, bar), (Piece::Status, bar)];
+        }
         if metrics.edge.vertical() {
             // `Dock::LayoutSide`: 12 from the side (inside the work area unless replacing), pieces down the height.
             let cross = size(HEIGHT);
@@ -146,10 +156,18 @@ impl DockSurfaces {
         }
         let scale = self.apps.scale();
         let boxes = Self::boxes(layout, metrics, scale);
+        self.dex = layout.dex_left.is_some();
+        if self.dex {
+            self.start.hide();
+            self.status.hide();
+        }
         for (piece, rect) in boxes {
+            if self.dex && piece != Piece::Apps {
+                continue;
+            }
             let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
             let (w_dip, h_dip) = (w as f32 / scale, h as f32 / scale);
-            let shape = if piece == Piece::Start { CornerShape::Circle } else { CornerShape::Pill };
+            let shape = self.shape(piece);
             let surface = self.surface_mut(piece);
             surface.place(comp, rect.left, rect.top, w, h)?;
             let bounds = Rect::from_xywh(0.0, 0.0, w_dip, h_dip);
@@ -173,6 +191,14 @@ impl DockSurfaces {
         Ok(boxes)
     }
 
+    fn shape(&self, piece: Piece) -> CornerShape {
+        match piece {
+            Piece::Start => CornerShape::Circle,
+            _ if self.dex => CornerShape::g2(0.0),
+            _ => CornerShape::Pill,
+        }
+    }
+
     /// While set, [`DockSurfaces::show`] places and paints the pieces but leaves them hidden.
     pub fn set_keep_hidden(&mut self, hidden: bool) {
         self.keep_hidden = hidden;
@@ -189,7 +215,8 @@ impl DockSurfaces {
     /// Redraws one piece where it is (motion frames, new values, arrived icons).
     pub fn repaint(&mut self, comp: &WinComp, device: &GraphicsDevice, piece: Piece, layout: &DockLayout, scene: &DockScene<'_>) -> WinResult<()> {
         let bounds = self.bounds[index(piece)];
-        let shape = if piece == Piece::Start { CornerShape::Circle } else { CornerShape::Pill };
+        let shape = self.shape(piece);
+        let dex = self.dex;
         let style = self.style;
         let scale = self.apps.scale();
         let (factory, generation, write) = (device.d2d_factory(), device.generation(), device.write_factory());
@@ -203,11 +230,13 @@ impl DockSurfaces {
             // SAFETY: valid device context scaled to DIPs by `Surface::draw`.
             unsafe { ctx.Clear(Some(&to_d2d_color(Color::from_rgba8(0, 0, 0, 0)))) };
             let mut dc = DrawCtx { ctx, factory, geom_cache, paint_cache, generation };
-            let _ = draw_glass_plate(&mut dc, style, bounds, shape, true);
+            if !dex {
+                let _ = draw_glass_plate(&mut dc, style, bounds, shape, true);
+            }
             // ponytail: a failed glyph/icon draw leaves the bare plate; nothing to recover per frame.
             let _ = match piece {
                 Piece::Start => draw_start(&mut dc, scene),
-                Piece::Apps => draw_apps(&mut dc, layout, scene, icons, scale),
+                Piece::Apps => draw_apps(&mut dc, write, layout, scene, icons, scale),
                 Piece::Status => draw_status(&mut dc, write, layout, scene.status, scene.dark_ink[2], icons, scene.motion).and_then(|()| {
                     let Some(tray) = scene.tray else { return Ok(()) };
                     let formats = icons.formats.get_or_insert_with(|| otb_widgets::text::TextFormatCache::new(write));
@@ -314,6 +343,9 @@ impl DockSurfaces {
 
     /// Shows the pieces again where they were placed (after an auto-hide).
     pub fn show_pieces(&mut self, comp: &WinComp) -> WinResult<()> {
+        if self.dex {
+            return self.apps.show(comp);
+        }
         for piece in [&mut self.start, &mut self.apps, &mut self.status] {
             piece.show(comp)?;
         }
@@ -337,6 +369,7 @@ mod tests {
         let inputs = DockInputs {
             screen_width: 1440.0,
             edge: Edge::Bottom,
+            dex: false,
             edge_gap: 12.0,
             start_gap: 12.0,
             search_button: true,

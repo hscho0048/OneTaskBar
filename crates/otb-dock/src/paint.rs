@@ -15,6 +15,7 @@ use otb_shell::{DecodedIcon, IconCache, IconKey, ShellIconDecoder};
 use parking_lot::Mutex;
 use otb_theme::{CornerShape, DrawCtx, GlyphPathCache};
 use otb_widgets::text::TextFormatCache;
+use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID, D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
@@ -359,8 +360,85 @@ fn span(layout: &DockLayout, r: D2D_RECT_F) -> D2D_RECT_F {
     if layout.vertical { rect(HEIGHT - r.bottom, r.left, HEIGHT - r.top, r.right) } else { r }
 }
 
+/// Behind the Dex apps (`Dock::DrawDexBar`): the bar's tint and top edge, the finder pill and the four keys.
+fn draw_dex_bar(dc: &mut DrawCtx<'_>, write: &IDWriteFactory, layout: &DockLayout, scene: &DockScene<'_>, icons: &mut DockIcons, left: f32) -> WinResult<()> {
+    use crate::layout::{DEX_BAR, DEX_GRID_LEFT, DEX_KEY, DEX_NAV_KEY, DEX_PILL_HEIGHT, DEX_PILL_WIDTH, DEX_START_LEFT};
+    let ctx = dc.ctx;
+    let width = layout.apps_width;
+    let tint = dc.paint_cache.brush(ctx, dc.generation, Color::from_rgba8(0x14, 0x18, 0x1E, 0x44))?;
+    let edge = dc.paint_cache.brush(ctx, dc.generation, Color::from_rgba8(0xFF, 0xFF, 0xFF, 0x20))?;
+    // SAFETY: fills on the live context.
+    unsafe {
+        ctx.FillRectangle(&rect(0.0, 0.0, width, DEX_BAR), &tint);
+        ctx.FillRectangle(&rect(0.0, 0.0, width, 1.0), &edge);
+    }
+    let dark = scene.dark_ink[1];
+    let key_motion = |hit: ItemHit| motion_of(press_key(hit, scene.items).and_then(|k| scene.motion.press(k)));
+    let stroke = icons.stroke(dc)?;
+    // The finder pill keeps its own colours on any wallpaper and grows as a whole when pressed.
+    let (cell, _, grow, _) = key_motion(ItemHit::Search);
+    let k = cell * grow;
+    let (cx, cy) = (left + DEX_PILL_WIDTH / 2.0, DEX_BAR / 2.0);
+    let about = Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: cx * (1.0 - k), M32: cy * (1.0 - k) };
+    let pill = rect(left, (DEX_BAR - DEX_PILL_HEIGHT) / 2.0, left + DEX_PILL_WIDTH, (DEX_BAR + DEX_PILL_HEIGHT) / 2.0);
+    let white = dc.paint_cache.brush(ctx, dc.generation, Color::from_rgba8(0xFF, 0xFF, 0xFF, 0x59))?;
+    let blue: ID2D1Brush = dc.paint_cache.brush(ctx, dc.generation, Color::from_rgba8(0x2F, 0x7F, 0xE0, 0xFF))?.cast()?;
+    let label = icons.formats.get_or_insert_with(|| TextFormatCache::new(write)).message(write, 12.0, 400, otb_widgets::text::TextAlign::Leading, false)?;
+    with_transform(ctx, about, || -> WinResult<()> {
+        // SAFETY: fill on the live context.
+        unsafe { ctx.FillRoundedRectangle(&rounded(pill, DEX_PILL_HEIGHT / 2.0), &white) };
+        in_glyph_space(ctx, Point::new(left + 18.5, cy), 15.0, || {
+            // SAFETY: strokes on the live context (the C++ "search" glyph).
+            unsafe {
+                ctx.DrawEllipse(&ellipse(10.0, 10.0, 6.5), &blue, 1.8, Some(&stroke));
+                ctx.DrawLine(windows_numerics::Vector2 { X: 15.0, Y: 15.0 }, windows_numerics::Vector2 { X: 22.0, Y: 22.0 }, &blue, 1.8, Some(&stroke));
+            }
+        });
+        let text = Rect::from_ltrb(left + 33.0, pill.top, pill.right - 8.0, pill.bottom);
+        otb_widgets::text::draw_text(ctx, dc.paint_cache, dc.generation, "파인더", &label, text, Color::from_rgba8(0x4E, 0x5A, 0x66, 0xFF))
+    })?;
+    // The keys scale and fade with the dock's button motion.
+    let show = layout.dex_show_x();
+    let keys = [
+        (ItemHit::DexStart, left + DEX_START_LEFT + DEX_KEY / 2.0, 19.0),
+        (ItemHit::DexApps, left + DEX_GRID_LEFT + DEX_KEY / 2.0, 23.0),
+        (ItemHit::Desktops, show - DEX_NAV_KEY / 2.0, 20.0),
+        (ItemHit::ShowDesktop, show + DEX_NAV_KEY / 2.0, 20.0),
+    ];
+    for (hit, x, size) in keys {
+        let (cell, fade, grow, lift) = key_motion(hit);
+        let brush: ID2D1Brush = dc.paint_cache.brush(ctx, dc.generation, ink(dark, fade))?.cast()?;
+        in_glyph_space(ctx, Point::new(x, cy + lift * cell), size * cell * grow, || {
+            // SAFETY: draws on the live context (the C++ glyphs windows-start, apps, dock-desktops, dex-desktop).
+            unsafe {
+                match hit {
+                    ItemHit::DexStart => {
+                        for (x, y) in [(2.0, 2.0), (13.0, 2.0), (2.0, 13.0), (13.0, 13.0)] {
+                            ctx.FillRoundedRectangle(&rounded(rect(x, y, x + 9.0, y + 9.0), 0.5), &brush);
+                        }
+                    }
+                    ItemHit::DexApps => {
+                        for i in 0..9 {
+                            ctx.FillEllipse(&ellipse(5.0 + (i % 3) as f32 * 7.0, 5.0 + (i / 3) as f32 * 7.0, 1.5), &brush);
+                        }
+                    }
+                    ItemHit::Desktops => {
+                        ctx.DrawRoundedRectangle(&rounded(rect(7.0, 3.0, 22.0, 21.0), 3.0), &brush, 1.8, None);
+                        ctx.DrawRoundedRectangle(&rounded(rect(2.0, 6.0, 4.0, 18.0), 1.0), &brush, 1.8, None);
+                    }
+                    _ => {
+                        ctx.DrawRoundedRectangle(&rounded(rect(4.0, 5.0, 20.0, 16.0), 2.0), &brush, 1.8, Some(&stroke));
+                        ctx.DrawLine(windows_numerics::Vector2 { X: 9.0, Y: 20.0 }, windows_numerics::Vector2 { X: 15.0, Y: 20.0 }, &brush, 1.8, Some(&stroke));
+                    }
+                }
+            }
+        });
+    }
+    Ok(())
+}
+
 /// The apps row on its plate (`Dock::DrawApps`; drag slides, badges, progress and attention come later). `scale` is the surface's DPI scale for icon decoding.
-pub fn draw_apps(dc: &mut DrawCtx<'_>, layout: &DockLayout, scene: &DockScene<'_>, icons: &mut DockIcons, scale: f32) -> WinResult<()> {
+pub fn draw_apps(dc: &mut DrawCtx<'_>, write: &IDWriteFactory, layout: &DockLayout, scene: &DockScene<'_>, icons: &mut DockIcons, scale: f32) -> WinResult<()> {
     let ctx = dc.ctx;
     let dark = scene.dark_ink[1];
     let as_brush: ID2D1Brush = dc.paint_cache.brush(ctx, dc.generation, ink(dark, 1.0))?.cast()?;
@@ -368,7 +446,11 @@ pub fn draw_apps(dc: &mut DrawCtx<'_>, layout: &DockLayout, scene: &DockScene<'_
     let stroke = icons.stroke(dc)?;
     let middle = HEIGHT / 2.0;
     let key_motion = |hit: ItemHit| motion_of(press_key(hit, scene.items).and_then(|k| scene.motion.press(k)));
-    if layout.search_button {
+    if let Some(left) = layout.dex_left {
+        draw_dex_bar(dc, write, layout, scene, icons, left)?;
+    }
+    let dex = layout.dex_left.is_some();
+    if layout.search_button && !dex {
         let (cell, fade, grow, lift) = key_motion(ItemHit::Search);
         let as_brush: ID2D1Brush = dc.paint_cache.brush(ctx, dc.generation, ink(dark, fade))?.cast()?;
         in_glyph_space(dc.ctx, at(layout, SEARCH_X + SEARCH_WIDTH / 2.0, middle + lift * cell), 22.0 * cell * grow, || {
@@ -385,7 +467,7 @@ pub fn draw_apps(dc: &mut DrawCtx<'_>, layout: &DockLayout, scene: &DockScene<'_
             }
         });
     }
-    if layout.desktops_button {
+    if layout.desktops_button && !dex {
         let (cell, fade, grow, lift) = key_motion(ItemHit::Desktops);
         let as_brush: ID2D1Brush = dc.paint_cache.brush(ctx, dc.generation, ink(dark, fade))?.cast()?;
         in_glyph_space(dc.ctx, at(layout, layout.desktops_x + SEARCH_WIDTH / 2.0, middle + lift * cell), 22.0 * cell * grow, || {
@@ -399,21 +481,22 @@ pub fn draw_apps(dc: &mut DrawCtx<'_>, layout: &DockLayout, scene: &DockScene<'_
     let shown = &scene.items[..layout.visible.min(scene.items.len())];
     let pinned = scene.drag.map_or_else(|| shown.iter().filter(|i| i.pinned).count(), |d| d.pinned);
     if pinned > 0 && pinned < shown.len() {
-        let divider = layout.apps_first + APP_PITCH * pinned as f32 + DIVIDER_GAP;
+        let divider = layout.apps_first + layout.pitch * pinned as f32 + if dex { 10.0 } else { DIVIDER_GAP };
         // SAFETY: fill on the live context.
         unsafe { ctx.FillRoundedRectangle(&rounded(span(layout, rect(divider, 10.0, divider + 1.0, 34.0)), 0.5), &as_brush) };
     }
     let pixels = (ICON * HOVER_SCALE * scale + 0.5) as u32;
     for (i, item) in shown.iter().enumerate() {
         let slide = scene.drag.and_then(|d| d.slides.get(&item.key)).map_or(0.0, |t| t.value);
-        let centre = layout.item_x(i) + slide + APP_PITCH / 2.0;
+        let centre = layout.item_x(i) + slide + layout.pitch / 2.0;
         let dragged = scene.drag.is_some_and(|d| d.key == item.key);
         // The icon grows from its centre under the pointer and bounces on a click; the whole cell (icon and dot)
         // also scales about (centre, 22) and fades.
         let (cell, fade, grow, lift) = key_motion(ItemHit::App(i));
         let fade = if dragged { fade * 0.28 } else { fade };
-        let size = ICON * cell * grow;
-        let mid = 22.0 + (20.0 + lift - 22.0) * cell;
+        // The Dex bar is 2 shorter: its icons are 27 and sit 1 higher.
+        let size = if dex { 27.0 } else { ICON } * cell * grow;
+        let mid = 22.0 + (20.0 + lift - 22.0) * cell - if dex { 1.0 } else { 0.0 };
         let place = span(layout, rect(centre - size / 2.0, mid - size / 2.0, centre + size / 2.0, mid + size / 2.0));
         if let Some(bitmap) = icons.bitmap(dc, item, pixels) {
             // SAFETY: draw on the live context.
@@ -429,7 +512,7 @@ pub fn draw_apps(dc: &mut DrawCtx<'_>, layout: &DockLayout, scene: &DockScene<'_
         }
         if scene.running_dots && !item.windows.is_empty() {
             let front = item.windows.contains(&scene.foreground);
-            let (width, dot_y, half) = ((if front { 12.0 } else { 4.0 }) * cell, 22.0 + 17.0 * cell, 2.0 * cell);
+            let (width, dot_y, half) = ((if front { 12.0 } else { 4.0 }) * cell, 22.0 + 17.0 * cell - if dex { 1.0 } else { 0.0 }, 2.0 * cell);
             let dot = dc.paint_cache.brush(ctx, dc.generation, ink(dark, (if front { 1.0 } else { 0.55 }) * fade))?;
             let r = span(layout, rect(centre - width / 2.0, dot_y - half, centre + width / 2.0, dot_y + half));
             // SAFETY: fill on the live context.

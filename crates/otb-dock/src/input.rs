@@ -48,6 +48,9 @@ pub fn press_key(hit: ItemHit, items: &[DockItem]) -> Option<&str> {
         ItemHit::Search => Some("#search"),
         ItemHit::Desktops => Some("#desktops"),
         ItemHit::More => Some("#more"),
+        ItemHit::DexStart => Some("#dex-start"),
+        ItemHit::DexApps => Some("#dex-apps"),
+        ItemHit::ShowDesktop => Some("#show"),
         ItemHit::App(i) => items.get(i).map(|item| item.key.as_str()),
         ItemHit::None => None,
     }

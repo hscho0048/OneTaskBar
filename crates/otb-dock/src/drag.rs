@@ -5,7 +5,7 @@
 //! Keys compare case-insensitively ([`DockItem::key`] is already lower case). Dropping an app among the pinned ones
 //! pins it; among the running ones unpins it.
 
-use crate::layout::{APP_GROUP_GAP, APP_PITCH, DockLayout, HEIGHT};
+use crate::layout::{DockLayout, HEIGHT};
 use crate::state::DockItem;
 
 /// Where a dragged app would be dropped (`DockDrop`).
@@ -37,7 +37,7 @@ pub fn drop_at(layout: &DockLayout, items: &[DockItem], along: f32, across: f32)
     let mut drop = DockDrop { inside: true, ..Default::default() };
     let mut best = f32::MAX;
     for (i, item) in items.iter().enumerate() {
-        let centre = layout.item_x(i) + APP_PITCH / 2.0;
+        let centre = layout.item_x(i) + layout.pitch / 2.0;
         let distance = (x - centre).abs();
         if distance < best {
             best = distance;
@@ -87,7 +87,7 @@ pub fn slide_targets(layout: &DockLayout, items: &[DockItem], order: &[(String, 
         .enumerate()
         .filter_map(|(slot, (key, pinned))| {
             let i = items.iter().position(|it| &it.key == key)?;
-            let target = layout.apps_first + APP_PITCH * slot as f32 + if *pinned { 0.0 } else { APP_GROUP_GAP } - layout.item_x(i);
+            let target = layout.apps_first + layout.pitch * slot as f32 + if *pinned { 0.0 } else { layout.group_gap } - layout.item_x(i);
             Some((key.clone(), target))
         })
         .collect()
@@ -136,7 +136,7 @@ pub fn reorder(items: &[DockItem], dragged: &str, drop: &DockDrop) -> Option<Doc
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::{ClockMode, DockInputs, PowerSlot};
+    use crate::layout::{APP_PITCH, ClockMode, DockInputs, PowerSlot};
     use crate::state::Pin;
 
     fn row(pinned: &[&str], running: &[&str]) -> Vec<DockItem> {
@@ -148,6 +148,7 @@ mod tests {
         let inputs = DockInputs {
             screen_width: 1440.0,
             edge: crate::layout::Edge::Bottom,
+            dex: false,
             edge_gap: 12.0,
             start_gap: 12.0,
             search_button: true,

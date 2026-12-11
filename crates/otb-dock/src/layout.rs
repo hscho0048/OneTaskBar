@@ -18,6 +18,21 @@ pub const EXTRA_WIDTH: f32 = 24.0;
 pub const TRAY_X: f32 = STATUS_INSET;
 pub const QUICK_X: f32 = TRAY_X + TRAY_WIDTH;
 
+/// The Dex bar (`DockDex.cpp:14-17`): one 42 DIP bar across the bottom; finder pill, start key and app list key at
+/// fixed places before the apps, which stand centred with them as one group; desktops and show-desktop at the right.
+pub const DEX_BAR: f32 = 42.0;
+pub const DEX_PILL_WIDTH: f32 = 120.0;
+pub const DEX_PILL_HEIGHT: f32 = 28.0;
+pub const DEX_START_LEFT: f32 = 130.0;
+pub const DEX_GRID_LEFT: f32 = 166.0;
+pub const DEX_KEY: f32 = 34.0;
+const DEX_APPS_START: f32 = 206.0;
+const DEX_TRAILING: f32 = 4.0;
+pub const DEX_NAV_KEY: f32 = 38.0;
+const DEX_NAV_END: f32 = 12.0;
+const DEX_PITCH: f32 = 41.0;
+const DEX_GROUP_GAP: f32 = 21.0;
+
 /// The screen edge the dock sits on (`DockEdge`: 0 left, 1 top, 2 right, 3 bottom; `Settings::effective_dock_edge`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Edge {
@@ -74,6 +89,8 @@ pub struct DockInputs {
     pub screen_width: f32,
     /// The edge the dock sits on; left and right run apps and status down the side.
     pub edge: Edge,
+    /// The Dex bar instead of pills (`DexDesktop`); always at the bottom.
+    pub dex: bool,
     pub edge_gap: f32,
     pub start_gap: f32,
     pub search_button: bool,
@@ -125,6 +142,11 @@ pub struct DockLayout {
     pub desktops_button: bool,
     pub vertical: bool,
     pub edge: Edge,
+    /// Step between apps and the extra gap before the running group (46/12; Dex 41/21).
+    pub pitch: f32,
+    pub group_gap: f32,
+    /// The Dex bar's group start (`dexLeft`); `None` for the pills.
+    pub dex_left: Option<f32>,
 }
 
 /// Left edge of the apps pill at its narrowest: start piece, gap, and the media capsule's room.
@@ -136,6 +158,9 @@ pub fn minimum_apps(edge_gap: f32, start_gap: f32, media_space: f32, status_at: 
 impl DockLayout {
     /// `pinned_tray(at, available)` returns the width the pinned tray icons add to the status pill.
     pub fn compute(i: &DockInputs, pinned_tray: impl FnOnce(f32, f32) -> f32) -> Self {
+        if i.dex {
+            return Self::compute_dex(i);
+        }
         if i.edge.vertical() {
             return Self::compute_side(i, pinned_tray);
         }
@@ -213,7 +238,37 @@ impl DockLayout {
             desktops_button: i.desktops_button,
             vertical: false,
             edge: i.edge,
+            pitch: APP_PITCH,
+            group_gap: APP_GROUP_GAP,
+            dex_left: None,
         }
+    }
+
+    /// The Dex bar (`Dock::LayoutDex`): the whole width, every app shown, the group centred.
+    fn compute_dex(i: &DockInputs) -> Self {
+        fn no_tray(_: f32, _: f32) -> f32 {
+            0.0
+        }
+        let mut l = Self::compute(&DockInputs { dex: false, edge: Edge::Bottom, ..i.clone() }, no_tray);
+        let total = i.unpinned.len();
+        let cluster = DEX_APPS_START + DEX_PITCH * total as f32 + DEX_GROUP_GAP + DEX_TRAILING;
+        let left = ((i.screen_width - cluster) / 2.0).max(0.0);
+        l.pitch = DEX_PITCH;
+        l.group_gap = DEX_GROUP_GAP;
+        l.dex_left = Some(left);
+        l.apps_first = left + DEX_APPS_START;
+        l.apps_width = i.screen_width;
+        l.apps_x = 0.0;
+        l.start_x = 0.0;
+        (l.visible, l.hidden) = (total, 0);
+        l.search_button = true;
+        l.desktops_button = true;
+        l
+    }
+
+    /// Show-desktop key's left on the Dex bar; the desktops key is one key before it.
+    pub fn dex_show_x(&self) -> f32 {
+        self.apps_width - DEX_NAV_END - DEX_NAV_KEY
     }
 
     /// The vertical dock (`Dock::LayoutSide`): status column of tray, quick, battery, extras and a stacked clock at
@@ -270,11 +325,36 @@ impl DockLayout {
     /// Left of app `index` on the pill: pitch steps plus the group gap before an unpinned app.
     pub fn item_x(&self, index: usize) -> f32 {
         let unpinned = self.unpinned.get(index).copied().unwrap_or(false);
-        self.apps_first + APP_PITCH * index as f32 + if unpinned { APP_GROUP_GAP } else { 0.0 }
+        self.apps_first + self.pitch * index as f32 + if unpinned { self.group_gap } else { 0.0 }
+    }
+
+    /// The Dex bar's keys under `dip` (`Dock::HitDex`).
+    fn hit_dex(&self, left: f32, dip: f32) -> ItemHit {
+        let show = self.dex_show_x();
+        if (left..left + DEX_PILL_WIDTH).contains(&dip) {
+            ItemHit::Search
+        } else if (left + DEX_START_LEFT..left + DEX_START_LEFT + DEX_KEY).contains(&dip) {
+            ItemHit::DexStart
+        } else if (left + DEX_GRID_LEFT..left + DEX_GRID_LEFT + DEX_KEY).contains(&dip) {
+            ItemHit::DexApps
+        } else if (show - DEX_NAV_KEY..show).contains(&dip) {
+            ItemHit::Desktops
+        } else if (show..show + DEX_NAV_KEY).contains(&dip) {
+            ItemHit::ShowDesktop
+        } else {
+            ItemHit::None
+        }
     }
 
     /// What is under `dip` (x on the apps window).
     pub fn hit_item(&self, dip: f32) -> ItemHit {
+        if let Some(left) = self.dex_left {
+            let key = self.hit_dex(left, dip);
+            if key != ItemHit::None {
+                return key;
+            }
+            return (0..self.visible).find(|i| (self.item_x(*i)..self.item_x(*i) + self.pitch).contains(&dip)).map_or(ItemHit::None, ItemHit::App);
+        }
         if self.search_button && (SEARCH_X..SEARCH_X + SEARCH_WIDTH).contains(&dip) {
             return ItemHit::Search;
         }
@@ -358,6 +438,10 @@ impl DockLayout {
 pub enum ItemHit {
     Search,
     Desktops,
+    /// Dex bar: start key, app list key, show desktop.
+    DexStart,
+    DexApps,
+    ShowDesktop,
     App(usize),
     More,
     None,
@@ -384,6 +468,7 @@ mod tests {
         DockInputs {
             screen_width: 1440.0,
             edge: Edge::Bottom,
+            dex: false,
             edge_gap: 12.0,
             start_gap: 12.0,
             search_button: true,
@@ -401,6 +486,24 @@ mod tests {
             desktop_strip: false,
             extras: 0,
         }
+    }
+
+    #[test]
+    fn the_dex_bar_spans_the_width_with_its_group_centred() {
+        let dex = DockLayout::compute(&DockInputs { dex: true, unpinned: vec![false, false, true], ..inputs(3) }, |_, _| unreachable!("no status"));
+        let cluster = 206.0 + 41.0 * 3.0 + 21.0 + 4.0;
+        let left = (1440.0 - cluster) / 2.0;
+        assert_eq!((dex.dex_left, dex.apps_width, dex.apps_first), (Some(left), 1440.0, left + 206.0));
+        assert_eq!((dex.item_x(1), dex.item_x(2)), (left + 206.0 + 41.0, left + 206.0 + 82.0 + 21.0), "running group 21 apart");
+        let hits: Vec<_> = [left + 5.0, left + 140.0, left + 170.0, left + 210.0, 1440.0 - 12.0 - 38.0 - 5.0, 1440.0 - 12.0 - 5.0, 1440.0 - 5.0]
+            .iter()
+            .map(|d| dex.hit_item(*d))
+            .collect();
+        use ItemHit::*;
+        assert_eq!(hits, [Search, DexStart, DexApps, App(0), Desktops, ShowDesktop, None]);
+        // Many apps never go behind a "more" key; a narrow screen keeps the group at the left edge.
+        let many = DockLayout::compute(&DockInputs { dex: true, screen_width: 600.0, ..inputs(30) }, |_, _| 0.0);
+        assert_eq!((many.visible, many.hidden, many.dex_left), (30, 0, Some(0.0)));
     }
 
     #[test]
