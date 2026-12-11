@@ -121,7 +121,7 @@ pub fn widgets(w: &Writer) -> Section {
     rows.push(pref(w, "바탕화면 위젯 표시", "시계, 배터리, 미디어와 빠른 설정 기능을 바탕화면에 배치합니다", "DesktopWidgets", false));
     // The switch shows what is in the registry, not what was saved: it is written only when turned here.
     let (wg, ws) = (w.clone(), w.clone());
-    rows.push(toggle("바탕화면 우클릭 메뉴에 위젯 추가", "Windows 11에서는 우클릭 후 ‘더 많은 옵션 표시’ 안에 나타납니다", move || wg.state("desktop-menu"), move |v| ws.act("desktop-menu", v.into())).missing());
+    rows.push(toggle("바탕화면 우클릭 메뉴에 위젯 추가", "Windows 11에서는 우클릭 후 ‘더 많은 옵션 표시’ 안에 나타납니다", move || wg.state("desktop-menu"), move |v| ws.act("desktop-menu", v.into())));
     let wa = w.clone();
     rows.push(buttons(
         &["위젯 추가 및 배치 편집", "위젯 정리", "기본 배치로 바꾸기"],
@@ -401,7 +401,7 @@ pub fn about(w: &Writer, ask: &Rc<dyn Ask>, answer: &Line, classic: bool) -> Sec
         let wa = w.clone();
         let mut remove = buttons(&["이전 C# 버전 삭제"], move |_| wa.act("remove-classic", 0), [12.0, 2.0, 12.0, 12.0]);
         remove.stretch = true;
-        rows.push(remove.missing());
+        rows.push(remove);
     }
     Section::new("소프트웨어 정보", "settings", rows)
 }

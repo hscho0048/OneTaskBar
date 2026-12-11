@@ -53,6 +53,40 @@ fn run() -> i32 {
     if args.iter().any(|a| a == "--stop") {
         return stop();
     }
+    // --after <process>: started by the settings to take its place (the taskbar replacement switched).
+    if let Some(old) = otb_shell::outside::word(&args, "--after").and_then(|p| p.parse::<u32>().ok()) {
+        // SAFETY: waits on the old process (if it is still there) and closes the handle.
+        unsafe {
+            if let Ok(process) = windows::Win32::System::Threading::OpenProcess(windows::Win32::System::Threading::PROCESS_SYNCHRONIZE, false, old) {
+                let _ = windows::Win32::System::Threading::WaitForSingleObject(process, 20_000);
+                let _ = windows::Win32::Foundation::CloseHandle(process);
+            }
+        }
+    }
+    // The plain copy outside the package that writes the desktop's right-click entry (`main.cpp:296`).
+    if let Some(on) = otb_shell::outside::word(&args, "--desktop-menu") {
+        let done = otb_shell::menu_entry::apply(on == "on");
+        otb_shell::outside::finish(&args, if done { otb_shell::outside::Outcome::Done } else { otb_shell::outside::Outcome::Failed });
+        return i32::from(!done);
+    }
+    // `--open-panel widgets` (the desktop's right-click entry) and `--settings` ask the running app (`main.cpp:320-335`);
+    // with none running, `--settings` starts it with its settings window open.
+    let open_widgets = args.windows(2).any(|w| w[0] == "--open-panel" && w[1] == "widgets");
+    let open_settings = args.iter().any(|a| a == "--settings");
+    if open_widgets || open_settings {
+        // SAFETY: a lookup and a post to a window of the same name family.
+        unsafe {
+            if let Ok(control) = FindWindowW(&HSTRING::from(control_class_name()), None) {
+                let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(windows::Win32::UI::WindowsAndMessaging::ASFW_ANY);
+                let message = if open_widgets { control::WIDGETS_MESSAGE } else { control::SETTINGS_MESSAGE };
+                let _ = PostMessageW(Some(control), message, Default::default(), Default::default());
+                return 0;
+            }
+        }
+        if open_widgets {
+            return 0;
+        }
+    }
     // Maintenance paths (`main.cpp:305-318`), each run once without a window: 0 done, 2 an administrator needed, 1 not done.
     let word = |name: &str| args.iter().position(|a| a == name).map(|i| args.get(i + 1).cloned().unwrap_or_default());
     let code = |outcome| match outcome {
@@ -425,6 +459,9 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     // The Alt+Tab strip (`WindowSwitcher`), fed by the keyboard hook in replace mode unless NativeAltTab.
     let mut switcher: Option<otb_launcher::Panel<otb_launcher::switcher::Switcher>> = None;
     let mut intents_early: Vec<PanelIntent> = Vec::new();
+    if std::env::args().any(|a| a == "--settings") {
+        intents_early.push(PanelIntent::Settings);
+    }
     let mut buds_infos: Vec<(otb_launcher::buds_popup::BudsInfo, bool)> = Vec::new();
     // The quick settings pages (`DetailPanel`): the sound page from the players' output keys.
     let mut detail: Option<otb_launcher::Panel<otb_launcher::detail::Detail>> = None;
@@ -729,6 +766,17 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             // What the tray reader sees from this process (DPI aware), for the replace-mode check.
             tray_logged = true;
             tracing::info!(tray_icons = dock.tray_count(), replace = takeover.is_some(), "tray after start");
+        }
+        if events & control::OPEN_SETTINGS != 0 {
+            intents_early.push(PanelIntent::Settings);
+        }
+        if events & control::OPEN_WIDGETS != 0
+            && let Some(host) = &mut widgets
+        {
+            let mut at = windows::Win32::Foundation::POINT::default();
+            // SAFETY: a plain pointer read.
+            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut at) };
+            host.request_gallery(at);
         }
         if events & control::TASK_VIEW != 0 {
             for (command, value) in control::take_switch() {
@@ -1175,6 +1223,46 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                             say(&otb_i18n::t("재생할 소리 파일이 없습니다"));
                         }
                     }
+                    // The settings card plays it itself.
+                    "charge-preview" => {}
+                    "replace" if (value != 0) != replacing => {
+                        // `RestartApp`: the sign-in task follows, then a new run takes this one's place with the settings open.
+                        if settings_host::restart(value != 0) {
+                            // SAFETY: ends this thread's loop.
+                            unsafe { windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0) };
+                        } else {
+                            say(&otb_i18n::t("다시 시작하지 못했습니다"));
+                        }
+                    }
+                    "replace" => {}
+                    "autohide" => {
+                        // `takeover::SetAutoHide`: only while this run holds the taskbar.
+                        if let Some(hold) = &mut takeover
+                            && hold.set_user_auto_hide(value != 0)
+                        {
+                            dock.set_auto_hide(&comp, value != 0);
+                            for (_, other) in &mut others {
+                                other.set_auto_hide(&comp, value != 0);
+                            }
+                        } else {
+                            say(&otb_i18n::t("Windows 작업표시줄을 대체하는 동안에만 바꿀 수 있습니다"));
+                        }
+                    }
+                    "startup" => {
+                        if !otb_shell::logon::set(value != 0, replacing) {
+                            say(&otb_i18n::t("자동 시작을 바꾸지 못했습니다"));
+                        }
+                    }
+                    "desktop-menu" => {
+                        if let Some(panel) = &settings_window {
+                            settings_host::desktop_menu(value != 0, panel.content.reply());
+                        }
+                    }
+                    "wallpaper-apply" => {
+                        if let Some(panel) = &settings_window {
+                            say(&otb_i18n::t(settings_host::apply_wallpaper(panel.content.reply())));
+                        }
+                    }
                     "releases" => {
                         otb_desktop::catalog::launch("https://github.com/Bundelldebug/OneTaskBar/releases");
                     }
@@ -1367,7 +1455,13 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                             .ok();
                     }
                     if let Some(panel) = &mut settings_window {
-                        settings_states.borrow_mut().insert("replace", replacing);
+                        {
+                            let mut states = settings_states.borrow_mut();
+                            states.insert("replace", replacing);
+                            states.insert("autohide", takeover.as_ref().map_or_else(otb_dock::takeover::windows_auto_hide, |h| h.user_auto_hide()));
+                            states.insert("startup", otb_shell::logon::enabled());
+                            states.insert("desktop-menu", otb_shell::menu_entry::present());
+                        }
                         let look = otb_theme::WindowsLook::read();
                         panel.content.set_dark(style.dark || look.apps_dark);
                         panel.set_look(style, motion);

@@ -453,6 +453,11 @@ impl PanelContent for Settings {
         self.spots = Spots::default();
     }
 
+    /// The charge preview plays frame by frame until it ends; otherwise nothing moves by itself.
+    fn step(&mut self, _dt: f64) -> bool {
+        self.view.borrow().charging()
+    }
+
     fn poll(&mut self) -> bool {
         // A page's write, or a worker's answer, asks for a redraw; nothing else does.
         let lines = (self.place_line.get(), self.answer.get());

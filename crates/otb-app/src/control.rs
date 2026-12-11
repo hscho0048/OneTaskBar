@@ -30,6 +30,14 @@ pub const SHELL_CHANGED: u32 = 8;
 /// Win+Tab, taken from Windows by the keyboard hook: the overview.
 pub const TASK_VIEW: u32 = 16;
 
+/// Another start asked for the widget gallery (`--open-panel widgets`, the desktop's right-click entry).
+pub const OPEN_WIDGETS: u32 = 32;
+/// Another start asked for the settings window (`--settings`).
+pub const OPEN_SETTINGS: u32 = 64;
+/// The messages another start posts for those (`AppControl::kWidgetsMessage` / `kSettingsMessage`).
+pub const WIDGETS_MESSAGE: u32 = WM_APP + 93;
+pub const SETTINGS_MESSAGE: u32 = WM_APP + 94;
+
 /// The appbar notice message (`ABN_FULLSCREENAPP` arrives through it).
 pub const APPBAR: u32 = WM_APP + 92;
 
@@ -127,6 +135,14 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             return LRESULT(1);
         }
         WM_INPUTLANGCHANGE => note(INPUT_CHANGED),
+        WIDGETS_MESSAGE => {
+            note(OPEN_WIDGETS);
+            return LRESULT(0);
+        }
+        SETTINGS_MESSAGE => {
+            note(OPEN_SETTINGS);
+            return LRESULT(0);
+        }
         APPBAR if wparam.0 as u32 == ABN_FULLSCREENAPP => {
             FULLSCREEN.with(|f| f.set(Some(lparam.0 != 0)));
             return LRESULT(0);

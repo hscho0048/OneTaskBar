@@ -202,6 +202,8 @@ pub struct Takeover {
     hold_auto_hide: bool,
     /// Shown for a tray click (`Reveal`): unmasked, auto-hide off, the state to give back in the lease.
     revealed: Option<u32>,
+    /// The next `check` writes the lease again even when nothing it can see changed (the state to give back did).
+    rewrite: bool,
 }
 
 /// The guard's lease is read, changed and written by several owners (the taskbar hold, the top band) with no lock
@@ -248,7 +250,7 @@ pub fn tray_in_use() -> bool {
 impl Takeover {
     /// `lease` is the file the guard was started with (`--lease`).
     pub fn new(lease: PathBuf, hold_auto_hide: bool) -> Self {
-        Self { lease, held: Vec::new(), original_state: None, hold_auto_hide, revealed: None }
+        Self { lease, held: Vec::new(), original_state: None, hold_auto_hide, revealed: None, rewrite: false }
     }
 
     /// Masks every taskbar, recording them in the lease first; `false` (nothing masked) if the lease cannot be written.
@@ -282,7 +284,7 @@ impl Takeover {
         let (original, apply) = if self.hold_auto_hide { decide_state(current, known) } else { (current, current) };
         let changes_state = self.hold_auto_hide && original & AUTOHIDE != 0;
         let state_ok = !changes_state || (current == apply && self.original_state == Some(original));
-        if !bars.is_empty() && ids == self.held && state_ok && bars.iter().all(|w| is_masked(*w)) {
+        if !std::mem::take(&mut self.rewrite) && !bars.is_empty() && ids == self.held && state_ok && bars.iter().all(|w| is_masked(*w)) {
             return true;
         }
         let me = std::process::id();
@@ -412,6 +414,23 @@ impl Takeover {
 
     /// Whether the user wants the taskbar hidden automatically: the original this run holds off, else Windows' state
     /// now. The dock then auto-hides itself.
+    /// The settings page's "작업표시줄 자동 숨기기" while holding (`takeover::SetAutoHide`): the auto-hide given back when
+    /// the app lets go changes, recorded in the lease first. False when not holding (nothing changes, as in C++).
+    pub fn set_user_auto_hide(&mut self, on: bool) -> bool {
+        if self.held.is_empty() {
+            return false;
+        }
+        let base = self.original_state.unwrap_or_else(bar_state);
+        let want = if on { base | AUTOHIDE } else { base & !AUTOHIDE };
+        if !self.hold_auto_hide || !on {
+            // Not held off: Windows' own state is the one to change.
+            set_bar_state(want);
+        }
+        self.original_state = (self.hold_auto_hide && on).then_some(want);
+        self.rewrite = true;
+        self.check()
+    }
+
     pub fn user_auto_hide(&self) -> bool {
         self.original_state.map_or_else(windows_auto_hide, |s| s & AUTOHIDE != 0)
     }

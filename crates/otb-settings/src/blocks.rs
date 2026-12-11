@@ -135,6 +135,15 @@ pub struct ViewState {
     /// The slider being dragged and the value under the pointer.
     pub slider: Option<(usize, i32)>,
     pub combo: Option<Combo>,
+    /// When "충전 효과 미리 보기" was pressed (the preview runs 3.85 s).
+    pub charge_started: Option<std::time::Instant>,
+}
+
+impl ViewState {
+    /// The charge preview is still moving (the window keeps drawing).
+    pub fn charging(&self) -> bool {
+        self.charge_started.is_some_and(|t| t.elapsed().as_secs_f64() < 3.9)
+    }
 }
 
 /// What one drawing hands out: the press ids' actions, the sliders and the fields' boxes.
@@ -753,16 +762,31 @@ impl BlockPainter<'_, '_, '_, '_> {
         let pal = self.palette;
         let (x, end, cy) = (left + 15.0, right - 15.0, y + 5.0);
         if self.draw {
-            // ponytail: a still battery stands for C++'s animated charge preview.
-            self.p.named("battery-charging", Point::new(x + 34.0, cy + 22.0), 30.0, pal.text, None)?;
+            // `ChargePreview`: this PC's battery (72 % without one); the capsule grows from 56 to 90 to the right while the
+            // charge plays.
+            let mut power = windows::Win32::System::Power::SYSTEM_POWER_STATUS::default();
+            // SAFETY: a plain status read.
+            let read = unsafe { windows::Win32::System::Power::GetSystemPowerStatus(&mut power) }.is_ok();
+            let level = if read && power.BatteryLifePercent <= 100 { i32::from(power.BatteryLifePercent) } else { 72 };
+            let mut charge = otb_widgets::battery_pill::BatteryCharge::default();
+            let started = self.state.borrow().charge_started;
+            let running = started.is_some_and(|t| otb_widgets::battery_pill::charge_at(t.elapsed().as_secs_f64(), &mut charge));
+            let width = 56.0 + if running { 34.0 * charge.morph } else { 0.0 };
+            charge.morph = 0.0;
+            let middle = cy + 22.0;
+            let dark = pal.text.r > 0.5;
+            let (dc, write, formats, _) = self.p.parts();
+            otb_widgets::battery_pill::draw_battery_pill(dc, write, formats, Rect::from_ltrb(x + 34.0, middle - 12.0, x + 34.0 + width, middle + 12.0), Some(level), running, dark, running.then_some(charge), None)?;
         }
         let width = self.chip_width(&b.title);
         let set = b.set.clone();
+        let state = Rc::clone(&self.state);
         self.chip(
             Rect::from_ltrb(end - width, cy, end, cy + 44.0),
             &b.title,
             false,
             Rc::new(move || {
+                state.borrow_mut().charge_started = Some(std::time::Instant::now());
                 if let Some(set) = &set {
                     set(0);
                 }

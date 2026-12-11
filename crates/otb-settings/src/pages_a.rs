@@ -122,14 +122,14 @@ pub fn desktop(w: &Writer) -> Section {
 
     rows.push(heading("작업표시줄 동작"));
     let (wa, wb) = (w.clone(), w.clone());
-    rows.push(toggle("Windows 작업표시줄 대체", "기본 작업표시줄과 전환합니다", move || wa.state("replace"), move |v| wb.act("replace", v.into())).missing());
+    rows.push(toggle("Windows 작업표시줄 대체", "기본 작업표시줄과 전환합니다", move || wa.state("replace"), move |v| wb.act("replace", v.into())));
     let (wa, wb) = (w.clone(), w.clone());
-    rows.push(toggle("작업표시줄 자동 숨기기", "선택한 화면 가장자리에 커서를 대면 다시 표시합니다", move || wa.state("autohide"), move |v| wb.act("autohide", v.into())).missing());
+    rows.push(toggle("작업표시줄 자동 숨기기", "선택한 화면 가장자리에 커서를 대면 다시 표시합니다", move || wa.state("autohide"), move |v| wb.act("autohide", v.into())));
     rows.push(pref(w, "최대화 창을 작업표시줄 뒤까지 확장", "최대화한 앱이 화면 가장자리까지 채우고 작업표시줄이 그 위에 표시됩니다", "MaximizedBehindDock", false));
     rows.push(pref(w, "앱 드래그로 분할·팝업 열기", "독의 앱을 화면 가장자리로 끌면 분할, 중앙으로 끌면 팝업으로 엽니다. 독 안에서는 순서를 바꿉니다", "DockWindowDrop", true));
     rows.push(heading("로그인"));
     let (wa, wb) = (w.clone(), w.clone());
-    rows.push(toggle("로그인 시 자동 시작", "현재 사용자 로그인 작업으로 지연 없이 실행합니다", move || wa.state("startup"), move |v| wb.act("startup", v.into())).missing());
+    rows.push(toggle("로그인 시 자동 시작", "현재 사용자 로그인 작업으로 지연 없이 실행합니다", move || wa.state("startup"), move |v| wb.act("startup", v.into())));
 
     rows.push(heading("작업표시줄 모양"));
     material_blocks(&mut rows, w, true);
@@ -432,7 +432,7 @@ pub fn display(w: &Writer) -> Section {
             });
         }
     }));
-    rows.push(wallpaper.missing());
+    rows.push(wallpaper);
     Section::new("화면", "brightness", rows)
 }
 
@@ -456,7 +456,7 @@ pub fn motion(w: &Writer) -> Section {
     rows.push(heading("충전 효과"));
     rows.push(pref(w, "충전 애니메이션", "연결할 때 배터리 아이콘이 커졌다가 돌아옵니다", "ChargeAnimation", true));
     let wa = w.clone();
-    rows.push(Block { title: "충전 효과 미리 보기".into(), set: Some(Rc::new(move |_| wa.act("charge-preview", 0))), ..Block::new(Kind::Charge) }.missing());
+    rows.push(Block { title: "충전 효과 미리 보기".into(), set: Some(Rc::new(move |_| wa.act("charge-preview", 0))), ..Block::new(Kind::Charge) });
     rows.push(heading("플루이드 애니메이션"));
     rows.push(pref_chips(w, "플루이드 애니메이션", &["UI 따라가기", "항상 켜기", "항상 끄기"], 3, "FluidMotion", 0));
     rows.push(note(

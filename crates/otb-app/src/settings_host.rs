@@ -143,3 +143,47 @@ pub fn remove_classic(reply: Reply) {
         reply(otb_i18n::t(if done { "이전 C# 버전을 삭제했습니다" } else { "이전 C# 버전을 삭제하지 못했습니다. C# 버전을 종료한 뒤 다시 시도해 주세요" }));
     });
 }
+
+/// `RestartApp`: the sign-in task follows the switch, then this program starts again (`--replace` or not) with its
+/// settings open, waiting for this run to end (`--after`). The caller quits on true.
+pub fn restart(replace: bool) -> bool {
+    otb_shell::logon::update(replace);
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let mut command = std::process::Command::new(exe);
+    if replace {
+        command.arg("--replace");
+    }
+    command.args(["--settings", "--after", &std::process::id().to_string()]).spawn().is_ok()
+}
+
+/// "바탕화면 우클릭 메뉴에 위젯 추가": written by the copy outside the package, on a worker.
+pub fn desktop_menu(on: bool, reply: Reply) {
+    worker("desktop-menu", move || {
+        // SAFETY: COM for the Task Scheduler on this worker.
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+        let outcome = otb_shell::outside::run(if on { "--desktop-menu on" } else { "--desktop-menu off" }, 20);
+        let line = match outcome {
+            otb_shell::outside::Outcome::Done if on => "바탕화면 우클릭 메뉴에 위젯 추가를 넣었습니다",
+            otb_shell::outside::Outcome::Done => "바탕화면 우클릭 메뉴에서 뺐습니다",
+            _ => "우클릭 메뉴를 바꾸지 못했습니다",
+        };
+        reply(otb_i18n::t(line));
+    });
+}
+
+/// `ApplyWallpaper`: the saved preset's desktop and lock-screen pictures, set on a worker. The line to show now.
+pub fn apply_wallpaper(reply: Reply) -> &'static str {
+    let settings = otb_storage::DataStore::from_env().load_value("settings.json").ok().flatten().unwrap_or_default();
+    let path = |key: &str| settings.get(key).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(std::path::PathBuf::from);
+    let (desktop, lock) = (path("PresetDesktopWallpaper"), path("PresetLockScreen"));
+    if desktop.is_none() && lock.is_none() {
+        return "저장한 프리셋이 없습니다";
+    }
+    worker("wallpaper", move || {
+        // SAFETY: COM for WinRT on this worker.
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+        let done = otb_winrt::wallpaper_preset::apply_wallpaper_preset(&otb_winrt::wallpaper_preset::WinRtWallpaperBackend, desktop.as_deref(), lock.as_deref());
+        reply(otb_i18n::t(if done.is_ok() { "프리셋을 적용했습니다" } else { "프리셋을 적용하지 못했습니다" }));
+    });
+    "프리셋을 적용하는 중입니다"
+}
