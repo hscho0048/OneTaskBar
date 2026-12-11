@@ -141,14 +141,15 @@ mod quiet {
 /// rule still holds it, ending the current moment.
 pub struct QuietHoursDndBackend {
     on_profile: String,
-    /// The interface answered with something that is not a profile name once: it reads as unavailable and is never
-    /// written to again in this process.
-    broken: bool,
 }
+
+/// The interface answered with something that is not a profile name once: it reads as unavailable and is never written
+/// to again in this process (whichever backend instance saw it).
+static BROKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 impl Default for QuietHoursDndBackend {
     fn default() -> Self {
-        Self { on_profile: PRIORITY_ONLY_PROFILE.to_owned(), broken: false }
+        Self { on_profile: PRIORITY_ONLY_PROFILE.to_owned() }
     }
 }
 
@@ -163,12 +164,12 @@ impl QuietHoursDndBackend {
 
 impl DndBackend for QuietHoursDndBackend {
     fn read_state(&mut self) -> DndState {
-        if self.broken {
+        if BROKEN.load(std::sync::atomic::Ordering::Relaxed) {
             return DndState::default();
         }
         let Some(settings) = Self::settings() else { return DndState::default() };
         let Some((active, off, selected)) = quiet::profiles(&settings) else {
-            self.broken = true;
+            BROKEN.store(true, std::sync::atomic::Ordering::Relaxed);
             tracing::warn!("quiet hours settings answered unexpectedly: do-not-disturb left alone");
             return DndState::default();
         };
@@ -176,12 +177,12 @@ impl DndBackend for QuietHoursDndBackend {
     }
 
     fn set_enabled(&mut self, enabled: bool) {
-        if self.broken {
+        if BROKEN.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
         let Some(settings) = Self::settings() else { return };
         let Some((active, off, selected)) = quiet::profiles(&settings) else {
-            self.broken = true;
+            BROKEN.store(true, std::sync::atomic::Ordering::Relaxed);
             return;
         };
         let now = evaluate_quiet_hours_profiles(&active, &off, selected.as_deref());

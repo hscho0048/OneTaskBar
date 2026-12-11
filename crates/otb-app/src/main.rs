@@ -531,6 +531,11 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
         let events = control::take_events();
         if events & control::TASKBAR_CREATED != 0 {
             dock.taskbar_created();
+            // Explorer restarted: the gates watch its new process (and a restarted popup host).
+            osd_gate.iter_mut().chain(toast_gate.iter_mut()).for_each(|g| {
+                g.rehook();
+                g.refresh();
+            });
         }
         if events & control::TIME_CHANGED != 0 {
             dock.time_changed();

@@ -79,6 +79,33 @@ fn exe_of(window: HWND) -> (u32, String) {
     (pid, name)
 }
 
+/// The processes of this session running one of `programs` (file names in lower case).
+fn processes_named(programs: &[&str]) -> Vec<u32> {
+    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
+    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    let mut session = 0u32;
+    // SAFETY: this process's session.
+    let _ = unsafe { ProcessIdToSessionId(std::process::id(), &mut session) };
+    let mut found = Vec::new();
+    // SAFETY: walks a process snapshot into a sized entry; the snapshot is closed.
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return found };
+        let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
+        while more {
+            let length = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..length]).to_lowercase();
+            let mut theirs = u32::MAX;
+            if programs.contains(&name.as_str()) && ProcessIdToSessionId(entry.th32ProcessID, &mut theirs).is_ok() && theirs == session {
+                found.push(entry.th32ProcessID);
+            }
+            more = Process32NextW(snapshot, &mut entry).is_ok();
+        }
+        let _ = windows::Win32::Foundation::CloseHandle(snapshot);
+    }
+    found
+}
+
 /// The undocumented `GetWindowBand` (user32), looked up once.
 fn band_of(window: HWND) -> Option<u32> {
     use std::sync::OnceLock;
@@ -151,16 +178,35 @@ pub struct WindowGate {
 impl WindowGate {
     /// Starts holding (`active` says whether this app shows its own popups now); `lease` is the guard's file.
     pub fn new(kind: GateKind, lease: PathBuf, active: bool) -> Self {
-        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-        let ranges: &[(u32, u32)] = match kind {
-            GateKind::Osd => &[(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW)],
-            GateKind::Toast => &[(EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE), (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE)],
-        };
-        // SAFETY: out-of-context hooks delivered on this thread's messages; unhooked on drop.
-        let hooks = ranges.iter().map(|&(from, to)| unsafe { SetWinEventHook(from, to, None, Some(noticed), 0, 0, flags) }).filter(|h| !h.is_invalid()).collect();
-        let mut gate = Self { kind, lease, held: Vec::new(), hooks, active };
+        let mut gate = Self { kind, lease, held: Vec::new(), hooks: Vec::new(), active };
+        gate.rehook();
         gate.refresh();
         gate
+    }
+
+    /// The window-event hooks, one per watched process only (Explorer for the bar; ShellExperienceHost and ShellHost
+    /// for the popup): other apps' windows never wake this thread (C++ hooked every process). Called again when Explorer
+    /// restarted (`TaskbarCreated`), which also finds a restarted popup host.
+    pub fn rehook(&mut self) {
+        for hook in self.hooks.drain(..) {
+            // SAFETY: a hook made here before.
+            let _ = unsafe { UnhookWinEvent(hook) };
+        }
+        let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        let (ranges, programs): (&[(u32, u32)], &[&str]) = match self.kind {
+            GateKind::Osd => (&[(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW)], &["explorer.exe"]),
+            GateKind::Toast => (&[(EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE), (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE)], &["shellexperiencehost.exe", "shellhost.exe"]),
+        };
+        for pid in processes_named(programs) {
+            for &(from, to) in ranges {
+                // SAFETY: an out-of-context hook on one process, delivered on this thread's messages; unhooked here or on drop.
+                let hook = unsafe { SetWinEventHook(from, to, None, Some(noticed), pid, 0, flags) };
+                if !hook.is_invalid() {
+                    self.hooks.push(hook);
+                }
+            }
+        }
+        tracing::debug!(kind = ?self.kind, hooks = self.hooks.len(), "gate watching");
     }
 
     /// Masks what exists now, or (no longer active) gives everything back.
@@ -350,6 +396,21 @@ impl Drop for WindowGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explorer_is_found_and_nothing_else_is_watched() {
+        // The desktop's shell window belongs to Explorer: its process is among the watched ones; a session without a
+        // desktop (a service) finds none and hooks nothing.
+        // SAFETY: plain window queries.
+        let shell = unsafe { windows::Win32::UI::WindowsAndMessaging::GetShellWindow() };
+        if !shell.is_invalid() {
+            let mut pid = 0u32;
+            // SAFETY: the shell window's owner process.
+            unsafe { GetWindowThreadProcessId(shell, Some(&mut pid)) };
+            assert!(processes_named(&["explorer.exe"]).contains(&pid));
+        }
+        assert!(processes_named(&["no-such-program.exe"]).is_empty());
+    }
 
     #[test]
     fn gates_keep_the_other_holders_entries_in_the_lease() {
