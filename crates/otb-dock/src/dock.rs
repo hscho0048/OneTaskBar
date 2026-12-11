@@ -184,6 +184,8 @@ pub struct Dock {
     edge: Option<crate::auto_hide::RevealEdge>,
     /// The reveal strip was touched: come back on the next frame.
     reveal_pending: bool,
+    /// A secondary dock keeping to the apps open on its own screen (`SecondaryDockOpenWindowsOnly`).
+    screen_only: bool,
     /// Live previews of a resting app's windows, made on first use.
     previews: Option<crate::preview::WindowPreviews>,
     /// The hidden apps panel, made on first use, and when resting on "more" opens it.
@@ -268,6 +270,7 @@ impl Dock {
             hide_at: None,
             edge: None,
             reveal_pending: false,
+            screen_only: false,
             // One hidden window with the dock; a failure only means no previews.
             previews: crate::preview::WindowPreviews::new(comp).ok(),
             overflow: None,
@@ -742,6 +745,14 @@ impl Dock {
         let _ = self.surfaces.paint_overflow(comp, device, panel, &shown, self.dark_ink[1]);
     }
 
+    /// Keep to the apps open on this dock's screen (a secondary dock with `SecondaryDockOpenWindowsOnly`).
+    pub fn set_screen_only(&mut self, on: bool) {
+        if self.screen_only != on {
+            self.screen_only = on;
+            self.windows_dirty = true;
+        }
+    }
+
     /// The resting app's name tooltip is showing.
     pub fn tip_shown(&self) -> bool {
         self.tip.as_ref().is_some_and(crate::tip::Tip::shown)
@@ -859,7 +870,14 @@ impl Dock {
         let windows = list_app_windows_cached(false, &mut self.window_cache);
         let ranks = &self.ranks;
         let rank = |key: &str| ranks.get(&key.to_lowercase()).copied().unwrap_or(i32::MAX);
-        let row = merge_items(pins, &windows, &rank, &mut self.runtime_order);
+        let mut row = merge_items(pins, &windows, &rank, &mut self.runtime_order);
+        if self.screen_only {
+            let monitor = self.monitor;
+            // SAFETY: plain monitor lookups of the row's windows.
+            row = crate::displays::open_on(row, |w| unsafe {
+                windows::Win32::Graphics::Gdi::MonitorFromWindow(HWND(w as *mut _), windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST) == monitor
+            });
+        }
         if row != self.items {
             self.set_items(comp, device, row)?;
         }
@@ -1048,7 +1066,9 @@ impl Dock {
             }
         }
         if message == self.shell_hook && self.shell_hook != 0 {
-            // A title change alone (`HSHELL_REDRAW`) changes nothing the row shows; the rest re-read the windows.
+            // A title change alone (`HSHELL_REDRAW`) changes nothing the row shows; the rest re-read the windows,
+            // `HSHELL_MONITORCHANGED` (a window moved to another screen) included, which keeps a screen-only dock
+            // current without a move hook.
             const HSHELL_REDRAW: i32 = 6;
             if x != HSHELL_REDRAW {
                 self.windows_dirty = true;
@@ -1304,6 +1324,28 @@ mod tests {
             desktop_strip: false,
             extras: 0,
         }
+    }
+
+    #[test]
+    fn a_screen_only_dock_keeps_the_apps_open_on_its_screen() {
+        let _com = ComApartment::sta().expect("STA");
+        let device = GraphicsDevice::new().expect("device");
+        let mut comp = WinComp::new(&device).expect("comp");
+        // SAFETY: the primary monitor's handle.
+        let monitor = unsafe { windows::Win32::Graphics::Gdi::MonitorFromPoint(POINT { x: 0, y: 0 }, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY) };
+        let metrics = DockMetrics { monitor: Default::default(), work: Default::default(), replace: false, edge: crate::layout::Edge::Bottom, spacing: 12.0 };
+        let pin = Pin { key: "pinned-tool".into(), executable: r"C:\nowhere\tool.exe".into(), ..Default::default() };
+        let mut main = Dock::new(&comp, ThemeStyle::default(), monitor, metrics, inputs(), MotionStyle::default()).expect("dock");
+        let mut other = Dock::new(&comp, ThemeStyle::default(), monitor, metrics, inputs(), MotionStyle::default()).expect("dock");
+        for dock in [&mut main, &mut other] {
+            dock.set_pins(vec![pin.clone()], &["pinned-tool".to_owned()]);
+        }
+        other.set_screen_only(true);
+        main.refresh_windows(&mut comp, &device).expect("refresh");
+        other.refresh_windows(&mut comp, &device).expect("refresh");
+        assert!(main.items.iter().any(|i| i.key == "pinned-tool"), "the main dock keeps its pins");
+        assert!(other.items.iter().all(|i| i.key != "pinned-tool" && !i.windows.is_empty()), "the screen-only dock shows open apps only");
+        assert!(other.items.len() <= main.items.len());
     }
 
     #[test]

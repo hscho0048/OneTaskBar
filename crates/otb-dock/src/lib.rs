@@ -3,6 +3,7 @@
 pub mod actions;
 pub mod app_windows;
 pub mod auto_hide;
+pub mod displays;
 pub mod dock;
 pub mod drag;
 pub mod feeds;

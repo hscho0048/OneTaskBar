@@ -25,7 +25,7 @@ use otb_gfx::{ComApartment, FramePacer, GraphicsDevice, WinComp};
 use otb_storage::{DataStore, PinRow, control_class_name, instance_mutex_name};
 use otb_system::{AudioService, PinnedTraySource, WifiService};
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, POINT, WAIT_OBJECT_0};
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint};
 use windows::Win32::System::Threading::{
     INFINITE,
     CREATE_NO_WINDOW, CreateEventW, CreateMutexW, CreateProcessW, GetCurrentProcess, GetCurrentProcessId, GetProcessTimes,
@@ -152,6 +152,54 @@ fn inputs_from(settings: &DockSettings, screen_width: f32) -> DockInputs {
     }
 }
 
+/// Where a dock sits on `monitor` and what its pills are laid out for: the monitor's width, or for a side dock its
+/// height (the work area's unless replacing).
+fn dock_place(settings: &DockSettings, monitor: HMONITOR, replace: bool) -> (DockMetrics, DockInputs) {
+    // SAFETY: monitor queries with initialised locals.
+    let (info, scale) = unsafe {
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(monitor, &mut info);
+        let (mut x, mut y) = (96u32, 96u32);
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
+        (info, x as f32 / 96.0)
+    };
+    let metrics = DockMetrics { monitor: info.rcMonitor, work: info.rcWork, replace, edge: settings.edge, spacing: settings.spacing };
+    let along = if !settings.edge.vertical() {
+        info.rcMonitor.right - info.rcMonitor.left
+    } else if replace {
+        info.rcMonitor.bottom - info.rcMonitor.top
+    } else {
+        info.rcWork.bottom - info.rcWork.top
+    };
+    (metrics, inputs_from(settings, along as f32 / scale))
+}
+
+/// The monitors other than the main dock's that get a dock of their own (`DockDisplays::Rebuild`).
+fn secondary_displays(settings: &DockSettings, main: HMONITOR) -> Vec<otb_dock::displays::Display> {
+    let mut wanted = otb_dock::displays::resolve(&otb_dock::displays::screens(), &settings.monitor_selection);
+    wanted.retain(|d| d.monitor != main.0 as usize);
+    wanted
+}
+
+/// A dock on another monitor: the same pins, style and services; no pinned tray (`trayAction` goes to the main
+/// one), and with `SecondaryDockOpenWindowsOnly` only the apps open on its screen.
+fn secondary_dock(comp: &mut WinComp, device: &GraphicsDevice, settings: &DockSettings, display: &otb_dock::displays::Display, replace: bool, store: &DataStore) -> windows::core::Result<Dock> {
+    let monitor = HMONITOR(display.monitor as *mut _);
+    let (metrics, inputs) = dock_place(settings, monitor, replace);
+    let look = otb_theme::WindowsLook::read();
+    let style = settings.theme_style(look);
+    let motion = MotionStyle { hover_grow: settings.hover_grow, ..MotionStyle::default() };
+    let mut dock = Dock::new(comp, style, monitor, metrics, inputs, motion)?;
+    dock.set_dark_ink(DockSettings::dark_ink(style, look));
+    dock.set_seconds(settings.seconds);
+    dock.set_services(DockServices { audio: Some(Arc::new(AudioService::new_win32())), wifi: Some(Arc::new(WifiService::new_win32())) });
+    dock.set_screen_only(settings.secondary_open_windows_only);
+    let loaded = load_dock_pins(store);
+    dock.set_pins(loaded.pins, &loaded.order);
+    dock.show(comp, device)?;
+    Ok(dock)
+}
+
 /// The dock and the loop: pump, frame, then one paced frame while something moves, else sleep until a message or
 /// the clock.
 fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::core::Result<()> {
@@ -159,25 +207,15 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     let settings = DockSettings::from_json(&store.load_value("settings.json").ok().flatten().unwrap_or_default());
     let device = GraphicsDevice::new()?;
     let mut comp = WinComp::new(&device)?;
-    // SAFETY: monitor queries with initialised locals.
-    let (monitor, info, scale) = unsafe {
-        let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(monitor, &mut info);
-        let (mut x, mut y) = (96u32, 96u32);
-        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
-        (monitor, info, x as f32 / 96.0)
-    };
-    let metrics = DockMetrics { monitor: info.rcMonitor, work: info.rcWork, replace: replace.is_some(), edge: settings.edge, spacing: settings.spacing };
-    // Length along the dock: the monitor's width, or for a side dock its height (the work area's unless replacing).
-    let along = if !settings.edge.vertical() {
-        info.rcMonitor.right - info.rcMonitor.left
-    } else if replace.is_some() {
-        info.rcMonitor.bottom - info.rcMonitor.top
+    // The main dock: on the primary monitor, or the one `DockMonitor` names (`style::DockMonitor`).
+    // SAFETY: the primary monitor's handle.
+    let primary = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    let monitor = if settings.monitor_selection.is_empty() {
+        primary
     } else {
-        info.rcWork.bottom - info.rcWork.top
+        otb_dock::displays::resolve(&otb_dock::displays::screens(), &settings.monitor_selection).first().map_or(primary, |d| HMONITOR(d.monitor as *mut _))
     };
-    let inputs = inputs_from(&settings, along as f32 / scale);
+    let (metrics, inputs) = dock_place(&settings, monitor, replace.is_some());
     let motion = MotionStyle { hover_grow: settings.hover_grow, ..MotionStyle::default() };
 
     let control = control::ControlWindow::create(&control_class_name())?;
@@ -209,6 +247,15 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     let loaded = load_dock_pins(&store);
     dock.set_pins(loaded.pins.clone(), &loaded.order);
     dock.show(&mut comp, &device)?;
+    // A dock on each other monitor the selection asks for; remade only when that set changes.
+    let replacing = replace.is_some();
+    let make_others = |comp: &mut WinComp| -> (Vec<otb_dock::displays::Display>, Vec<Dock>) {
+        let displays = secondary_displays(&settings, monitor);
+        let docks = displays.iter().filter_map(|d| secondary_dock(comp, &device, &settings, d, replacing, &store).inspect_err(|e| tracing::warn!(%e, device = %d.device, "secondary dock")).ok()).collect();
+        (displays, docks)
+    };
+    let (mut other_displays, mut others) = make_others(&mut comp);
+    tracing::info!(secondary = others.len(), "dock displays");
     // The dock first, then the hold: a dock that failed to show never leaves the screen with no taskbar at all.
     // A side dock keeps Windows' auto-hide even with DockReplaceLiveTray: held off, the hidden bottom taskbar would
     // keep an empty band under the windows (the tray is reached through Reveal instead).
@@ -264,6 +311,10 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
         {
             concealed = fullscreen;
             dock.conceal(&mut comp, &device, fullscreen)?;
+            // ponytail: every dock hides for a full-screen app; per monitor needs the full-screen window's monitor.
+            for other in &mut others {
+                other.conceal(&mut comp, &device, fullscreen)?;
+            }
             tracing::info!(fullscreen, "dock concealed for a full-screen app");
         }
         let events = control::take_events();
@@ -272,6 +323,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
         }
         if events & control::TIME_CHANGED != 0 {
             dock.time_changed();
+            others.iter_mut().for_each(Dock::time_changed);
         }
         if events & control::SHELL_CHANGED != 0 {
             // Transparency effects or the colour mode may have changed (`ImmersiveColorSet`): plate and ink together.
@@ -280,6 +332,21 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             dock.set_style(style);
             dock.set_dark_ink(DockSettings::dark_ink(style, look));
             dock.set_auto_hide(&comp, user_auto_hide(&takeover));
+            for other in &mut others {
+                other.set_style(style);
+                other.set_dark_ink(DockSettings::dark_ink(style, look));
+                other.set_auto_hide(&comp, user_auto_hide(&takeover));
+            }
+            // Monitors came or went (`WM_DISPLAYCHANGE`): the secondary docks are remade, between frames.
+            // ponytail: a kept monitor whose DPI or work area changed keeps its first placement until the next set.
+            if secondary_displays(&settings, monitor) != other_displays {
+                others.clear();
+                (other_displays, others) = make_others(&mut comp);
+                for other in &mut others {
+                    other.set_auto_hide(&comp, user_auto_hide(&takeover));
+                }
+                tracing::info!(secondary = others.len(), "dock displays changed");
+            }
             if takeover.as_ref().is_none_or(|h| !h.revealed()) {
                 dock.set_tray_reveal(tray_needs_reveal(&takeover));
             }
@@ -329,25 +396,37 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
         }
         if events & control::INPUT_CHANGED != 0 {
             dock.input_changed();
+            others.iter().for_each(Dock::input_changed);
         }
-        let animating = dock.frame(&mut comp, &device);
-        for action in dock.take_actions() {
+        let mut animating = dock.frame(&mut comp, &device);
+        let mut actions = dock.take_actions();
+        let mut reorders = dock.take_reorders();
+        for other in &mut others {
+            animating |= other.frame(&mut comp, &device);
+            actions.extend(other.take_actions());
+            reorders.extend(other.take_reorders());
+        }
+        for action in actions {
             match action {
                 DockAction::StartClick => otb_shell::start_key_hook::system_start(),
                 // ponytail: status panels, menus and the overflow are not ported; the dock already did app clicks.
                 other => tracing::debug!(?other, "dock action"),
             }
         }
-        for change in dock.take_reorders() {
+        for change in reorders {
             save_reorder(&store, &change);
             let reloaded = load_dock_pins(&store);
-            dock.set_pins(reloaded.pins, &reloaded.order);
+            dock.set_pins(reloaded.pins.clone(), &reloaded.order);
+            for other in &mut others {
+                other.set_pins(reloaded.pins.clone(), &reloaded.order);
+            }
         }
         if animating {
             pacer.wait_frame();
             continue;
         }
-        let mut wait = dock.next_wake().map_or(INFINITE, |w| w.min(Duration::from_secs(3600)).as_millis() as u32);
+        let next = std::iter::once(&dock).chain(others.iter()).filter_map(Dock::next_wake).min();
+        let mut wait = next.map_or(INFINITE, |w| w.min(Duration::from_secs(3600)).as_millis() as u32);
         if tray_pending.is_some() {
             // Waiting for the revealed taskbar's rescan.
             wait = wait.min(50);
@@ -367,6 +446,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     drop(taskbar_events);
     drop(takeover);
     drop(hook);
+    drop(others);
     drop(dock);
     drop(control);
     Ok(())

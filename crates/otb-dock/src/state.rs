@@ -179,6 +179,8 @@ pub struct DockSettings {
     pub ui_theme: i32,
     pub dock_theme: Option<i32>,
     pub dock_outline: bool,
+    /// Which monitors get a dock (`DockMonitor`): empty for all, `@primary`, or a device name.
+    pub monitor_selection: String,
 }
 
 impl Default for DockSettings {
@@ -264,6 +266,7 @@ impl DockSettings {
             ui_theme: core.as_ref().map_or(0, |s| s.ui_theme),
             dock_theme: core.as_ref().filter(|s| s.separate_dock_theme).map(|s| s.dock_theme),
             dock_outline: core.as_ref().is_some_and(|s| s.dock_outline),
+            monitor_selection: settings.get("DockMonitor").and_then(Value::as_str).unwrap_or_default().to_owned(),
         }
     }
 }
