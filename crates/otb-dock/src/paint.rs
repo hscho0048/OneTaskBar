@@ -69,6 +69,7 @@ pub struct DockIcons {
     stroke: Option<ID2D1StrokeStyle>,
     pub(crate) glyphs: GlyphPathCache,
     pub(crate) formats: Option<TextFormatCache>,
+    pub(crate) clock: Option<crate::status::ClockLayout>,
     pending: HashSet<IconKey>,
     /// Sources that failed, and when; not asked again before `FAILED_ICON_RETRY_TTL`.
     failed: HashMap<IconKey, Instant>,
@@ -107,6 +108,7 @@ impl Default for DockIcons {
             stroke: None,
             glyphs: GlyphPathCache::new(24),
             formats: None,
+            clock: None,
             pending: HashSet::new(),
             failed: HashMap::new(),
             arrivals,

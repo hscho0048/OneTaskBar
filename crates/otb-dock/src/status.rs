@@ -8,7 +8,7 @@ use otb_theme::{DrawCtx, WifiMark};
 use otb_widgets::battery_pill::draw_battery_pill;
 use otb_widgets::text::{TextAlign, TextFormatCache, draw_text};
 use windows::Win32::Graphics::Direct2D::{D2D1_DRAW_TEXT_OPTIONS_NONE, ID2D1Geometry};
-use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_RANGE, IDWriteFactory};
+use windows::Win32::Graphics::DirectWrite::{DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_RANGE, IDWriteFactory, IDWriteTextLayout};
 use windows::core::{Interface, Result as WinResult};
 
 use crate::layout::{ClockMode, DockLayout, HEIGHT, TRAY_WIDTH, TRAY_X};
@@ -214,27 +214,51 @@ pub fn draw_status(dc: &mut DrawCtx<'_>, write: &IDWriteFactory, layout: &DockLa
     Ok(())
 }
 
+/// The clock's text layout and what it was built from; rebuilt only when one of them changes.
+pub(crate) struct ClockLayout {
+    time: String,
+    date: String,
+    mode: ClockMode,
+    width: f32,
+    layout: IDWriteTextLayout,
+}
+
+impl ClockLayout {
+    fn matches(&self, scene: &StatusScene, width: f32) -> bool {
+        self.mode == scene.clock_mode && self.width == width && self.time == scene.time && self.date == scene.date
+    }
+}
+
 /// Time 12.5 semibold over the date 10.5 normal, centred together; or one of them alone (`DockClockMode`).
 fn draw_clock(dc: &mut DrawCtx<'_>, write: &IDWriteFactory, layout: &DockLayout, scene: &StatusScene, dark: bool, icons: &mut DockIcons) -> WinResult<()> {
-    let text = match scene.clock_mode {
-        ClockMode::TimeOnly => scene.time.clone(),
-        ClockMode::DateOnly => scene.date.clone(),
-        ClockMode::Both => format!("{}\n{}", scene.time, scene.date),
-    };
-    let wide: Vec<u16> = text.encode_utf16().collect();
-    let format = formats(icons, write).message(write, 12.5, SEMIBOLD, TextAlign::Center, false)?;
-    let brush = dc.paint_cache.brush(dc.ctx, dc.generation, ink(dark, 1.0))?;
-    // SAFETY: DirectWrite layout over a local buffer, drawn on the live context.
-    unsafe {
-        let text_layout = write.CreateTextLayout(&wide, &format, layout.clock_width, HEIGHT)?;
-        if scene.clock_mode != ClockMode::TimeOnly {
-            let start = if scene.clock_mode == ClockMode::DateOnly { 0 } else { scene.time.encode_utf16().count() as u32 + 1 };
-            let range = DWRITE_TEXT_RANGE { startPosition: start, length: scene.date.encode_utf16().count() as u32 };
-            text_layout.SetFontSize(10.5, range)?;
-            text_layout.SetFontWeight(DWRITE_FONT_WEIGHT_NORMAL, range)?;
-        }
-        dc.ctx.DrawTextLayout(windows_numerics::Vector2 { X: layout.clock_x, Y: 0.0 }, &text_layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+    let width = layout.clock_width;
+    if !icons.clock.as_ref().is_some_and(|c| c.matches(scene, width)) {
+        let text = match scene.clock_mode {
+            ClockMode::TimeOnly => scene.time.clone(),
+            ClockMode::DateOnly => scene.date.clone(),
+            ClockMode::Both => format!("{}\n{}", scene.time, scene.date),
+        };
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let format = formats(icons, write).message(write, 12.5, SEMIBOLD, TextAlign::Center, false)?;
+        // SAFETY: DirectWrite layout over a local buffer.
+        let built = unsafe {
+            let built = write.CreateTextLayout(&wide, &format, width, HEIGHT)?;
+            if scene.clock_mode != ClockMode::TimeOnly {
+                let start = if scene.clock_mode == ClockMode::DateOnly { 0 } else { scene.time.encode_utf16().count() as u32 + 1 };
+                let range = DWRITE_TEXT_RANGE { startPosition: start, length: scene.date.encode_utf16().count() as u32 };
+                built.SetFontSize(10.5, range)?;
+                built.SetFontWeight(DWRITE_FONT_WEIGHT_NORMAL, range)?;
+            }
+            built
+        };
+        icons.clock = Some(ClockLayout { time: scene.time.clone(), date: scene.date.clone(), mode: scene.clock_mode, width, layout: built });
     }
+    let Some(clock) = &icons.clock else {
+        return Ok(());
+    };
+    let brush = dc.paint_cache.brush(dc.ctx, dc.generation, ink(dark, 1.0))?;
+    // SAFETY: draws the cached layout on the live context.
+    unsafe { dc.ctx.DrawTextLayout(windows_numerics::Vector2 { X: layout.clock_x, Y: 0.0 }, &clock.layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE) };
     Ok(())
 }
 
