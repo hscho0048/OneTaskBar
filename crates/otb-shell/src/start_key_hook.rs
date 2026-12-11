@@ -185,6 +185,18 @@ pub fn system_chord(key: u32) {
     send(&[key_input(VK_LWIN, false, true), key_input(key, false, false), key_input(key, true, false), key_input(VK_LWIN, true, true)]);
 }
 
+/// Win+Alt+`key` (Game Bar's record start and stop is Win+Alt+R).
+pub fn system_chord_with_alt(key: u32) {
+    send(&[
+        key_input(VK_LWIN, false, true),
+        key_input(crate::start_key::VK_MENU, false, false),
+        key_input(key, false, false),
+        key_input(key, true, false),
+        key_input(crate::start_key::VK_MENU, true, false),
+        key_input(VK_LWIN, true, true),
+    ]);
+}
+
 /// Win+Ctrl+`key` virtual-desktop shortcut; arrows need the extended flag.
 pub fn desktop_chord(key: u32) -> bool {
     let arrow = key == VK_LEFT || key == VK_RIGHT;

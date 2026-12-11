@@ -26,7 +26,8 @@ use otb_widgets::text::{TextAlign, TextFormatCache, draw_text};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
 use windows::Win32::System::Power::{HPOWERNOTIFY, RegisterPowerSettingNotification, UnregisterPowerSettingNotification};
 use windows::Win32::System::SystemServices::GUID_ACDC_POWER_SOURCE;
-use windows::Win32::UI::WindowsAndMessaging::{DEVICE_NOTIFY_WINDOW_HANDLE, PostMessageW, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST};
+use windows::Win32::UI::WindowsAndMessaging::{DEVICE_NOTIFY_WINDOW_HANDLE, PostMessageW, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP};
+use otb_activity::recordings::{ActivityItem, ActivityKind};
 use windows::core::{Interface, Result as WinResult};
 use windows_numerics::Matrix3x2;
 
@@ -84,11 +85,21 @@ pub struct Island {
     outside: Option<otb_widgets::OutsidePress>,
     /// A synthetic track (previews): device and session events do not replace it.
     probe: bool,
+    /// The Clock app's timer and stopwatch and a running recording.
+    watcher: Option<otb_activity::watch::ActivityWatcher>,
+    found: otb_activity::watch::Found,
+    /// Timer and stopwatch instances dismissed from the card: (start mark, remaining or elapsed).
+    hidden: [Option<(i64, i64)>; 2],
+    /// While a running activity shows: when its time changes next.
+    tick_at: Option<Instant>,
 }
 
 /// What a place on the card does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Spot {
+    Open,
+    Close,
+    Stop,
     Head,
     Seek,
     Back,
@@ -111,7 +122,7 @@ impl Island {
         let queue: Queue = Rc::default();
         let sink = Rc::clone(&queue);
         surface.set_message_handler(Some(Box::new(move |msg, w: WPARAM, l: LPARAM| match msg {
-            WM_LBUTTONUP | WM_POWERBROADCAST | COLLAPSE => {
+            WM_LBUTTONUP | WM_RBUTTONUP | WM_POWERBROADCAST | COLLAPSE => {
                 sink.borrow_mut().push((msg, w.0, l.0));
                 Some(LRESULT(if msg == WM_POWERBROADCAST { 1 } else { 0 }))
             }
@@ -152,7 +163,13 @@ impl Island {
             spots: Vec::new(),
             outside: None,
             probe: false,
+            watcher: None,
+            found: otb_activity::watch::Found::default(),
+            hidden: [None; 2],
+            tick_at: None,
         };
+        let wake = Arc::clone(&waker);
+        island.watcher = otb_activity::watch::ActivityWatcher::start(Arc::new(move || wake()));
         island.read_signals(Instant::now());
         Ok(island)
     }
@@ -223,7 +240,30 @@ impl Island {
                         service.send(command);
                     }
                 };
+                let kind = match self.state.content.source {
+                    Source::Recording => Some(ActivityKind::Recording),
+                    Source::Timer => Some(ActivityKind::Timer),
+                    Source::Stopwatch => Some(ActivityKind::Stopwatch),
+                    _ => None,
+                };
                 match spot {
+                    Some((_, Spot::Open)) => {
+                        self.state.set_expanded(false, now);
+                        open_clock();
+                    }
+                    Some((_, Spot::Close)) => {
+                        let c = &self.found.clock;
+                        match kind {
+                            Some(ActivityKind::Timer) => self.hidden[0] = Some((c.timer_start_100ns, c.remaining_100ns)),
+                            Some(ActivityKind::Stopwatch) => self.hidden[1] = Some((c.watch_start_100ns, c.elapsed_100ns)),
+                            _ => {}
+                        }
+                        self.follow_live(now);
+                    }
+                    Some((_, Spot::Stop)) => {
+                        self.state.set_expanded(false, now);
+                        stop_recording(self.found.recording.as_ref().map(|r| r.0.as_str()).unwrap_or_default());
+                    }
                     Some((_, Spot::Play)) => send(MediaCommand::PlayPause),
                     Some((r, Spot::Seek)) if self.media.can_seek && self.media.duration > 0.0 => {
                         let k = ((at.x - r.left) / (r.right - r.left)).clamp(0.0, 1.0) as f64;
@@ -276,7 +316,7 @@ impl Island {
 
     pub fn next_wake(&self) -> Option<Duration> {
         let now = Instant::now();
-        [self.state.deadline(), self.bars_at].into_iter().flatten().min().map(|due| due.saturating_duration_since(now))
+        [self.state.deadline(), self.bars_at, self.tick_at].into_iter().flatten().min().map(|due| due.saturating_duration_since(now))
     }
 
     /// New audio, media and power states: moments and the live sources.
@@ -299,10 +339,64 @@ impl Island {
             let was = self.media.active && !self.media.title.is_empty();
             self.media = latest;
             if live != was {
-                self.state.set_live(if live { vec![Source::Media] } else { Vec::new() }, now);
-                self.last_frame.get_or_insert(now);
+                self.follow_live(now);
             }
         }
+        if let Some(found) = self.watcher.as_ref().map(otb_activity::watch::ActivityWatcher::found)
+            && found != self.found
+        {
+            self.found = found;
+            self.follow_live(now);
+        }
+    }
+
+    /// The activities showing now: the watcher's, less those dismissed.
+    fn activities(&self) -> Vec<ActivityItem> {
+        let clock = &self.found.clock;
+        otb_activity::watch::items(&self.found, otb_activity::watch::now_100ns())
+            .into_iter()
+            .filter(|i| match i.kind {
+                ActivityKind::Timer => self.hidden[0] != Some((clock.timer_start_100ns, clock.remaining_100ns)),
+                ActivityKind::Stopwatch => self.hidden[1] != Some((clock.watch_start_100ns, clock.elapsed_100ns)),
+                _ => true,
+            })
+            .collect()
+    }
+
+    /// The live sources changed: the resting island follows.
+    fn follow_live(&mut self, now: Instant) {
+        let mut live: Vec<Source> = self
+            .activities()
+            .iter()
+            .map(|i| match i.kind {
+                ActivityKind::Recording => Source::Recording,
+                ActivityKind::Timer => Source::Timer,
+                _ => Source::Stopwatch,
+            })
+            .collect();
+        if self.media.active && !self.media.title.is_empty() {
+            live.push(Source::Media);
+        }
+        self.state.set_live(live, now);
+        self.wake();
+    }
+
+    /// A running activity in the pill, the card or a neighbour: its time moves (twice a second, ten times for an
+    /// open stopwatch card).
+    fn ticking(&self) -> Option<Duration> {
+        let shows = |source: Source| {
+            (matches!(self.state.content.kind, Kind::Compact | Kind::Card) && self.state.content.source == source)
+                || (self.state.content.kind == Kind::Compact && self.state.neighbours.contains(&source))
+        };
+        let running = self.activities().iter().any(|i| {
+            i.running && shows(match i.kind {
+                ActivityKind::Recording => Source::Recording,
+                ActivityKind::Timer => Source::Timer,
+                _ => Source::Stopwatch,
+            })
+        });
+        let fast = self.state.content.kind == Kind::Card && self.state.content.source == Source::Stopwatch;
+        (running && self.surface.visible()).then_some(Duration::from_millis(if fast { 100 } else { 500 }))
     }
 
     /// Handles its messages, signals and motion, and paints what changed. Call each loop turn.
@@ -324,6 +418,11 @@ impl Island {
                         self.last_frame.get_or_insert(now);
                     }
                     self.on_ac = Some(ac);
+                }
+                // The Clock app's timer and stopwatch, from the island itself.
+                WM_RBUTTONUP => {
+                    self.state.set_expanded(false, now);
+                    open_clock();
                 }
                 COLLAPSE => {
                     self.state.set_expanded(false, now);
@@ -348,6 +447,22 @@ impl Island {
             let moving = self.state.step(now.duration_since(last).as_secs_f64());
             self.last_frame = moving.then_some(now);
             repaint = true;
+        }
+        // A running activity's time: drawn as it changes, and a timer that ran out leaves.
+        match self.ticking() {
+            Some(every) => {
+                if self.tick_at.is_none_or(|at| now >= at) {
+                    if self.tick_at.is_some() {
+                        let showing = self.activities().len();
+                        if showing != self.state.sources().iter().filter(|s| **s != Source::Media).count() {
+                            self.follow_live(now);
+                        }
+                        repaint = true;
+                    }
+                    self.tick_at = Some(now + every);
+                }
+            }
+            None => self.tick_at = None,
         }
         if self.bars() {
             if self.bars_at.is_none_or(|at| now >= at) {
@@ -393,6 +508,7 @@ impl Island {
         let (factory, generation, write) = (device.d2d_factory(), device.generation(), device.write_factory());
         let scale = self.surface.scale();
         let elapsed = self.started.elapsed().as_secs_f64();
+        let activities = self.activities();
         let (state, media) = (&self.state, &self.media);
         let Self { surface, geom_cache, paint_cache, glyphs, formats, cover, spots, .. } = self;
         let formats = formats.get_or_insert_with(|| TextFormatCache::new(write));
@@ -412,7 +528,7 @@ impl Island {
                 *cover = media.cover.as_ref().and_then(|c| cover_bitmap(ctx, &c.0)).map(|b| (key, b));
             }
             let mut dc = DrawCtx { ctx, factory, geom_cache, paint_cache, generation };
-            let mut kit = Kit { glyphs, text: &mut text, cover: cover.as_ref().map(|c| &c.1), spots };
+            let mut kit = Kit { glyphs, text: &mut text, cover: cover.as_ref().map(|c| &c.1), spots, activities: &activities };
             // ponytail: a failed draw keeps the last picture; the next change paints again.
             let _ = draw(&mut dc, &mut kit, state, media, scale, elapsed);
         })?;
@@ -472,6 +588,7 @@ struct Kit<'a, 'b> {
     text: &'a mut Text<'b>,
     cover: Option<&'a windows::Win32::Graphics::Direct2D::ID2D1Bitmap>,
     spots: &'a mut Vec<(Rect, Spot)>,
+    activities: &'a [ActivityItem],
 }
 
 /// DirectWrite for the island's words.
@@ -490,6 +607,7 @@ fn draw(dc: &mut DrawCtx<'_>, kit: &mut Kit<'_, '_>, state: &IslandState, media:
             let circle = satellite(state.current, i, grown);
             fill_shape(dc, circle, CornerShape::Circle, black)?;
             stroke_shape(dc, circle, CornerShape::Circle, edge, 1.0 / scale.max(1.0))?;
+            draw_satellite(dc, kit, circle, state.neighbours[i], smooth((state.neighbour_age - 0.12) / 0.22))?;
         }
     }
     let shape = shape_of(content.kind, state.current);
@@ -510,6 +628,8 @@ fn draw(dc: &mut DrawCtx<'_>, kit: &mut Kit<'_, '_>, state: &IslandState, media:
         Kind::Compact if content.source == Source::Media => draw_media_pill(dc, kit, box_, media, elapsed),
         Kind::Volume | Kind::Charge => draw_level(dc, kit.glyphs, kit.text, box_, &content, state.level_shown, elapsed),
         Kind::Card if content.source == Source::Media => draw_media_card(dc, kit, box_, media, elapsed),
+        Kind::Compact => draw_activity_pill(dc, kit, box_, content.source),
+        Kind::Card => draw_activity_card(dc, kit, box_, content.source),
         _ => Ok(()),
     })
 }
@@ -690,6 +810,133 @@ fn draw_media_card(dc: &mut DrawCtx<'_>, kit: &mut Kit<'_, '_>, shape: Rect, med
         *r = Rect::from_ltrb(x + (r.left - x) * k, y + (r.top - y) * k, x + (r.right - x) * k, y + (r.bottom - y) * k);
     }
     out
+}
+
+const ORANGE: u32 = 0xFF9F0A;
+const RED: u32 = 0xFF453A;
+const TIMER: &str = "M6,3 L18,3 M6,21 L18,21 M7.5,3 C7.5,8 12,10 12,12 C12,14 7.5,16 7.5,21 M16.5,3 C16.5,8 12,10 12,12 C12,14 16.5,16 16.5,21";
+const RECORD_RING: &str = "M2,12 A10,10 0 1 1 22,12 A10,10 0 1 1 2,12";
+const RECORD_DOT: &str = "M6.5,12 A5.5,5.5 0 1 1 17.5,12 A5.5,5.5 0 1 1 6.5,12 Z";
+const STOPWATCH: &str = "M3.5,13.5 A8.5,8.5 0 1 1 20.5,13.5 A8.5,8.5 0 1 1 3.5,13.5 M9.5,1.8 L14.5,1.8 M12,1.8 L12,5 M18.5,7 L20.5,5 M12,13.5 L15.5,10";
+
+fn rgb(colour: u32, alpha: f32) -> Color {
+    Color::new(((colour >> 16) & 0xFF) as f32 / 255.0, ((colour >> 8) & 0xFF) as f32 / 255.0, (colour & 0xFF) as f32 / 255.0, alpha)
+}
+
+fn activity_of(kit: &Kit<'_, '_>, source: Source) -> Option<ActivityItem> {
+    let kind = match source {
+        Source::Recording => ActivityKind::Recording,
+        Source::Timer => ActivityKind::Timer,
+        Source::Stopwatch => ActivityKind::Stopwatch,
+        _ => return None,
+    };
+    kit.activities.iter().find(|i| i.kind == kind).cloned()
+}
+
+/// An activity's mark (`activity::Glyph`): the record ring, the timer's hourglass, the stopwatch.
+fn activity_glyph(dc: &mut DrawCtx<'_>, glyphs: &mut GlyphPathCache, kind: ActivityKind, at: Point, size: f32, ink: Color) -> WinResult<()> {
+    match kind {
+        ActivityKind::Recording => {
+            glyph(dc, glyphs, RECORD_RING, at, size, ink, false)?;
+            glyph(dc, glyphs, RECORD_DOT, at, size, ink, true)
+        }
+        ActivityKind::Timer => glyph(dc, glyphs, TIMER, at, size, ink, false),
+        _ => glyph(dc, glyphs, STOPWATCH, at, size, ink, false),
+    }
+}
+
+/// The time an activity shows (`activity::Text`): a countdown shows the second it is in.
+fn activity_text(item: &ActivityItem, tenths: bool) -> String {
+    otb_activity::recordings::format_activity_clock(item.seconds, item.kind == ActivityKind::Timer, tenths)
+}
+
+/// The compact pill of an activity (`DrawCompact`): its mark at the left, its time at the right, orange (red for a
+/// recording), faded while paused.
+fn draw_activity_pill(dc: &mut DrawCtx<'_>, kit: &mut Kit<'_, '_>, box_: Rect, source: Source) -> WinResult<()> {
+    let Some(item) = activity_of(kit, source) else { return Ok(()) };
+    let middle = (box_.top + box_.bottom) / 2.0;
+    let colour = if item.kind == ActivityKind::Recording { RED } else { ORANGE };
+    activity_glyph(dc, kit.glyphs, item.kind, Point::new(box_.left + 19.0, middle), 13.0, rgb(colour, 1.0))?;
+    let format = kit.text.formats.message(kit.text.write, 12.5, 600, TextAlign::Trailing, false)?;
+    let ink = rgb(colour, if item.running { 1.0 } else { 0.6 });
+    draw_text(dc.ctx, dc.paint_cache, dc.generation, &activity_text(&item, false), &format, Rect::from_ltrb(box_.left + 30.0, box_.top, box_.right - 12.0, box_.bottom), ink)
+}
+
+/// A neighbour circle's picture (`DrawSatellite`): the cover for media, else the activity's mark.
+fn draw_satellite(dc: &mut DrawCtx<'_>, kit: &mut Kit<'_, '_>, circle: Rect, source: Source, alpha: f32) -> WinResult<()> {
+    if alpha <= 0.0 {
+        return Ok(());
+    }
+    let half = (circle.right - circle.left) / 2.0;
+    let centre = Point::new(circle.left + half, circle.top + half);
+    if source == Source::Media {
+        let r = half * 0.62;
+        return art(dc, kit.cover, Rect::from_ltrb(centre.x - r, centre.y - r, centre.x + r, centre.y + r), r);
+    }
+    let Some(item) = activity_of(kit, source) else { return Ok(()) };
+    let colour = if item.kind == ActivityKind::Recording { RED } else { ORANGE };
+    activity_glyph(dc, kit.glyphs, item.kind, centre, half * 1.1, rgb(colour, alpha))
+}
+
+/// The activity card (`DrawActivityCard`), on its 64-high design scaled to the card: round keys (stop for a
+/// recording; open the Clock and dismiss for a timer or stopwatch) and the time large at the right.
+fn draw_activity_card(dc: &mut DrawCtx<'_>, kit: &mut Kit<'_, '_>, shape: Rect, source: Source) -> WinResult<()> {
+    let Some(item) = activity_of(kit, source) else { return Ok(()) };
+    let k = (shape.bottom - shape.top) / (crate::state::ACTIVITY_CARD_HEIGHT / 1.5);
+    let (x0, y0) = (shape.left, shape.top);
+    let right = x0 + (shape.right - shape.left) / k;
+    let middle = y0 + (shape.bottom - shape.top) / k / 2.0;
+    let mut before = Matrix3x2::identity();
+    // SAFETY: the transform is restored at the end.
+    unsafe {
+        dc.ctx.GetTransform(&mut before);
+        dc.ctx.SetTransform(&(Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: x0 * (1.0 - k), M32: y0 * (1.0 - k) } * before));
+    }
+    let first = kit.spots.len();
+    let out = (|| -> WinResult<()> {
+        let mut x = x0 + 14.0;
+        let mut key = |dc: &mut DrawCtx<'_>, kit: &mut Kit<'_, '_>, spot: Spot, face: Color, mark: &dyn Fn(&mut DrawCtx<'_>, &mut GlyphPathCache, Point) -> WinResult<()>| -> WinResult<()> {
+            let disc = Rect::from_ltrb(x, middle - 18.0, x + 36.0, middle + 18.0);
+            fill_shape(dc, disc, CornerShape::Circle, face)?;
+            mark(dc, kit.glyphs, Point::new(x + 18.0, middle))?;
+            kit.spots.push((disc, spot));
+            x += 42.0;
+            Ok(())
+        };
+        if item.kind == ActivityKind::Recording {
+            key(dc, kit, Spot::Stop, rgb(RED, 1.0), &|dc, glyphs, at| glyph(dc, glyphs, "M7,7 L17,7 17,17 7,17 Z", at, 14.0, Color::WHITE, true))?;
+            let words = kit.text.formats.message(kit.text.write, 12.0, 600, TextAlign::Leading, false)?;
+            draw_text(dc.ctx, dc.paint_cache, dc.generation, &otb_i18n::t("화면 녹화"), &words, Rect::from_ltrb(x + 4.0, y0, x + 90.0, y0 + (shape.bottom - shape.top) / k), Color::WHITE)?;
+        } else {
+            key(dc, kit, Spot::Open, rgb(ORANGE, 0.28), &|dc, glyphs, at| activity_glyph(dc, glyphs, item.kind, at, 14.0, rgb(ORANGE, 1.0)))?;
+            key(dc, kit, Spot::Close, Color::new(1.0, 1.0, 1.0, 0.16), &|dc, glyphs, at| glyph(dc, glyphs, "M7,7 L17,17 M17,7 L7,17", at, 14.0, Color::WHITE, false))?;
+        }
+        let colour = if item.kind == ActivityKind::Recording { RED } else { ORANGE };
+        let large = kit.text.formats.message(kit.text.write, 22.0, 600, TextAlign::Trailing, false)?;
+        let time = activity_text(&item, item.kind == ActivityKind::Stopwatch);
+        draw_text(dc.ctx, dc.paint_cache, dc.generation, &time, &large, Rect::from_ltrb(x - 2.0, y0, right - 18.0, y0 + (shape.bottom - shape.top) / k), rgb(colour, 1.0))
+    })();
+    // SAFETY: restores the transform saved above.
+    unsafe { dc.ctx.SetTransform(&before) };
+    for (r, _) in &mut kit.spots[first..] {
+        *r = Rect::from_ltrb(x0 + (r.left - x0) * k, y0 + (r.top - y0) * k, x0 + (r.right - x0) * k, y0 + (r.bottom - y0) * k);
+    }
+    out
+}
+
+/// The Clock app (`clock_app::Open`).
+fn open_clock() {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    // SAFETY: opens the Clock's URI with the shell.
+    unsafe { ShellExecuteW(None, windows::core::w!("open"), windows::core::w!("ms-clock:"), None, None, windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL) };
+}
+
+/// Stops the recording that writes `file` (`StopRecording`): Game Bar's own Win+Alt+R for its captures.
+/// ponytail: ShareX's task and bringing the Snipping Tool or OBS forward are not here yet.
+fn stop_recording(file: &str) {
+    if file.to_lowercase().contains("\\captures\\") {
+        otb_shell::start_key_hook::system_chord_with_alt(u32::from(b'R'));
+    }
 }
 
 /// The playing bars: five round bars moving with the music, dots while paused (`DrawBars`).

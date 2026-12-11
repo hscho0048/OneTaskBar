@@ -3,6 +3,7 @@
 pub mod clock_app;
 pub mod recordings;
 pub mod sources;
+pub mod watch;
 
 pub use clock_app::{
     COMPOSITE_INT32, COMPOSITE_INT64, COMPOSITE_UINT32, ClockHiveBackend, ClockHiveCache,

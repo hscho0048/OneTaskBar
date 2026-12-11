@@ -15,6 +15,7 @@ otb-guard = { path = "../otb-guard" }
 otb-winrt = { path = "../otb-winrt" }
 otb-system = { path = "../otb-system" }
 otb-activity = { path = "../otb-activity" }
+otb-shell = { path = "../otb-shell" }
 otb-gfx = { path = "../otb-gfx" }
 otb-theme = { path = "../otb-theme" }
 otb-widgets = { path = "../otb-widgets" }

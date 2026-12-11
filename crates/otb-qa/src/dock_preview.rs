@@ -150,7 +150,18 @@ pub fn run(args: &[String]) -> i32 {
     }
     let mut preview_state = 0u8;
     // `--island`: the island at the top centre; a volume moment at 1 s, a charge at 2.5 s.
-    let mut island = if args.iter().any(|a| a == "--island" || a == "--island-card") {
+    // `--island-record`: a video held open for writing in a scratch recordings folder, as a recorder does.
+    let _recording = if args.iter().any(|a| a == "--island-record") {
+        use std::os::windows::fs::OpenOptionsExt;
+        let folder = std::env::temp_dir().join("otb-island-record");
+        let _ = std::fs::create_dir_all(&folder);
+        // SAFETY: set before any thread reads the environment (the island's watcher starts below).
+        unsafe { std::env::set_var("ONETASKBAR_RECORDINGS_FOLDER", &folder) };
+        std::fs::OpenOptions::new().create(true).truncate(true).write(true).share_mode(1).open(folder.join("2026-12-11 14-03-22.mp4")).ok()
+    } else {
+        None
+    };
+    let mut island = if args.iter().any(|a| a == "--island" || a == "--island-card" || a == "--island-record") {
         let services = otb_island::host::IslandServices { audio: Some(Arc::clone(&audio)), media: Some(Arc::new(otb_winrt::media_session::MediaSessionService::new_winrt())) };
         let mut island = otb_island::host::Island::new(&comp, monitor, &services, true).ok();
         if let Some(island) = &mut island
