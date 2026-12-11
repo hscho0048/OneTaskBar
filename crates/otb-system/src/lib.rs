@@ -25,7 +25,7 @@ pub use buds_watcher::{
     is_buds_name, validate_dev_broadcast_handle_len,
 };
 pub use dnd::{
-    DndBackend, DndCommand, DndService, DndState, FakeDndBackend, NullWin32DndBackend,
+    DndBackend, DndCommand, DndService, DndState, FakeDndBackend, NullWin32DndBackend, QuietHoursDndBackend,
     PRIORITY_ONLY_PROFILE, evaluate_quiet_hours_profiles,
 };
 pub use pinned_tray_uia::{PINNED_TRAY_CHANGED, PinnedTrayCounters, PinnedTrayItem, PinnedTraySource};

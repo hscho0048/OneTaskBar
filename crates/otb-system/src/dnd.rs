@@ -54,6 +54,127 @@ pub fn evaluate_quiet_hours_profiles(
     }
 }
 
+/// The shell's quiet hours settings (`QuietHoursSettings`, from Rafael Rivera's MIT-licensed QuietHours IDL, as the
+/// C# and C++ apps declare them). Undocumented: a Windows without them reads as unavailable.
+mod quiet {
+    #![allow(non_snake_case)]
+    use std::ffi::c_void;
+    use windows::core::{HRESULT, PCWSTR, PWSTR};
+
+    pub const CLSID_QUIET_HOURS_SETTINGS: windows::core::GUID = windows::core::GUID::from_u128(0xF53321FA_34F8_4B7F_B9A3_361877CB94CF);
+
+    #[windows_core::interface("6BFF4732-81EC-4FFB-AE67-B6C1BC29631F")]
+    pub unsafe trait IQuietHoursSettings: windows_core::IUnknown {
+        fn GetSelected(&self, profile: *mut PWSTR) -> HRESULT;
+        fn SetSelected(&self, profile: PCWSTR) -> HRESULT;
+        fn GetProfile(&self, profile: PCWSTR, result: *mut *mut c_void) -> HRESULT;
+        fn GetAllProfileData(&self, count: *mut u32, data: *mut c_void) -> HRESULT;
+        fn GetDisplayName(&self, profile: PCWSTR, name: *mut PWSTR) -> HRESULT;
+        fn GetMoments(&self, manager: *mut *mut c_void) -> HRESULT;
+        fn GetOff(&self, profile: *mut PWSTR) -> HRESULT;
+        fn GetMomentProfile(&self, profile: *mut PWSTR) -> HRESULT;
+        fn SetMomentProfile(&self, profile: PCWSTR) -> HRESULT;
+        fn GetActive(&self, profile: *mut PWSTR) -> HRESULT;
+    }
+
+    /// Only called through the pointer `GetMoments` returns (never queried for), so its IID is not used.
+    #[windows_core::interface("00000000-0000-0000-0000-000000000000")]
+    pub unsafe trait IQuietMomentsManager: windows_core::IUnknown {
+        fn GetAll(&self, count: *mut u32, modes: *mut *mut c_void) -> HRESULT;
+        fn GetMoment(&self, id: u32, moment: *mut *mut c_void) -> HRESULT;
+        fn TurnOffCurrent(&self) -> HRESULT;
+    }
+
+    fn take(get: impl FnOnce(*mut PWSTR) -> HRESULT) -> Option<String> {
+        let mut raw = PWSTR::null();
+        if get(&mut raw).is_err() || raw.is_null() {
+            return None;
+        }
+        // SAFETY: a CoTaskMem string from the call above, read once and freed.
+        unsafe {
+            let text = raw.to_string().ok();
+            windows::Win32::System::Com::CoTaskMemFree(Some(raw.0 as *const _));
+            text
+        }
+    }
+
+    /// (active, off, selected) profile names.
+    pub fn profiles(settings: &IQuietHoursSettings) -> Option<(String, String, Option<String>)> {
+        // SAFETY: plain out-string calls on the live interface.
+        unsafe {
+            let off = take(|p| settings.GetOff(p))?;
+            let active = take(|p| settings.GetActive(p))?;
+            Some((active, off, take(|p| settings.GetSelected(p))))
+        }
+    }
+
+    pub fn select(settings: &IQuietHoursSettings, profile: &str) {
+        let profile = windows::core::HSTRING::from(profile);
+        // SAFETY: selects a profile by name on the live interface.
+        let _ = unsafe { settings.SetSelected(PCWSTR(profile.as_ptr())) };
+    }
+
+    /// Ends the current quiet moment (an automatic rule holding it on).
+    pub fn turn_off_current(settings: &IQuietHoursSettings) {
+        use windows::core::Interface;
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: the manager comes back owned; wrapped once and released on drop.
+        unsafe {
+            if settings.GetMoments(&mut raw).is_ok() && !raw.is_null() {
+                let moments = IQuietMomentsManager::from_raw(raw);
+                let _ = moments.TurnOffCurrent();
+            }
+        }
+    }
+}
+
+/// Windows' own do-not-disturb (`DoNotDisturb.cpp`): read from the active, off and selected profiles; switched on by
+/// selecting the profile it last had on (priority only at first), off by selecting the off one and, when an automatic
+/// rule still holds it, ending the current moment.
+pub struct QuietHoursDndBackend {
+    on_profile: String,
+}
+
+impl Default for QuietHoursDndBackend {
+    fn default() -> Self {
+        Self { on_profile: PRIORITY_ONLY_PROFILE.to_owned() }
+    }
+}
+
+impl QuietHoursDndBackend {
+    fn settings() -> Option<quiet::IQuietHoursSettings> {
+        use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, CoCreateInstance};
+        // SAFETY: creates the shell's settings object on this (COM) worker thread.
+        unsafe { CoCreateInstance(&quiet::CLSID_QUIET_HOURS_SETTINGS, None, CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER) }.ok()
+    }
+
+}
+
+impl DndBackend for QuietHoursDndBackend {
+    fn read_state(&mut self) -> DndState {
+        let Some(settings) = Self::settings() else { return DndState::default() };
+        let Some((active, off, selected)) = quiet::profiles(&settings) else { return DndState::default() };
+        evaluate_quiet_hours_profiles(&active, &off, selected.as_deref())
+    }
+
+    fn set_enabled(&mut self, enabled: bool) {
+        let Some(settings) = Self::settings() else { return };
+        let Some((active, off, selected)) = quiet::profiles(&settings) else { return };
+        let now = evaluate_quiet_hours_profiles(&active, &off, selected.as_deref());
+        if now.enabled {
+            self.on_profile = active;
+        }
+        quiet::select(&settings, if enabled { &self.on_profile } else { &off });
+        if !enabled
+            && let Some((active, off, selected)) = quiet::profiles(&settings)
+            && evaluate_quiet_hours_profiles(&active, &off, selected.as_deref()).enabled
+        {
+            // An automatic rule is holding it on: end the current moment, as C# does.
+            quiet::turn_off_current(&settings);
+        }
+    }
+}
+
 pub struct NullWin32DndBackend;
 
 impl DndBackend for NullWin32DndBackend {
@@ -99,8 +220,14 @@ impl<B: DndBackend> WorkerDriver<DndState, DndCommand> for DndWorkerDriver<B> {
     fn stop(&mut self) {}
 }
 
-pub struct DndService<B: DndBackend = NullWin32DndBackend> {
+pub struct DndService<B: DndBackend = QuietHoursDndBackend> {
     bus: ServiceBus<DndState, DndCommand, DndWorkerDriver<B>>,
+}
+
+impl DndService<QuietHoursDndBackend> {
+    pub fn new_quiet_hours() -> Self {
+        Self::with_backend(true, QuietHoursDndBackend::default)
+    }
 }
 
 impl<B: DndBackend> DndService<B> {
@@ -117,6 +244,11 @@ impl<B: DndBackend> DndService<B> {
 
     pub fn subscribe(&self) -> Subscription<DndState, DndCommand, DndWorkerDriver<B>> {
         self.bus.subscribe()
+    }
+
+    /// Subscribes and calls `waker` after each new state (see [`otb_winrt::Waker`]).
+    pub fn subscribe_with_wake(&self, waker: otb_winrt::Waker) -> Subscription<DndState, DndCommand, DndWorkerDriver<B>> {
+        self.bus.subscribe_with_wake(Some(waker))
     }
 
     pub fn send(&self, cmd: DndCommand) -> bool {

@@ -5,8 +5,8 @@
 //! with the Appear motion and watches its sources only while open.
 //!
 //! ponytail: edit mode (moving and sizing widgets, the picker), the group's unfold motion, the two-row media card,
-//! the Samsung settings key, the power-mode switch, Bluetooth and Wi-Fi radios, power saving and do-not-disturb
-//! (their Windows pages open instead) and automatic start come in the next slices.
+//! the Samsung settings key, the power-mode switch, Bluetooth and Wi-Fi radios and power saving (their Windows pages
+//! open instead) and automatic start come in the next slices.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -76,11 +76,13 @@ pub struct QuickServices {
     pub wifi: Option<Arc<WifiService>>,
     pub brightness: Option<Arc<BrightnessService>>,
     pub media: Option<Arc<MediaSessionService>>,
+    pub dnd: Option<Arc<otb_system::DndService>>,
 }
 
 type AudioSub = Subscription<AudioState, AudioCommand, otb_system::audio::AudioWorkerDriver<otb_system::Win32AudioBackend>>;
 type WifiSub = Subscription<WifiState, otb_system::WifiCommand, otb_system::wifi::WifiWorkerDriver<otb_system::wifi::Win32WifiBackend>>;
 type LightSub = Subscription<otb_system::BrightnessState, BrightnessCommand, otb_system::brightness::BrightnessWorkerDriver<otb_system::brightness::WmiBrightnessBackend>>;
+type DndSub = Subscription<otb_system::DndState, otb_system::DndCommand, otb_system::dnd::DndWorkerDriver<otb_system::QuietHoursDndBackend>>;
 type MediaSub = Subscription<MediaState, MediaCommand, otb_winrt::media_session::MediaWorkerDriver<otb_winrt::media_session::WinRtMediaBackend>>;
 
 #[derive(Default)]
@@ -89,6 +91,7 @@ struct Subs {
     wifi: Option<WifiSub>,
     light: Option<LightSub>,
     media: Option<MediaSub>,
+    dnd: Option<DndSub>,
 }
 
 /// Glass95.FlatCard: the 9.5 tiles are flat glass (before 9.5 a faint white).
@@ -147,6 +150,7 @@ pub struct Quick {
     wifi: WifiState,
     light: i32,
     media: MediaState,
+    dnd: otb_system::DndState,
     expanded: bool,
     scroll: f32,
     group_scroll: f32,
@@ -182,6 +186,7 @@ impl Quick {
             wifi: WifiState::default(),
             light: -1,
             media: MediaState::default(),
+            dnd: otb_system::DndState::default(),
             expanded: false,
             scroll: 0.0,
             group_scroll: 0.0,
@@ -196,6 +201,11 @@ impl Quick {
             close: false,
             next_second: None,
         }
+    }
+
+    /// Do-not-disturb as last read (available, on).
+    pub fn dnd(&self) -> (bool, bool) {
+        (self.dnd.available, self.dnd.enabled)
     }
 
     /// What the panel asked of its owner since the last call.
@@ -235,6 +245,7 @@ impl Quick {
             "awake" => self.awake,
             "mute" => self.audio.muted,
             "wifi" => self.wifi.connected,
+            "dnd" => self.dnd.enabled,
             _ => false,
         }
     }
@@ -292,6 +303,12 @@ impl Quick {
                 // SAFETY: plain execution-state request for this thread.
                 if unsafe { SetThreadExecutionState(flags) }.0 != 0 {
                     self.awake = !self.awake;
+                }
+            }
+            // Windows' do-not-disturb; its page when it cannot be read here.
+            "dnd" if self.dnd.available => {
+                if let Some(dnd) = &self.services.dnd {
+                    dnd.send(otb_system::DndCommand::Toggle);
                 }
             }
             "mute" => {
@@ -636,6 +653,7 @@ impl PanelContent for Quick {
         self.subs.wifi = self.services.wifi.as_ref().map(|s| s.subscribe_with_wake(Arc::clone(&wake)));
         self.subs.light = self.services.brightness.as_ref().map(|s| s.subscribe_with_wake(Arc::clone(&wake)));
         self.subs.media = self.services.media.as_ref().map(|s| s.subscribe_with_wake(Arc::clone(&wake)));
+        self.subs.dnd = self.services.dnd.as_ref().map(|s| s.subscribe_with_wake(Arc::clone(&wake)));
         self.poll();
         self.next_second = Some(next_second());
     }
@@ -664,6 +682,10 @@ impl PanelContent for Quick {
             let level = if s.available { i32::from(s.level) } else { -1 };
             changed |= level != self.light;
             self.light = level;
+        }
+        if let Some(s) = self.subs.dnd.as_ref().and_then(|s| s.receiver().try_iter().last()) {
+            changed |= s != self.dnd;
+            self.dnd = s;
         }
         if let Some(s) = self.subs.media.as_ref().and_then(|s| s.receiver().try_iter().last()) {
             changed |= s != self.media;
