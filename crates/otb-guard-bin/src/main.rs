@@ -17,6 +17,9 @@ fn main() {
         std::process::exit(2);
     };
 
+    if let Some(instance) = &opts.instance {
+        otb_guard::set_instance_name(instance);
+    }
     let crash_event = opts
         .crash_event
         .unwrap_or_else(|| format!("Local\\OneTaskBar.CrashDump.{}", opts.watched_pid));

@@ -220,6 +220,9 @@ dependencies = [
  "otb-theme",
  "otb-widgets",
  "otb-winrt",
+ "tracing",
+ "tracing-subscriber",
+ "windows",
 ]
 
 [[package]]

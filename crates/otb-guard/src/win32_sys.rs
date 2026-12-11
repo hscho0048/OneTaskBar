@@ -50,6 +50,23 @@ pub struct GuardCliOptions {
     pub lease_path: Option<PathBuf>,
     pub dump_dir: Option<PathBuf>,
     pub crash_event: Option<String>,
+    /// The app's single-instance mutex (`--instance`); `None` keeps the C++ name.
+    pub instance: Option<String>,
+}
+
+/// The main app's single-instance mutex name (`Takeover.cpp:276`); an isolated test copy adds a suffix.
+pub const DEFAULT_INSTANCE: &str = "Local\\OneTaskBar.Native";
+
+/// A usable `--instance` value: a `Local\\` name of at most 128 characters with no further backslash.
+pub fn valid_instance_name(name: &str) -> bool {
+    name.len() <= 128 && name.strip_prefix("Local\\").is_some_and(|rest| !rest.is_empty() && !rest.contains('\\'))
+}
+
+static INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Sets the mutex name the guard checks for a newly started copy (only used with `OpenMutexW`); first call wins.
+pub fn set_instance_name(name: &str) {
+    let _ = INSTANCE.set(name.to_owned());
 }
 
 /// Parses `--guard <pid>` (`OneTaskBarNative.exe --guard <pid>`, `Takeover.cpp:255`) plus optional flags.
@@ -59,6 +76,7 @@ pub fn parse_guard_cli(args: &[String]) -> Option<GuardCliOptions> {
     let mut lease_path = None;
     let mut dump_dir = None;
     let mut crash_event = None;
+    let mut instance = None;
 
     let mut i = 1usize;
     while i < args.len() {
@@ -95,6 +113,15 @@ pub fn parse_guard_cli(args: &[String]) -> Option<GuardCliOptions> {
                     continue;
                 }
             }
+            "--instance" => {
+                if let Some(val) = args.get(i + 1) {
+                    if valid_instance_name(val) {
+                        instance = Some(val.clone());
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
             "--crash-event" => {
                 if let Some(val) = args.get(i + 1) {
                     crash_event = Some(val.clone());
@@ -113,6 +140,7 @@ pub fn parse_guard_cli(args: &[String]) -> Option<GuardCliOptions> {
         lease_path,
         dump_dir,
         crash_event,
+        instance,
     })
 }
 
@@ -279,7 +307,7 @@ impl GuardSystem for Win32GuardSystem {
     }
 
     fn other_instance_running(&self) -> bool {
-        let name = to_wide_null("Local\\OneTaskBar.Native");
+        let name = to_wide_null(INSTANCE.get().map_or(DEFAULT_INSTANCE, String::as_str));
         // SAFETY: checks whether a newly launched main instance owns the singleton mutex (`Takeover.cpp:276`).
         unsafe {
             let Ok(h) = OpenMutexW(
@@ -719,5 +747,24 @@ mod tests {
         assert!(!chord.on_key(true, true, true, true, true));
         assert!(!chord.on_key(false, true, true, true, false));
         assert!(chord.on_key(true, true, true, true, true));
+    }
+}
+
+#[cfg(test)]
+mod instance_tests {
+    use super::*;
+
+    #[test]
+    fn instance_names_are_checked_and_parsed() {
+        assert!(valid_instance_name(DEFAULT_INSTANCE));
+        assert!(valid_instance_name("Local\\OneTaskBar.Native.1a2b3c4d"));
+        assert!(!valid_instance_name("Global\\OneTaskBar.Native"), "Local only");
+        assert!(!valid_instance_name("Local\\a\\b"), "no nested path");
+        assert!(!valid_instance_name("Local\\"));
+        assert!(!valid_instance_name(&format!("Local\\{}", "x".repeat(130))));
+        let args: Vec<String> = ["guard", "--guard", "42", "--instance", "Local\\OneTaskBar.Native.00ff00ff"].map(String::from).to_vec();
+        assert_eq!(parse_guard_cli(&args).and_then(|o| o.instance).as_deref(), Some("Local\\OneTaskBar.Native.00ff00ff"));
+        let bad: Vec<String> = ["guard", "--guard", "42", "--instance", "Global\\x"].map(String::from).to_vec();
+        assert_eq!(parse_guard_cli(&bad).and_then(|o| o.instance), None, "an invalid name keeps the default");
     }
 }

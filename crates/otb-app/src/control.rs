@@ -1,0 +1,132 @@
+//! The app's hidden top-level window (`native/src/shell/AppControl.cpp`): `--stop` closes it, a sign-out reaches it,
+//! and broadcasts the dock must hear arrive here (TaskbarCreated, time and locale changes, waking from sleep, the
+//! keyboard hook's input-switch notice). The window procedure only records what happened; the loop acts on it.
+
+use std::cell::Cell;
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, PBT_APMRESUMEAUTOMATIC, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, WM_APP, WM_CLOSE, WM_ENDSESSION, WM_INPUTLANGCHANGE, WM_POWERBROADCAST, WM_SETTINGCHANGE,
+    WM_TIMECHANGE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+};
+use windows::core::{HSTRING, PCWSTR, Result as WinResult, w};
+
+/// The keyboard hook's notice (`AppControl.cpp` `kKeyMessage`).
+pub const NOTICE: u32 = WM_APP + 91;
+
+pub const TASKBAR_CREATED: u32 = 1;
+pub const TIME_CHANGED: u32 = 2;
+pub const INPUT_CHANGED: u32 = 4;
+
+thread_local! {
+    static EVENTS: Cell<u32> = const { Cell::new(0) };
+    static TASKBAR_MESSAGE: Cell<u32> = const { Cell::new(0) };
+}
+
+/// What happened since the last call (bits above).
+pub fn take_events() -> u32 {
+    EVENTS.with(|e| e.replace(0))
+}
+
+fn note(bit: u32) {
+    EVENTS.with(|e| e.set(e.get() | bit));
+}
+
+/// `WM_SETTINGCHANGE` with "intl": the locale (time and date formats) changed.
+fn is_intl(lparam: LPARAM) -> bool {
+    if lparam.0 == 0 {
+        return false;
+    }
+    // SAFETY: for WM_SETTINGCHANGE a non-zero lParam is a NUL-terminated wide string from the sender.
+    unsafe { PCWSTR(lparam.0 as *const u16).to_string().is_ok_and(|s| s == "intl") }
+}
+
+unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let taskbar = TASKBAR_MESSAGE.with(Cell::get);
+    match message {
+        WM_CLOSE => {
+            // SAFETY: ends this thread's loop.
+            unsafe { PostQuitMessage(0) };
+            return LRESULT(0);
+        }
+        WM_ENDSESSION if wparam.0 != 0 => {
+            // SAFETY: ends this thread's loop.
+            unsafe { PostQuitMessage(0) };
+            return LRESULT(0);
+        }
+        WM_TIMECHANGE => note(TIME_CHANGED),
+        WM_SETTINGCHANGE if is_intl(lparam) => note(TIME_CHANGED),
+        WM_POWERBROADCAST => {
+            if wparam.0 as u32 == PBT_APMRESUMEAUTOMATIC {
+                note(TIME_CHANGED);
+            }
+            return LRESULT(1);
+        }
+        WM_INPUTLANGCHANGE => note(INPUT_CHANGED),
+        NOTICE if wparam.0 == otb_shell::start_key_hook::CMD_INPUT_CHANGED => {
+            note(INPUT_CHANGED);
+            return LRESULT(0);
+        }
+        _ if taskbar != 0 && message == taskbar => {
+            note(TASKBAR_CREATED);
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    // SAFETY: default handling for everything else.
+    unsafe { DefWindowProcW(window, message, wparam, lparam) }
+}
+
+pub struct ControlWindow {
+    window: HWND,
+}
+
+impl ControlWindow {
+    /// A hidden top-level window (not message-only, so broadcasts such as TaskbarCreated reach it) of class `class`.
+    pub fn create(class: &str) -> WinResult<Self> {
+        let class = HSTRING::from(class);
+        // SAFETY: class registration and window creation with owned strings; the window is destroyed in `Drop`.
+        unsafe {
+            TASKBAR_MESSAGE.with(|m| m.set(RegisterWindowMessageW(w!("TaskbarCreated"))));
+            let instance = GetModuleHandleW(None)?;
+            let kind = WNDCLASSW { lpfnWndProc: Some(procedure), hInstance: instance.into(), lpszClassName: PCWSTR(class.as_ptr()), ..Default::default() };
+            RegisterClassW(&kind);
+            let window = CreateWindowExW(WS_EX_TOOLWINDOW, &class, w!("One TaskBar \u{b7} control"), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance.into()), None)?;
+            Ok(Self { window })
+        }
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.window
+    }
+}
+
+impl Drop for ControlWindow {
+    fn drop(&mut self) {
+        // SAFETY: destroys the window made in `create`.
+        let _ = unsafe { DestroyWindow(self.window) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_what_the_loop_must_act_on() {
+        let control = ControlWindow::create("OneTaskBar.Native.Control.test").expect("window");
+        // SAFETY: direct calls of this window's procedure.
+        unsafe {
+            procedure(control.hwnd(), WM_TIMECHANGE, WPARAM(0), LPARAM(0));
+            procedure(control.hwnd(), NOTICE, WPARAM(otb_shell::start_key_hook::CMD_INPUT_CHANGED), LPARAM(0));
+            let intl: Vec<u16> = "intl".encode_utf16().chain(Some(0)).collect();
+            procedure(control.hwnd(), WM_SETTINGCHANGE, WPARAM(0), LPARAM(intl.as_ptr() as isize));
+            let taskbar = TASKBAR_MESSAGE.with(Cell::get);
+            procedure(control.hwnd(), taskbar, WPARAM(0), LPARAM(0));
+        }
+        assert_eq!(take_events(), TIME_CHANGED | INPUT_CHANGED | TASKBAR_CREATED);
+        assert_eq!(take_events(), 0);
+    }
+}

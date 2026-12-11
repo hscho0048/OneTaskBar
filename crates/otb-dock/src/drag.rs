@@ -99,6 +99,10 @@ pub struct DockReorder {
     pub pinned: Option<bool>,
     /// The whole row's keys in their new order.
     pub order: Vec<String>,
+    /// The row's keys before the drag (`SetDockOrder`'s `visible`).
+    pub before: Vec<String>,
+    /// The moved app as the dock knew it (for pinning a running app).
+    pub pin: crate::state::Pin,
 }
 
 /// The change a drop makes, or `None` when the row stays as it is.
@@ -111,9 +115,15 @@ pub fn reorder(items: &[DockItem], dragged: &str, drop: &DockDrop) -> Option<Doc
     if order == before {
         return None;
     }
-    let was = items.iter().find(|i| i.key == dragged)?.pinned;
+    let moved = items.iter().find(|i| i.key == dragged)?;
     let now = order.iter().find(|(k, _)| k == dragged).map(|(_, p)| *p)?;
-    Some(DockReorder { key: dragged.to_owned(), pinned: (now != was).then_some(now), order: order.into_iter().map(|(k, _)| k).collect() })
+    Some(DockReorder {
+        key: dragged.to_owned(),
+        pinned: (now != moved.pinned).then_some(now),
+        order: order.into_iter().map(|(k, _)| k).collect(),
+        before: items.iter().map(|i| i.key.clone()).collect(),
+        pin: moved.pin.clone(),
+    })
 }
 
 #[cfg(test)]
@@ -196,6 +206,7 @@ mod tests {
         assert_eq!(pinned_count(&order), 2);
         let change = reorder(&items, "a", &drop).expect("changed");
         assert_eq!((change.pinned, change.order), (None, vec!["b".to_owned(), "a".to_owned(), "x".to_owned()]));
+        assert_eq!(change.before, ["a", "b", "x"]);
         let unpin = DockDrop { inside: true, target: Some("x".into()), after: true, pinned: false };
         assert_eq!(reorder(&items, "a", &unpin).expect("changed").pinned, Some(false));
         assert_eq!(reorder(&items, "a", &DockDrop::default()), None);

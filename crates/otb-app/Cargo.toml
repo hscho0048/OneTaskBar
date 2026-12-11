@@ -30,3 +30,6 @@ otb-island = { path = "../otb-island" }
 otb-launcher = { path = "../otb-launcher" }
 otb-desktop = { path = "../otb-desktop" }
 otb-settings = { path = "../otb-settings" }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+windows.workspace = true

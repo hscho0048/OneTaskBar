@@ -16,6 +16,7 @@ pub use rules::{
     is_browser_executable,
 };
 pub use win32_sys::{
-    EmergencyChordDetector, GuardCliOptions, Win32GuardSystem, parse_guard_cli, query_process_info,
+    DEFAULT_INSTANCE, EmergencyChordDetector, GuardCliOptions, Win32GuardSystem, parse_guard_cli, query_process_info,
+    set_instance_name, valid_instance_name,
     spawn_emergency_chord_thread, wait_for_watched_process, watch_process_until_exit_or_crash,
 };
