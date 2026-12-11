@@ -150,6 +150,7 @@ pub fn todo(tile: &mut WidgetTile, p: &mut TilePainter<'_, '_>, scheme: &TileSch
         top += 26.0;
     }
     let items = load_todo();
+    tile.todo.clone_from(&items);
     let row = p.text_height("가", 12.0, 400, 100.0).max(15.0) + 4.0;
     if items.is_empty() {
         (tile.list_first, tile.list_last) = (0, 0);

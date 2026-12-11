@@ -5,6 +5,7 @@ pub mod catalog;
 pub mod holidays;
 pub mod host;
 pub mod photos;
+pub mod layout;
 pub mod picture;
 pub mod scheme;
 pub mod screens;
@@ -17,5 +18,6 @@ pub mod tiles_extra;
 pub mod tiles_weather;
 pub mod tiles_more;
 pub mod wallpaper;
+pub mod widgets;
 
 pub const CRATE_NAME: &str = "otb-desktop";

@@ -9,39 +9,12 @@ use std::sync::OnceLock;
 use otb_core::{Color, Point};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE, D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1, ID2D1Brush, ID2D1Factory1, ID2D1Geometry,
-    ID2D1StrokeStyle,
+    D2D1_ELLIPSE, D2D1_ROUNDED_RECT, ID2D1Brush, ID2D1Geometry, ID2D1StrokeStyle,
 };
 use windows::core::{Interface, Result as WinResult};
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::{DrawCtx, GlyphPathCache, WifiMark};
-
-thread_local! {
-    static ROUND: std::cell::RefCell<Option<(usize, ID2D1StrokeStyle)>> = const { std::cell::RefCell::new(None) };
-}
-
-fn round(factory: &ID2D1Factory1) -> Option<ID2D1StrokeStyle> {
-    ROUND.with(|r| {
-        let key = factory.as_raw() as usize;
-        if let Some((k, s)) = &*r.borrow()
-            && *k == key
-        {
-            return Some(s.clone());
-        }
-        let props = D2D1_STROKE_STYLE_PROPERTIES1 {
-            startCap: D2D1_CAP_STYLE_ROUND,
-            endCap: D2D1_CAP_STYLE_ROUND,
-            dashCap: D2D1_CAP_STYLE_ROUND,
-            lineJoin: D2D1_LINE_JOIN_ROUND,
-            ..Default::default()
-        };
-        // SAFETY: a stroke style from the live factory.
-        let made: ID2D1StrokeStyle = unsafe { factory.CreateStrokeStyle(&props, None) }.ok()?.cast().ok()?;
-        *r.borrow_mut() = Some((key, made.clone()));
-        Some(made)
-    })
-}
 
 /// The settings gear (`Gear(8, 3.5)`, `Gear(6, 4.2)`): teeth on radii 8.3 / 10.6 and a round hole, drawn the other
 /// way round so the hole stays open under the non-zero fill.
@@ -179,7 +152,7 @@ pub fn draw_named_glyph(dc: &mut DrawCtx<'_>, cache: &mut GlyphPathCache, kind: 
     // SAFETY: as above.
     unsafe { dc.ctx.SetTransform(&(local * outer)) };
     let brush: ID2D1Brush = dc.paint_cache.brush(dc.ctx, dc.generation, color)?.cast()?;
-    let round = round(dc.factory);
+    let round = cache.round_stroke(dc.factory);
     let mut pen = Pen { dc, cache, color, brush, round };
     let drawn = draw(&mut pen, kind, wifi);
     // SAFETY: restores the transform read above.

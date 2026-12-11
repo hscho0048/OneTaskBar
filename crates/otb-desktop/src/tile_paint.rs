@@ -88,6 +88,12 @@ impl TilePainter<'_, '_> {
 
     /// A filled rounded rectangle (a pill when the corner is half its short side).
     pub fn fill(&mut self, rect: Rect, corner: f32, color: Color) -> WinResult<()> {
+        if corner <= 0.0 {
+            let brush = self.dc.paint_cache.brush(self.dc.ctx, self.dc.generation, color)?;
+            // SAFETY: a plain fill on the live context.
+            unsafe { self.dc.ctx.FillRectangle(&D2D_RECT_F { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom }, &brush) };
+            return Ok(());
+        }
         let shape = if corner * 2.0 >= rect.width().min(rect.height()) - 0.01 { CornerShape::Pill } else { CornerShape::g2(corner) };
         fill_shape(self.dc, rect, shape, color)
     }

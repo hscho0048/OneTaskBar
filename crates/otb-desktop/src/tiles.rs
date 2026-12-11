@@ -63,6 +63,8 @@ pub struct WidgetTile {
     /// The reminder list's first shown row and the last it can start at.
     pub list_first: i32,
     pub list_last: i32,
+    /// The reminders as last drawn (a press finishes the one it shows).
+    pub todo: Vec<String>,
     /// The weather as the host last read it (`otb_system::weather::Weather`).
     pub weather: crate::tiles_weather::WeatherView,
     /// The dock's pinned apps in its order, each with its icon once decoded (made on this widget's canvas).
@@ -103,6 +105,11 @@ impl WidgetTile {
             "photo" => c >= 2 && r >= 2,
             _ => false,
         }
+    }
+
+    /// The `index`th reminder as last drawn.
+    pub fn todo_shown(&self, index: usize) -> Option<String> {
+        self.todo.get(index).cloned()
     }
 
     /// The next redraw in milliseconds from `now` (`NextChange`): clocks and calendars with the minute.

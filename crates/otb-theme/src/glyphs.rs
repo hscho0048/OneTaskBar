@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1PathGeometry,
 };
 use windows_numerics::Vector2;
-use windows::core::Result as WinResult;
+use windows::core::{Interface, Result as WinResult};
 
 use crate::lru::LruCache;
 
@@ -292,10 +292,14 @@ pub fn figures_to_d2d_geometry(
     }
 }
 
-/// Owned LRU cache of parsed SVG glyph geometries invalidated on `DeviceGeneration` change.
+/// Owned LRU cache of parsed SVG glyph geometries invalidated on `DeviceGeneration` change, and the round-capped
+/// stroke style the named glyphs draw with. Both belong to the factory that made them: the cache holds that factory
+/// (so its address cannot be reused by another) and starts over when given a different one.
 pub struct GlyphPathCache {
     generation: DeviceGeneration,
     lru: LruCache<&'static str, ID2D1PathGeometry>,
+    factory: Option<ID2D1Factory1>,
+    round: Option<windows::Win32::Graphics::Direct2D::ID2D1StrokeStyle>,
 }
 
 impl Default for GlyphPathCache {
@@ -309,7 +313,30 @@ impl GlyphPathCache {
         Self {
             generation: DeviceGeneration::default(),
             lru: LruCache::new(capacity),
+            factory: None,
+            round: None,
         }
+    }
+
+    /// Starts over when `factory` is not the one the cached objects came from.
+    fn bind_factory(&mut self, factory: &ID2D1Factory1) {
+        if self.factory.as_ref().is_none_or(|f| f.as_raw() != factory.as_raw()) {
+            self.lru.clear();
+            self.round = None;
+            self.factory = Some(factory.clone());
+        }
+    }
+
+    /// The round caps and joins stroke style of `factory`, made once.
+    pub fn round_stroke(&mut self, factory: &ID2D1Factory1) -> Option<windows::Win32::Graphics::Direct2D::ID2D1StrokeStyle> {
+        use windows::Win32::Graphics::Direct2D::{D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND, D2D1_STROKE_STYLE_PROPERTIES1};
+        self.bind_factory(factory);
+        if self.round.is_none() {
+            let props = D2D1_STROKE_STYLE_PROPERTIES1 { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, dashCap: D2D1_CAP_STYLE_ROUND, lineJoin: D2D1_LINE_JOIN_ROUND, ..Default::default() };
+            // SAFETY: a stroke style from the live factory.
+            self.round = unsafe { factory.CreateStrokeStyle(&props, None) }.ok().and_then(|s| s.cast().ok());
+        }
+        self.round.clone()
     }
 
     pub fn bind_generation(&mut self, generation: DeviceGeneration) {
@@ -334,6 +361,7 @@ impl GlyphPathCache {
         factory: &ID2D1Factory1,
         svg: &'static str,
     ) -> WinResult<ID2D1PathGeometry> {
+        self.bind_factory(factory);
         if let Some(hit) = self.lru.get(&svg) {
             return Ok(hit.clone());
         }
@@ -355,6 +383,8 @@ impl GlyphPathCache {
 
     pub fn clear(&mut self) {
         self.lru.clear();
+        self.round = None;
+        self.factory = None;
     }
 }
 
