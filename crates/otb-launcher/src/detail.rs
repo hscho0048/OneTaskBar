@@ -102,6 +102,8 @@ pub struct Detail {
     scan: Option<(Instant, Instant)>,
     /// The network a connection was asked for, until the list shows it connected or Windows says why not.
     joining: Option<String>,
+    /// Networks whose last attempt failed: pressed again, they ask the password even with a profile.
+    failed: Vec<String>,
     window: isize,
     scroll: f32,
     list_height: f32,
@@ -154,6 +156,7 @@ impl Detail {
             blink_at: None,
             scan: None,
             joining: None,
+            failed: Vec::new(),
             window: 0,
             scroll: 0.0,
             list_height: 0.0,
@@ -222,7 +225,8 @@ impl Detail {
     /// password.
     fn select(&mut self, index: usize) {
         let Some(network) = self.wifi.networks.get(index) else { return };
-        if network.connected || !network.secure || !network.profile_name.is_empty() {
+        let retry = self.failed.contains(&network.name);
+        if network.connected || !network.secure || (!network.profile_name.is_empty() && !retry) {
             self.connect(index);
             return;
         }
@@ -236,7 +240,8 @@ impl Detail {
     /// Joins (or, connected, leaves) the network with the password typed, then zeroes it.
     fn connect(&mut self, index: usize) {
         let Some(network) = self.wifi.networks.get(index).cloned() else { return };
-        let password = Zeroizing::new(if self.asking == Some(index) { self.field.borrow().committed().to_owned() } else { String::new() });
+        let typed = self.asking == Some(index);
+        let password = Zeroizing::new(if typed { self.field.borrow().committed().to_owned() } else { String::new() });
         self.forget_password();
         let command = if network.connected {
             self.status = otb_i18n::t("연결 해제 중…");
@@ -248,7 +253,8 @@ impl Detail {
             WifiCommand::Connect(WifiConnectRequest {
                 name: network.name,
                 ssid: network.ssid,
-                profile_name: (!network.profile_name.is_empty()).then_some(network.profile_name),
+                // A password typed makes the profile anew (over a failed one of the same name).
+                profile_name: (!network.profile_name.is_empty() && !typed).then_some(network.profile_name),
                 auth,
                 password,
             })
@@ -272,10 +278,16 @@ impl Detail {
     fn take_wifi(&mut self, next: WifiState) {
         if !next.notice.is_empty() && next.notice != self.wifi.notice {
             self.status = next.notice.clone();
+            if let Some(name) = self.joining.take()
+                && !self.failed.contains(&name)
+            {
+                self.failed.push(name);
+            }
             (self.joining, self.scan) = (None, None);
         } else if let Some(name) = &self.joining
             && next.networks.iter().any(|n| n.connected && n.name == *name)
         {
+            self.failed.retain(|n| n != name);
             self.status.clear();
             self.joining = None;
         } else if self.scan.is_some() && next.networks != self.wifi.networks {
@@ -725,7 +737,19 @@ mod tests {
         assert!(d.status.is_empty() && d.joining.is_none());
         let mut refused = d.wifi.clone();
         refused.notice = "네트워크 보안 키가 올바르지 않습니다.".into();
+        refused.networks[0].connected = false;
+        d.wifi.networks[0].connected = false;
+        d.select(0);
+        assert_eq!(d.asking, None, "a saved network joins at once");
         d.take_wifi(refused);
         assert_eq!(d.status, "네트워크 보안 키가 올바르지 않습니다.");
+        d.select(0);
+        assert_eq!(d.asking, Some(0), "a saved network whose attempt failed asks its password again");
+        d.field.borrow_mut().insert("right", 0);
+        d.key(VK_RETURN.0);
+        let mut joined = d.wifi.clone();
+        joined.networks[0].connected = true;
+        d.take_wifi(joined);
+        assert!(d.failed.is_empty(), "joined: the profile is trusted again");
     }
 }

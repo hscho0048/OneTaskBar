@@ -15,7 +15,8 @@ use windows::Win32::NetworkManagement::WiFi::{
     WLAN_NOTIFICATION_SOURCE_MSM, WLAN_NOTIFICATION_SOURCE_NONE, WlanCloseHandle, WlanEnumInterfaces, WlanFreeMemory,
     WlanOpenHandle, WlanQueryInterface, WlanRegisterNotification, wlan_interface_state_connected, WLAN_AVAILABLE_NETWORK_CONNECTED,
     WLAN_AVAILABLE_NETWORK_LIST, WLAN_CONNECTION_PARAMETERS, WLAN_PROFILE_USER, WlanConnect, WlanDisconnect, WlanGetAvailableNetworkList,
-    WlanScan, WlanSetProfile, dot11_BSS_type_any, wlan_connection_mode_profile, wlan_notification_acm_scan_complete,
+    WlanScan, WlanSetProfile, dot11_BSS_type_any, WLAN_CONNECTION_NOTIFICATION_DATA, WlanDeleteProfile,
+    wlan_notification_acm_connection_attempt_fail, wlan_connection_mode_profile, wlan_notification_acm_scan_complete,
     wlan_notification_acm_scan_fail,
     wlan_intf_opcode_current_connection, wlan_notification_acm_connection_complete, wlan_notification_acm_disconnected,
     wlan_notification_acm_interface_arrival, wlan_notification_acm_interface_removal, wlan_notification_msm_connected,
@@ -74,6 +75,9 @@ pub enum WifiCommand {
     Disconnect,
     /// Join a network (its stored profile, else one made from the passphrase).
     Connect(WifiConnectRequest),
+    /// Windows' end of a connection attempt (`wlanReasonCode`, 0 when it joined); sent by the WLAN notice.
+    #[doc(hidden)]
+    Finished { profile: String, reason: u32 },
 }
 
 /// Never prints the passphrase.
@@ -83,6 +87,7 @@ impl std::fmt::Debug for WifiCommand {
             Self::RefreshScan => f.write_str("RefreshScan"),
             Self::Disconnect => f.write_str("Disconnect"),
             Self::Connect(req) => write!(f, "Connect({:?})", req.name),
+            Self::Finished { profile, reason } => write!(f, "Finished({profile:?}, {reason})"),
         }
     }
 }
@@ -205,6 +210,11 @@ pub trait WifiBackend: Send + 'static {
 pub struct Win32WifiBackend {
     /// What the last scan or connection attempt reported.
     notice: String,
+    /// The profiles Windows had at the last read.
+    profiles: Vec<String>,
+    /// A profile made here from a passphrase whose first attempt has not ended: removed again if it fails, so a
+    /// wrong password is not kept as a saved network.
+    fresh: Option<String>,
     client: Option<HANDLE>,
     /// The notice callback's context; freed after the callback is unregistered and the handle closed.
     context: Option<Box<Sender<BusCmd<WifiCommand>>>>,
@@ -234,6 +244,19 @@ unsafe extern "system" fn wlan_notice(data: *mut L2_NOTIFICATION_DATA, context: 
     // SAFETY: the WLAN service passes its notice and the context registered in `attach`, alive until `detach`.
     let (notice, wake) = unsafe { (&*data, &*(context as *const Sender<BusCmd<WifiCommand>>)) };
     let code = notice.NotificationCode as i32;
+    let ended = [wlan_notification_acm_connection_complete.0, wlan_notification_acm_connection_attempt_fail.0].contains(&code);
+    if notice.NotificationSource == WLAN_NOTIFICATION_SOURCE_ACM
+        && ended
+        && !notice.pData.is_null()
+        && notice.dwDataSize as usize >= std::mem::offset_of!(WLAN_CONNECTION_NOTIFICATION_DATA, strProfileXml)
+    {
+        // SAFETY: for these two codes the data is a `WLAN_CONNECTION_NOTIFICATION_DATA` of at least that size.
+        let data = unsafe { &*(notice.pData as *const WLAN_CONNECTION_NOTIFICATION_DATA) };
+        let length = data.strProfileName.iter().position(|&c| c == 0).unwrap_or(data.strProfileName.len());
+        let profile = String::from_utf16_lossy(&data.strProfileName[..length]);
+        let _ = wake.try_send(BusCmd::User(WifiCommand::Finished { profile, reason: data.wlanReasonCode }));
+        return;
+    }
     let relevant = if notice.NotificationSource == WLAN_NOTIFICATION_SOURCE_ACM {
         [
             wlan_notification_acm_connection_complete,
@@ -284,6 +307,28 @@ fn error_text(code: u32) -> String {
     let text = windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(code)).message();
     let text = text.trim_end().to_string();
     if text.is_empty() { format!("{} {code}", otb_i18n::t("오류")) } else { text }
+}
+
+/// Whether an attempt's end removes its profile: only the one made here for that attempt, and only on failure
+/// (`ConnectWifi` kept it; a wrong password would then be offered as a saved network). The end of that attempt,
+/// either way, makes the profile the user's.
+fn forget_after(fresh: &mut Option<String>, profile: &str, reason: u32) -> bool {
+    if fresh.as_deref() != Some(profile) {
+        return false;
+    }
+    *fresh = None;
+    reason != 0
+}
+
+/// Windows' words for a connection's reason code.
+fn reason_text(reason: u32) -> String {
+    // The crate's wrapper hands Windows a shared slice to write into; this one passes a writable buffer.
+    windows_core::link!("wlanapi.dll" "system" fn WlanReasonCodeToString(code: u32, size: u32, buffer: *mut u16, reserved: *const core::ffi::c_void) -> u32);
+    let mut buffer = [0u16; 256];
+    // SAFETY: Windows writes at most the buffer's length, NUL-terminated.
+    unsafe { WlanReasonCodeToString(reason, buffer.len() as u32, buffer.as_mut_ptr(), std::ptr::null()) };
+    let length = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    String::from_utf16_lossy(&buffer[..length]).trim_end().to_string()
 }
 
 /// One entry per name (the connected one, else one with a profile), the connected first, then by signal
@@ -374,6 +419,8 @@ impl Win32WifiBackend {
                 wide.extend(xml.encode_utf16());
                 wide.push(0);
                 let mut reason = 0u32;
+                // A per-user profile (as `ConnectWifi`): no administrator needed, the passphrase not shared with
+                // the PC's other users.
                 // SAFETY: the NUL-terminated profile outlives the call on an open client.
                 let code = unsafe { WlanSetProfile(client, adapter, WLAN_PROFILE_USER, windows::core::PCWSTR(wide.as_ptr()), None, true, None, &mut reason) };
                 if code != ERROR_SUCCESS.0 {
@@ -458,6 +505,7 @@ impl WifiBackend for Win32WifiBackend {
             WlanFreeMemory(list.cast());
             if let Some(adapter) = Self::adapter(client) {
                 state.networks = Self::networks(client, &adapter);
+                self.profiles = state.networks.iter().filter(|n| !n.profile_name.is_empty()).map(|n| n.profile_name.clone()).collect();
             }
         }
         state.notice = self.notice.clone();
@@ -488,9 +536,26 @@ impl WifiBackend for Win32WifiBackend {
                 }
             }
             WifiCommand::Connect(req) => {
+                // A profile made here (none of that name before) is the user's only once an attempt with it ends well.
+                let making = req.profile_name.as_deref().is_none_or(str::is_empty) && !self.profiles.contains(&req.name);
+                self.fresh = making.then(|| req.name.clone());
                 if let Err(text) = Self::connect(client, &adapter, &req) {
+                    if let Some(made) = self.fresh.take() {
+                        // SAFETY: removes the profile set for this attempt on the open client.
+                        let _ = unsafe { WlanDeleteProfile(client, &adapter, &windows::core::HSTRING::from(made.as_str()), None) };
+                    }
                     tracing::warn!(network = %req.name, "Wi-Fi connection refused");
                     self.notice = text;
+                }
+            }
+            WifiCommand::Finished { profile, reason } => {
+                if forget_after(&mut self.fresh, &profile, reason) {
+                    // SAFETY: removes the profile this attempt made on the open client.
+                    let _ = unsafe { WlanDeleteProfile(client, &adapter, &windows::core::HSTRING::from(profile.as_str()), None) };
+                    tracing::warn!(network = %profile, reason, "Wi-Fi attempt failed; its new profile was removed");
+                    self.notice = format!("{} {}", reason_text(reason), otb_i18n::t("저장하지 않았습니다. 비밀번호를 다시 입력해 주세요."));
+                } else if reason != 0 {
+                    self.notice = reason_text(reason);
                 }
             }
         }
@@ -635,7 +700,7 @@ impl WifiBackend for FakeWifiBackend {
                     n.connected = n.name == req.name;
                 }
             }
-            WifiCommand::RefreshScan => {}
+            WifiCommand::RefreshScan | WifiCommand::Finished { .. } => {}
         }
     }
 
@@ -662,6 +727,19 @@ mod tests {
             password: Zeroizing::new("hunter2".into()),
         });
         assert!(!format!("{cmd:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn only_a_profile_made_for_a_failed_attempt_is_removed() {
+        let mut fresh = Some("Home".to_string());
+        assert!(!forget_after(&mut fresh, "Office", 13), "another network's end leaves it");
+        assert!(forget_after(&mut fresh, "Home", 13), "the new profile and a failure: removed");
+        assert_eq!(fresh, None);
+        let mut fresh = Some("Home".to_string());
+        assert!(!forget_after(&mut fresh, "Home", 0), "joined: it is the user's");
+        assert!(!forget_after(&mut fresh, "Home", 13), "a later failure keeps a profile that once worked");
+        let mut existing = None;
+        assert!(!forget_after(&mut existing, "Office", 13), "a profile from before is never removed");
     }
 
     #[test]
