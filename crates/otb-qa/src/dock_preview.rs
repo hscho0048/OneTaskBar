@@ -32,7 +32,7 @@ fn sample_items() -> Vec<DockItem> {
     // (placeholder) and a packaged app; one unpinned running.
     let app = |exe: &str, pinned: bool, windows: Vec<usize>| DockItem {
         windows,
-        ..DockItem::new(Pin { key: exe.into(), executable: exe.into(), ..Default::default() }, pinned)
+        ..DockItem::new(Pin { key: exe.into(), name: exe.rsplit('\\').next().unwrap_or(exe).trim_end_matches(".exe").into(), executable: exe.into(), ..Default::default() }, pinned)
     };
     vec![
         app(r"C:\Windows\explorer.exe", true, vec![1]),
@@ -66,6 +66,9 @@ pub fn run(args: &[String]) -> i32 {
     let auto_hide = args.iter().any(|a| a == "--auto-hide");
     // `--more`: two apps on the pill, the rest behind "more", whose panel is clicked open after a second.
     let more = args.iter().any(|a| a == "--more");
+    // `--tip`: rests on the app with no windows; its name tooltip must show after 400 ms.
+    let tip = args.iter().any(|a| a == "--tip");
+    let mut tip_state = 0u8;
     // `--dex`: the Dex bar (always at the bottom).
     let dex = args.iter().any(|a| a == "--dex");
     // `--edge N`: DockEdge 0 left, 1 top, 2 right, 3 bottom (default).
@@ -251,6 +254,20 @@ pub fn run(args: &[String]) -> i32 {
             more_reported = true;
             println!("more panel open: {}", dock.overflow_open());
         }
+        if tip && tip_state == 0 && started.elapsed() >= Duration::from_secs(1) {
+            tip_state = 1;
+            let at = (((dock.layout().item_x(2) + 23.0) * scale) as i32, (20.0 * scale) as i32);
+            dock.inject(Piece::Apps, windows::Win32::UI::WindowsAndMessaging::WM_MOUSEMOVE, at.0, at.1);
+            println!("tip: rested on app 2 (no windows)");
+        }
+        if tip && tip_state == 1 && started.elapsed() >= Duration::from_millis(1300) {
+            tip_state = 2;
+            println!("tip after 300 ms: {}", dock.tip_shown());
+        }
+        if tip && tip_state == 2 && started.elapsed() >= Duration::from_millis(1600) {
+            tip_state = 3;
+            println!("tip after 600 ms: {}", dock.tip_shown());
+        }
         if auto_hide && away_reported && !revealed_reported && started.elapsed() >= Duration::from_millis(3500) {
             revealed_reported = true;
             println!("after the strip's notice: away={}", dock.away());
@@ -284,7 +301,7 @@ pub fn run(args: &[String]) -> i32 {
         wakes += 1;
         let left = until.saturating_duration_since(Instant::now());
         let mut wait = dock.next_wake().map_or(left, |w| w.min(left));
-        if (auto_hide && !revealed_reported) || (more && !more_reported) {
+        if (auto_hide && !revealed_reported) || (more && !more_reported) || (tip && tip_state < 3) {
             // The checks below run on their own clock; the dock alone would sleep on.
             wait = wait.min(Duration::from_millis(100));
         }

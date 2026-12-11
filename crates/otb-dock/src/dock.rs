@@ -187,6 +187,10 @@ pub struct Dock {
     /// The hidden apps panel, made on first use, and when resting on "more" opens it.
     overflow: Option<crate::overflow::OverflowPanel>,
     more_at: Option<Instant>,
+    /// The resting app's name tooltip: the app under the pointer and when its tip shows.
+    tip: Option<crate::tip::Tip>,
+    tip_item: Option<usize>,
+    tip_at: Option<Instant>,
     /// Away when a full-screen app concealed the dock (it returns the same way).
     was_away: bool,
 }
@@ -264,6 +268,9 @@ impl Dock {
             reveal_pending: false,
             overflow: None,
             more_at: None,
+            tip: None,
+            tip_item: None,
+            tip_at: None,
             was_away: false,
         })
     }
@@ -720,12 +727,50 @@ impl Dock {
         let _ = self.surfaces.paint_overflow(comp, device, panel, &shown, self.dark_ink[1]);
     }
 
+    /// The resting app's name tooltip is showing.
+    pub fn tip_shown(&self) -> bool {
+        self.tip.as_ref().is_some_and(crate::tip::Tip::shown)
+    }
+
     /// The hidden apps panel is on screen.
     pub fn overflow_open(&self) -> bool {
         self.overflow.as_ref().is_some_and(|o| o.open())
     }
 
+    /// The pointer rests on `hit` (`PreviewHover`): a new app hides the tip and, if it has no windows, asks for
+    /// one in 400 ms; anything else (another key, leaving, a press, a drag) just hides it.
+    fn follow_tip(&mut self, hit: Option<ItemHit>) {
+        let item = match hit {
+            Some(ItemHit::App(i)) if self.drag.is_none() => Some(i),
+            _ => None,
+        };
+        if item == self.tip_item && hit.is_some() {
+            return;
+        }
+        self.tip_item = item;
+        self.tip_at = item.filter(|i| self.items.get(*i).is_some_and(|it| it.windows.is_empty())).map(|_| Instant::now() + crate::tip::DELAY);
+        if let Some(tip) = &mut self.tip {
+            tip.hide();
+        }
+    }
+
+    fn show_tip(&mut self) {
+        self.tip_at = None;
+        let Some(name) = self.tip_item.and_then(|i| self.items.get(i)).map(|it| it.pin.name.clone()).filter(|n| !n.is_empty()) else { return };
+        if self.tip.is_none() {
+            self.tip = crate::tip::Tip::new(self.hwnd(Piece::Apps));
+        }
+        let mut pointer = POINT::default();
+        // SAFETY: plain cursor read.
+        let _ = unsafe { GetCursorPos(&mut pointer) };
+        let below = self.metrics.edge == crate::layout::Edge::Top;
+        if let Some(tip) = &mut self.tip {
+            tip.show(&name, pointer, below);
+        }
+    }
+
     fn end_overflow(&mut self) {
+        self.follow_tip(None);
         self.more_at = None;
         if let Some(panel) = &mut self.overflow {
             panel.end();
@@ -736,7 +781,7 @@ impl Dock {
     pub fn next_wake(&self) -> Option<Duration> {
         let now = Instant::now();
         let panel = self.overflow.as_ref().and_then(|o| o.deadline());
-        [self.clock_due, self.hide_at, self.more_at, panel].into_iter().flatten().min().map(|due| due.saturating_duration_since(now))
+        [self.clock_due, self.hide_at, self.more_at, panel, self.tip_at].into_iter().flatten().min().map(|due| due.saturating_duration_since(now))
     }
 
     /// Queues a pointer message as if its window had received it (without the OS's leave tracking, which ends a
@@ -815,6 +860,11 @@ impl Dock {
             if let Some(window) = feeds.take_foreground() {
                 feeds.input.request();
                 self.set_foreground(window);
+                // Focus went elsewhere (Alt+Tab): the panel does not stay open under a resting pointer. The panel
+                // never takes the foreground itself (no-activate).
+                if let Some(panel) = &mut self.overflow {
+                    panel.close(self.motion.style());
+                }
             }
         }
         let now = Instant::now();
@@ -827,6 +877,9 @@ impl Dock {
         self.step_presence(dt);
         if self.more_at.is_some_and(|at| Instant::now() >= at) {
             self.toggle_overflow(comp, device);
+        }
+        if self.tip_at.is_some_and(|at| Instant::now() >= at) {
+            self.show_tip();
         }
         let motion = self.motion.style();
         if let Some(pick) = self.overflow.as_mut().and_then(|panel| panel.frame(dt, motion)) {
@@ -955,9 +1008,17 @@ impl Dock {
             return;
         }
         let action = match (piece, message) {
-            (Piece::Apps, WM_MOUSEMOVE) => self.motion.apps_move(self.layout.hit_item(dip), &self.items),
-            (Piece::Apps, WM_MOUSELEAVE) => self.motion.apps_leave(&self.items),
+            (Piece::Apps, WM_MOUSEMOVE) => {
+                let hit = self.layout.hit_item(dip);
+                self.follow_tip(Some(hit));
+                self.motion.apps_move(hit, &self.items)
+            }
+            (Piece::Apps, WM_MOUSELEAVE) => {
+                self.follow_tip(None);
+                self.motion.apps_leave(&self.items)
+            }
             (Piece::Apps, WM_LBUTTONDOWN) => {
+                self.follow_tip(None);
                 if self.motion.apps_down(self.layout.hit_item(dip), &self.items) {
                     self.press_at = Some((x, y));
                     // SAFETY: captures to this dock's window while the button is held.
