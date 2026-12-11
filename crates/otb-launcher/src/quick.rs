@@ -4,7 +4,9 @@
 //! sliders, single toggles and shortcuts, the media row); the battery, "배치 편집" and "알림" at the bottom. It opens
 //! with the Appear motion and watches its sources only while open.
 //!
-//! ponytail: edit mode (moving and sizing widgets, the picker), the group's unfold motion, the two-row media card,
+//! Edit mode is in `quick/edit.rs`.
+//!
+//! ponytail: the group's unfold motion, the two-row media card,
 //! the Samsung settings key, the power-mode switch and power saving (its Windows page opens instead) and automatic start come in the next slices.
 
 use std::collections::HashMap;
@@ -23,6 +25,8 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_LBUTTONDOWN, WM_L
 use windows::core::Result as WinResult;
 
 use crate::panel::{Painter, PanelContent, Placing};
+
+mod edit;
 use crate::quick_model::{self, QuickLayout, QuickOrder};
 
 const WIDTH: f32 = 380.0;
@@ -168,6 +172,21 @@ pub struct Quick {
     group: Rect,
     requests: Vec<QuickRequest>,
     close: bool,
+    /// "배치 편집": editing the board, its group's contents, the list of hidden items; the drag under way.
+    editing: bool,
+    contents: bool,
+    picking: bool,
+    drag: Option<edit::Drag>,
+    /// Each widget's and group toggle's place as last drawn (panel DIPs), for the drags.
+    frames: Vec<(String, Rect)>,
+    member_rects: Vec<(String, Rect)>,
+    step: f32,
+    row_step: f32,
+    pickable: Vec<String>,
+    pick_rows: f32,
+    pick_view: f32,
+    pick_scroll: f32,
+    pick_box: Rect,
     next_second: Option<Instant>,
 }
 
@@ -203,8 +222,31 @@ impl Quick {
             group: Rect::from_ltrb(0.0, 0.0, 0.0, 0.0),
             requests: Vec::new(),
             close: false,
+            editing: false,
+            contents: false,
+            picking: false,
+            drag: None,
+            frames: Vec::new(),
+            member_rects: Vec::new(),
+            step: 0.0,
+            row_step: 0.0,
+            pickable: Vec::new(),
+            pick_rows: 0.0,
+            pick_view: 0.0,
+            pick_scroll: 0.0,
+            pick_box: Rect::from_ltrb(0.0, 0.0, 0.0, 0.0),
             next_second: None,
         }
+    }
+
+    /// Previews (`ProbeEdit`): edit mode (1), the group's contents (2) or the list of hidden items (3); nothing is
+    /// saved unless something is dragged or pressed.
+    pub fn probe_edit(&mut self, stage: u8) {
+        self.set_editing(true);
+        if stage == 2 {
+            self.set_contents(true);
+        }
+        self.picking = stage == 3;
     }
 
     /// Do-not-disturb as last read (available, on).
@@ -431,7 +473,7 @@ impl Quick {
             let pill = Rect::from_ltrb(LEFT + 3.0, footer + 3.0, LEFT + 3.0 + 62.0, footer + 28.0);
             p.press(BATTERY, pill, |p| p.battery(pill, Some(level), connected))?;
         }
-        let edit_text = otb_i18n::t("배치 편집");
+        let edit_text = otb_i18n::t(if self.editing { "완료" } else { "배치 편집" });
         let edit_w = p.text_width(&edit_text, 11.0, 400) + 20.0;
         let edit = Rect::from_ltrb((p.width - edit_w) / 2.0, footer, (p.width + edit_w) / 2.0, footer + FOOTER);
         p.press(EDIT, edit, |p| {
@@ -452,7 +494,8 @@ impl Quick {
         let inner = p.width - LEFT - RIGHT;
         let step = (inner + GAP) / 4.0;
         let row_step = CONTROL.min(step - GAP) + GAP;
-        let media_idle = !self.media.active || self.media.title.is_empty();
+        (self.step, self.row_step) = (step, row_step);
+        let media_idle = (!self.media.active || self.media.title.is_empty()) && !self.editing;
         let presented = self.board.presented(media_idle, if self.expanded { self.group_rows() } else { 0 });
         self.shown = presented.items.into_iter().filter(|s| !s.hidden).collect();
         let rows = self.shown.iter().map(|s| s.y + s.rows).max().unwrap_or(0);
@@ -462,8 +505,15 @@ impl Quick {
         self.sliders = [Rect::from_ltrb(0.0, 0.0, 0.0, 0.0); 2];
         let shown = self.shown.clone();
         let scroll = self.scroll;
+        self.frames.clear();
+        self.member_rects.clear();
+        // The widget being dragged is drawn last, over the others.
+        let dragged = self.drag.as_ref().filter(|d| !d.member).map(|d| d.key.clone());
+        let mut order: Vec<usize> = (0..shown.len()).collect();
+        order.sort_by_key(|&i| Some(&shown[i].key) == dragged.as_ref());
         p.clipped(self.view, |p| {
-            for (i, slot) in shown.iter().enumerate() {
+            for i in order {
+                let slot = &shown[i];
                 let w = if slot.columns == 1 { (step - GAP).min(row_step - GAP) } else { slot.columns as f32 * step - GAP };
                 let left = LEFT + slot.x as f32 * step + if slot.columns == 1 { (step - GAP - w) / 2.0 } else { 0.0 };
                 let y = top + slot.y as f32 * row_step - scroll;
@@ -471,7 +521,22 @@ impl Quick {
                 if rect.bottom < top || rect.top > bottom {
                     continue;
                 }
-                self.draw_widget(p, slot, i, rect)?;
+                self.frames.push((slot.key.clone(), rect));
+                if !self.editing {
+                    self.draw_widget(p, slot, i, rect)?;
+                    continue;
+                }
+                // QuickWidgetFrame.Editing: the body dims to 72 % and takes no clicks; the group stays itself while
+                // its contents are edited.
+                if self.contents && slot.key == "toggles" {
+                    self.draw_widget(p, slot, i, rect)?;
+                } else {
+                    p.inert = true;
+                    let drawn = p.faded(0.72, |p| self.draw_widget(p, slot, i, rect));
+                    p.inert = false;
+                    drawn?;
+                }
+                self.draw_edit_frame(p, slot, i, rect)?;
             }
             Ok(())
         })
@@ -552,7 +617,7 @@ impl Quick {
         let (ink, soft, on_face, on_ink, inactive) = (p.ink(), p.muted(), otb_theme::on_face_color(p.look, 1.0), otb_theme::on_ink_color(p.look, 1.0), flat_inactive(p.look));
         let members = self.members.clone();
         let group_scroll = self.group_scroll;
-        let clip = Rect::from_ltrb(rect.left, rect.top + if tall { 4.0 } else { 0.0 }, rect.right, rect.bottom - if tall { 18.0 } else { 0.0 });
+        let clip = Rect::from_ltrb(rect.left, rect.top + if tall { 4.0 } else { 0.0 }, rect.right, rect.bottom - if self.contents { 28.0 } else if tall { 18.0 } else { 0.0 });
         p.clipped(clip, |p| {
             for (i, key) in members.iter().enumerate().take(visible.max(0) as usize) {
                 let Some(spec) = quick_model::find(key) else { continue };
@@ -564,11 +629,22 @@ impl Quick {
                 }
                 let on = self.on(key);
                 let glyph = if key == "mute" && self.audio.muted { "mute" } else { spec.icon };
+                // The toggle dragged in the group follows the pointer.
+                let (cx, cy) = match &self.drag {
+                    Some(d) if d.member && d.moved && d.key == *key => (d.at.x, d.at.y),
+                    _ => (cx, cy),
+                };
                 let circle = Rect::from_ltrb(cx - size / 2.0, cy - size / 2.0, cx + size / 2.0, cy + size / 2.0);
-                p.press(TOGGLES + i as i32, circle, |p| {
+                let body = |p: &mut Painter<'_, '_>| {
                     p.circle(Point::new(cx, cy), size / 2.0, if on { on_face } else { inactive })?;
                     p.named(glyph, Point::new(cx, cy), size * 0.5, if on { on_ink } else { ink }, None)
-                })?;
+                };
+                if self.contents {
+                    self.member_rects.push((key.clone(), Rect::from_ltrb(cx - cell / 2.0, cy - size / 2.0, cx + cell / 2.0, cy + size / 2.0 + if tall { 22.0 } else { 0.0 })));
+                    body(p)?;
+                } else {
+                    p.press(TOGGLES + i as i32, circle, body)?;
+                }
                 if tall {
                     let name = otb_i18n::t(spec.title);
                     p.label(&name, 11.0, 400, TextAlign::Center, Rect::from_ltrb(cx - cell / 2.0, cy + size / 2.0 + 6.0, cx + cell / 2.0, cy + size / 2.0 + 22.0), soft)?;
@@ -580,6 +656,12 @@ impl Quick {
         if members.is_empty() {
             let hint = otb_i18n::t("단독 토글에서 ‘그룹에 넣기’를 선택하세요");
             p.label(&hint, 11.0, 400, TextAlign::Center, rect, soft)?;
+        }
+        if self.contents {
+            // While the contents are edited the bar is a word that goes back.
+            let back = Rect::from_ltrb(mid - 80.0, rect.bottom - 24.0, mid + 80.0, rect.bottom - 1.0);
+            let word = otb_i18n::t("크기 조절로 돌아가기");
+            return p.press(EXPAND, back, |p| p.label(&word, 11.0, 400, TextAlign::Center, back, ink));
         }
         let handle = Rect::from_ltrb(mid - 26.0, rect.bottom - 13.0, mid + 26.0, rect.bottom);
         let bar = otb_theme::wash_color(p.look, 0x88 as f32 / 255.0);
@@ -667,6 +749,7 @@ impl PanelContent for Quick {
         self.windows_dark = otb_theme::WindowsLook::read().apps_dark;
         self.installed = find_apps(&self.store);
         (self.expanded, self.scroll, self.group_scroll, self.dragging, self.close) = (false, 0.0, 0.0, None, false);
+        (self.editing, self.contents, self.picking, self.drag) = (false, false, false, None);
         // The sources, while open only; their first states come with the subscriptions.
         let wake = self.waker();
         self.subs.audio = self.services.audio.as_ref().map(|s| s.subscribe_with_wake(Arc::clone(&wake)));
@@ -680,6 +763,8 @@ impl PanelContent for Quick {
     }
 
     fn left(&mut self) {
+        self.end_drag(true);
+        self.picking = false;
         self.subs = Subs::default();
         self.next_second = None;
         self.dragging = None;
@@ -745,10 +830,26 @@ impl PanelContent for Quick {
     fn content(&mut self, p: &mut Painter<'_, '_>) -> WinResult<()> {
         self.draw_header(p)?;
         let footer = self.draw_footer(p)?;
-        self.draw_board(p, TOP + HEADER + HEADER_GAP, footer - FOOTER_GAP)
+        let mut top = TOP + HEADER + HEADER_GAP;
+        if self.editing {
+            self.draw_edit_hint(p, top)?;
+            top += edit::HINT_HEIGHT;
+        }
+        self.draw_board(p, top, footer - FOOTER_GAP)?;
+        if self.picking {
+            self.draw_picker(p, footer - FOOTER_GAP)?;
+        }
+        Ok(())
     }
 
     fn pointer(&mut self, message: u32, at: Point) -> bool {
+        if (self.editing || self.picking) && self.edit_pointer(message, at) {
+            return true;
+        }
+        if self.editing && message == WM_LBUTTONDOWN {
+            // The sliders take no drags while the board is edited.
+            return false;
+        }
         let inside = |r: &Rect| r.width() > 0.0 && at.x >= r.left && at.x < r.right && at.y >= r.top && at.y < r.bottom;
         match message {
             WM_LBUTTONDOWN => {
@@ -778,6 +879,10 @@ impl PanelContent for Quick {
     fn wheel(&mut self, delta: i16, at: Point) -> bool {
         let inside = |r: &Rect| at.x >= r.left && at.x < r.right && at.y >= r.top && at.y < r.bottom;
         let step = f32::from(delta) / 120.0 * 48.0;
+        if self.picking {
+            self.pick_scroll = (self.pick_scroll - step).clamp(0.0, (self.pick_rows - self.pick_view).max(0.0));
+            return true;
+        }
         // QuickSliderScroll: the wheel over a slider changes it.
         if self.preference("QuickSliderScroll", false)
             && let Some(which) = (0..2).find(|&i| inside(&self.sliders[i]))
@@ -813,8 +918,11 @@ impl PanelContent for Quick {
     }
 
     fn pressed(&mut self, id: i32) {
+        if self.edit_pressed(id) {
+            return;
+        }
         match id {
-            TOGGLES.. => {
+            TOGGLES..edit::REMOVE => {
                 if let Some(key) = self.members.get((id - TOGGLES) as usize).cloned() {
                     self.toggle(&key);
                 }
@@ -830,10 +938,12 @@ impl PanelContent for Quick {
                     self.shortcut(&slot.key);
                 }
             }
+            EXPAND if self.contents => self.set_contents(false),
             EXPAND => {
                 self.expanded = !self.expanded;
                 self.group_scroll = 0.0;
             }
+            EDIT => self.set_editing(!self.editing),
             CLOCK => self.requests.push(QuickRequest::Calendar),
             NOTICES => self.requests.push(QuickRequest::Notices),
             POWER => self.requests.push(QuickRequest::Power),
@@ -854,10 +964,13 @@ impl PanelContent for Quick {
                 open("ms-settings:sound");
                 self.close = true;
             }
-            // ponytail: edit mode comes with the next slice.
-            EDIT | MEDIA_ART => tracing::debug!(id, "quick key not native yet"),
+            MEDIA_ART => tracing::debug!(id, "quick key not native yet"),
             _ => {}
         }
+    }
+
+    fn back(&mut self) -> bool {
+        self.edit_back()
     }
 
     fn wants_close(&mut self) -> bool {

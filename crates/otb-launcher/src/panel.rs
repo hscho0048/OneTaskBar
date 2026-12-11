@@ -783,7 +783,7 @@ impl<C: PanelContent> Panel<C> {
             // SAFETY: valid device context scaled to DIPs by `Surface::draw`.
             unsafe { ctx.Clear(Some(&to_d2d_color(Color::from_rgba8(0, 0, 0, 0)))) };
             let dc = DrawCtx { ctx, factory, geom_cache, paint_cache, generation };
-            let mut p = Painter { dc, look, width, height, write, formats, glyphs, spots, presses, rise };
+            let mut p = Painter { dc, look, width, height, write, formats, glyphs, spots, presses, rise, inert: false };
             // ponytail: a failed draw keeps the last picture; the next change paints again.
             let _ = content.content(&mut p);
         })?;
@@ -816,6 +816,8 @@ pub struct Painter<'a, 'b> {
     spots: &'b mut Vec<(Rect, i32)>,
     presses: &'b HashMap<i32, ButtonPress>,
     rise: f64,
+    /// While set, [`Painter::press`] only draws (a widget's body in edit mode takes no clicks).
+    pub inert: bool,
 }
 
 impl Painter<'_, '_> {
@@ -909,6 +911,9 @@ impl Painter<'_, '_> {
 
     /// A button: registered for hit testing and drawn with its press scale and opacity.
     pub fn press(&mut self, id: i32, rect: Rect, body: impl FnOnce(&mut Self) -> WinResult<()>) -> WinResult<()> {
+        if self.inert {
+            return body(self);
+        }
         self.spots.push((rect, id));
         let Some(press) = self.presses.get(&id).copied().filter(|p| !p.at_rest()) else {
             return body(self);
@@ -917,6 +922,31 @@ impl Painter<'_, '_> {
         let centre = Point::new((rect.left + rect.right) / 2.0, (rect.top + rect.bottom) / 2.0);
         let local = Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: centre.x * (1.0 - s), M32: centre.y * (1.0 - s) };
         self.layer(local, press.opacity.value, body)
+    }
+
+    /// A place that takes presses without a button's motion (a box whose presses stay inside it).
+    pub fn spot(&mut self, id: i32, rect: Rect) {
+        self.spots.push((rect, id));
+    }
+
+    /// A path's stroke in one colour with its origin at `at` (`QuickResizeGrip`).
+    pub fn curve(&mut self, svg: &'static str, at: Point, width: f32, color: Color) -> WinResult<()> {
+        let geometry: ID2D1Geometry = self.glyphs.get_or_build_for(self.dc.factory, self.dc.generation, svg)?.cast()?;
+        let brush = self.dc.paint_cache.brush(self.dc.ctx, self.dc.generation, color)?;
+        let mut before = Matrix3x2::identity();
+        // SAFETY: draws on the live context; the transform is restored.
+        unsafe {
+            self.dc.ctx.GetTransform(&mut before);
+            self.dc.ctx.SetTransform(&(Matrix3x2::translation(at.x, at.y) * before));
+            self.dc.ctx.DrawGeometry(&geometry, &brush, width, None);
+            self.dc.ctx.SetTransform(&before);
+        }
+        Ok(())
+    }
+
+    /// The outline of a rounded rectangle.
+    pub fn outline(&mut self, rect: Rect, corner: f32, width: f32, color: Color) -> WinResult<()> {
+        otb_theme::stroke_shape(&mut self.dc, rect, CornerShape::g2(corner.max(0.0)), color, width)
     }
 
     /// A top-level row of the content (`Motion.Reveal`): while a Rise opening reveals them, row `index` waits

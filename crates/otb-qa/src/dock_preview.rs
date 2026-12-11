@@ -397,6 +397,11 @@ pub fn run(args: &[String]) -> i32 {
                     eprintln!("quick settings failed: {e}");
                 }
                 println!("quick settings open: {}", panel.visible());
+                // `--quick-edit N`: edit mode (1), the group's contents (2), the list of hidden items (3).
+                if let Some(stage) = args.iter().position(|a| a == "--quick-edit").and_then(|i| args.get(i + 1)).and_then(|n| n.parse().ok()) {
+                    panel.content.probe_edit(stage);
+                    panel.repaint();
+                }
             } else if quick_step == 1 && at >= Duration::from_secs(3) {
                 quick_step = 2;
                 quick_rest = panel.painted();
