@@ -3,6 +3,7 @@
 pub mod layout;
 pub mod paint;
 pub mod state;
+pub mod status;
 pub mod surfaces;
 
 pub const CRATE_NAME: &str = "otb-dock";

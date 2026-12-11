@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 use otb_dock::layout::{ClockMode, DockInputs, DockLayout, PowerSlot};
 use otb_dock::paint::{DockScene, StartGlyph};
 use otb_dock::state::{DockItem, Pin};
+use otb_dock::status::{StatusScene, clock_text, wifi_bars};
+use otb_theme::WifiMark;
 use otb_dock::surfaces::{DockMetrics, DockSurfaces};
 use otb_gfx::{ComApartment, GraphicsDevice, WinComp};
 use otb_theme::ThemeStyle;
@@ -56,7 +58,7 @@ pub fn run(args: &[String]) -> i32 {
         power: PowerSlot::Battery,
         clock_mode: ClockMode::Both,
         clock_widest: 90.0,
-        input_width: 0.0,
+        input_width: 24.0,
         desktop_strip: false,
         extras: 0,
     };
@@ -88,7 +90,20 @@ pub fn run(args: &[String]) -> i32 {
         },
         app(r"C:\Windows\System32\Taskmgr.exe", false, vec![3]),
     ];
-    let scene = DockScene { items: &items, foreground: 1, running_dots: true, start: StartGlyph::Apps, dark_ink: [false; 3] };
+    let (battery, charger) = otb_widgets::battery_pill::system_battery_level();
+    let (time, date) = clock_text(false);
+    let status = StatusScene {
+        wifi: Some((true, WifiMark { bars: wifi_bars(Some(60)), generation: 6, traffic: 1 })),
+        volume: 70,
+        battery,
+        charger,
+        time,
+        date,
+        input_label: "\u{d55c}".into(),
+        notices: 3,
+        ..Default::default()
+    };
+    let scene = DockScene { items: &items, foreground: 1, running_dots: true, start: StartGlyph::Apps, dark_ink: [false; 3], status };
     match dock.show(&mut comp, &device, monitor, &metrics, &layout, &scene) {
         Ok(boxes) => {
             for (piece, r) in boxes {

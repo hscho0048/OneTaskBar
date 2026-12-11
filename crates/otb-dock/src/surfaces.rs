@@ -1,6 +1,6 @@
 //! The dock's three glass pieces (start, apps, status) as composition surfaces: placement from a [`DockLayout`],
 //! glass outline and plate drawing (`native/src/dock/Dock.cpp:279-386`, `Dock::DrawStart/DrawApps/DrawStatus` plates).
-//! The start glyph and apps row are painted on them by [`crate::paint`]; status contents and motion come later.
+//! The start glyph and apps row are painted on them by [`crate::paint`], the status pill by [`crate::status`].
 
 use otb_core::{Color, Rect};
 use otb_gfx::{GraphicsDevice, Surface, WinComp};
@@ -14,6 +14,7 @@ use windows::core::{Interface, Result as WinResult};
 
 use crate::layout::{DockLayout, HEIGHT, START_SIZE};
 use crate::paint::{DockIcons, DockScene, draw_apps, draw_start};
+use crate::status::draw_status;
 
 /// Where the dock sits on its monitor (pixels) and the user's vertical spacing (DIPs).
 #[derive(Debug, Clone, Copy)]
@@ -124,7 +125,7 @@ impl DockSurfaces {
                 let _ = surface.set_glass_outline(comp, device, &geometry);
             }
             surface.set_input_area(bounds);
-            let (factory, generation) = (device.d2d_factory(), device.generation());
+            let (factory, generation, write) = (device.d2d_factory(), device.generation(), device.write_factory());
             surface.draw(comp, |ctx| {
                 // SAFETY: valid device context scaled to DIPs by `Surface::draw`.
                 unsafe { ctx.Clear(Some(&to_d2d_color(Color::from_rgba8(0, 0, 0, 0)))) };
@@ -134,7 +135,7 @@ impl DockSurfaces {
                 let _ = match piece {
                     Piece::Start => draw_start(&mut dc, scene),
                     Piece::Apps => draw_apps(&mut dc, layout, scene, icons, scale),
-                    Piece::Status => Ok(()),
+                    Piece::Status => draw_status(&mut dc, write, layout, &scene.status, scene.dark_ink[2], icons),
                 };
             })?;
             surface.set_plate_opacity(1.0);

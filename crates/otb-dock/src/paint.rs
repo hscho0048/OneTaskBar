@@ -13,12 +13,13 @@ use otb_core::{Color, Point, Rect};
 use otb_gfx::DeviceGeneration;
 use otb_shell::{DecodedIcon, IconCache, IconKey, ShellIconDecoder};
 use parking_lot::Mutex;
-use otb_theme::{CornerShape, DrawCtx, TransformGuard};
+use otb_theme::{CornerShape, DrawCtx, GlyphPathCache, TransformGuard};
+use otb_widgets::text::TextFormatCache;
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID, D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
     D2D1_LINE_JOIN_ROUND, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1, D2D1_STROKE_TRANSFORM_TYPE_NORMAL, ID2D1Bitmap,
-    ID2D1Brush, ID2D1StrokeStyle,
+    ID2D1Brush, ID2D1DeviceContext, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::core::{Interface, Result as WinResult};
@@ -53,6 +54,7 @@ pub struct DockScene<'a> {
     pub start: StartGlyph,
     /// Dark ink per piece (start, apps, status) over a light backdrop (`DockAdaptiveInk`).
     pub dark_ink: [bool; 3],
+    pub status: crate::status::StatusScene,
 }
 
 /// Decoded pixels handed from the worker: `None` marks a source that failed this time.
@@ -65,6 +67,8 @@ pub struct DockIcons {
     bitmaps: HashMap<IconKey, ID2D1Bitmap>,
     generation: DeviceGeneration,
     stroke: Option<ID2D1StrokeStyle>,
+    pub(crate) glyphs: GlyphPathCache,
+    pub(crate) formats: Option<TextFormatCache>,
     pending: HashSet<IconKey>,
     /// Sources that failed, and when; not asked again before `FAILED_ICON_RETRY_TTL`.
     failed: HashMap<IconKey, Instant>,
@@ -101,6 +105,8 @@ impl Default for DockIcons {
             bitmaps: HashMap::new(),
             generation: DeviceGeneration::default(),
             stroke: None,
+            glyphs: GlyphPathCache::new(24),
+            formats: None,
             pending: HashSet::new(),
             failed: HashMap::new(),
             arrivals,
@@ -126,7 +132,7 @@ impl DockIcons {
         self.arrived.swap(false, Ordering::AcqRel)
     }
 
-    fn bind(&mut self, generation: DeviceGeneration) {
+    pub(crate) fn bind(&mut self, generation: DeviceGeneration) {
         if self.generation != generation {
             self.bitmaps.clear();
             self.stroke = None;
@@ -134,7 +140,7 @@ impl DockIcons {
         }
     }
 
-    fn stroke(&mut self, dc: &DrawCtx<'_>) -> WinResult<ID2D1StrokeStyle> {
+    pub(crate) fn stroke(&mut self, dc: &DrawCtx<'_>) -> WinResult<ID2D1StrokeStyle> {
         if let Some(stroke) = &self.stroke {
             return Ok(stroke.clone());
         }
@@ -224,29 +230,30 @@ fn round_stroke(dc: &DrawCtx<'_>) -> WinResult<ID2D1StrokeStyle> {
     unsafe { dc.factory.CreateStrokeStyle(&props, None)? }.cast()
 }
 
-fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
+pub(crate) fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
     D2D_RECT_F { left, top, right, bottom }
 }
 
-fn rounded(r: D2D_RECT_F, radius: f32) -> D2D1_ROUNDED_RECT {
+pub(crate) fn rounded(r: D2D_RECT_F, radius: f32) -> D2D1_ROUNDED_RECT {
     D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }
 }
 
-fn ellipse(x: f32, y: f32, r: f32) -> D2D1_ELLIPSE {
+pub(crate) fn ellipse(x: f32, y: f32, r: f32) -> D2D1_ELLIPSE {
     D2D1_ELLIPSE { point: windows_numerics::Vector2 { X: x, Y: y }, radiusX: r, radiusY: r }
 }
 
 /// Runs `draw` in the 24-unit glyph space scaled to `size` and centred on `center` (`glyphs::Draw`).
-fn in_glyph_space(dc: &DrawCtx<'_>, center: Point, size: f32, draw: impl FnOnce()) {
+pub(crate) fn in_glyph_space<R>(ctx: &ID2D1DeviceContext, center: Point, size: f32, draw: impl FnOnce() -> R) -> R {
     let k = size / 24.0;
     let to_glyph = Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: center.x - size / 2.0, M32: center.y - size / 2.0 };
     // SAFETY: valid context; the previous transform is restored right after.
     unsafe {
         let mut before = Matrix3x2::identity();
-        dc.ctx.GetTransform(&mut before);
-        dc.ctx.SetTransform(&(to_glyph * before));
-        draw();
-        dc.ctx.SetTransform(&before);
+        ctx.GetTransform(&mut before);
+        ctx.SetTransform(&(to_glyph * before));
+        let out = draw();
+        ctx.SetTransform(&before);
+        out
     }
 }
 
@@ -259,7 +266,7 @@ pub fn draw_start(dc: &mut DrawCtx<'_>, scene: &DockScene<'_>) -> WinResult<()> 
     };
     let brush: ID2D1Brush = dc.paint_cache.brush(dc.ctx, dc.generation, colour)?.cast()?;
     let ctx = dc.ctx;
-    in_glyph_space(dc, Point::new(START_SIZE / 2.0, START_SIZE / 2.0), 23.0, || {
+    in_glyph_space(dc.ctx, Point::new(START_SIZE / 2.0, START_SIZE / 2.0), 23.0, || {
         // SAFETY: fills on the live context inside `Surface::draw`.
         unsafe {
             match glyph {
@@ -289,7 +296,7 @@ pub fn draw_apps(dc: &mut DrawCtx<'_>, layout: &DockLayout, scene: &DockScene<'_
     let stroke = icons.stroke(dc)?;
     let middle = HEIGHT / 2.0;
     if layout.search_button {
-        in_glyph_space(dc, Point::new(SEARCH_X + SEARCH_WIDTH / 2.0, middle), 22.0, || {
+        in_glyph_space(dc.ctx, Point::new(SEARCH_X + SEARCH_WIDTH / 2.0, middle), 22.0, || {
             // SAFETY: strokes on the live context.
             unsafe {
                 ctx.DrawEllipse(&ellipse(10.3, 10.3, 6.8), &as_brush, 1.9, Some(&stroke));
@@ -304,7 +311,7 @@ pub fn draw_apps(dc: &mut DrawCtx<'_>, layout: &DockLayout, scene: &DockScene<'_
         });
     }
     if layout.desktops_button {
-        in_glyph_space(dc, Point::new(layout.desktops_x + SEARCH_WIDTH / 2.0, middle), 22.0, || {
+        in_glyph_space(dc.ctx, Point::new(layout.desktops_x + SEARCH_WIDTH / 2.0, middle), 22.0, || {
             // SAFETY: strokes on the live context.
             unsafe {
                 ctx.DrawRoundedRectangle(&rounded(rect(7.0, 3.0, 22.0, 21.0), 3.0), &as_brush, 1.8, None);
