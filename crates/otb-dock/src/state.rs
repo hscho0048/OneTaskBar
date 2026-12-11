@@ -160,6 +160,12 @@ pub struct DockSettings {
     pub native_task_view: bool,
     /// Windows' Alt+Tab instead of the strip.
     pub native_alt_tab: bool,
+    /// New notifications pop up (`NotificationPopups`).
+    pub notification_popups: bool,
+    /// Windows shows its own toasts in replace mode (`NativeNotifications`).
+    pub native_notifications: bool,
+    /// The sound a new notification plays, when the setting is on.
+    pub notification_sound: Option<String>,
     pub secondary_open_windows_only: bool,
     /// 0 date and time, 1 time only, 2 date only.
     pub clock_mode: u8,
@@ -264,6 +270,12 @@ impl DockSettings {
             system_start: flag("NativeStartButton", false),
             native_task_view: flag("NativeTaskView", false),
             native_alt_tab: flag("NativeAltTab", false),
+            notification_popups: flag("NotificationPopups", true),
+            native_notifications: flag("NativeNotifications", false),
+            notification_sound: flag("NotificationSoundEnabled", false)
+                .then(|| settings.get("NotificationSoundFile").and_then(Value::as_str).map(str::to_owned))
+                .flatten()
+                .filter(|f| !f.is_empty()),
             secondary_open_windows_only: flag("SecondaryDockOpenWindowsOnly", false),
             clock_mode: number("DockClockMode", 0, 0, 2) as u8,
             spacing: number("DockSpacing", 12, 0, 16) as f32,

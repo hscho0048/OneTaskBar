@@ -294,6 +294,10 @@ pub fn run(args: &[String]) -> i32 {
         otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} switcher", otb_launcher::switcher::RADIUS, otb_launcher::PanelStyle::Appear, strip).ok()
     }).flatten();
     let mut switcher_shown = false;
+    // `--banner`: two sample notifications pop up at 1 s (one a Galaxy Connect phone notice); nothing is read from or
+    // removed in Windows.
+    let mut banners = args.iter().any(|a| a == "--banner").then(otb_launcher::banners::Banners::new);
+    let mut banner_shown = false;
     let mut quick_rest = 0u64;
     let mut calendar_rest = 0u64;
     // `--topbar`: the top status bar along the top as well.
@@ -536,6 +540,22 @@ pub fn run(args: &[String]) -> i32 {
             let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(dock.hwnd(Piece::Start), &mut start) };
             row.set_line(Some(otb_launcher::now_bar::NowBarDock { monitor, start }), now_bar.as_ref().and_then(|b| b.capsule_right()));
             row.frame(&mut comp, &device);
+        }
+        if let Some(popups) = &mut banners {
+            if !banner_shown && started.elapsed() >= Duration::from_secs(1) {
+                banner_shown = true;
+                use otb_winrt::notification_feed::NotificationItem;
+                // SAFETY: plain clock read.
+                let now = unsafe { windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime() };
+                let ticks = ((now.dwHighDateTime as i64) << 32) | now.dwLowDateTime as i64;
+                let items = vec![
+                    NotificationItem { id: 1, app_name: "Messages".into(), title: "Jiwoo".into(), body: "회의 자료 올려 두었어요. 확인 부탁드려요!".into(), created_ticks: ticks, ..Default::default() },
+                    NotificationItem { id: 2, app_id: "SAMSUNGELECTRONICSCoLtd.SamsungContinuityService_sample!App".into(), app_name: "Galaxy Connect".into(), title: "Galaxy S24 Ultra".into(), body: "카메라 공유가 연결되었습니다".into(), created_ticks: ticks, ..Default::default() },
+                ];
+                popups.probe(&mut comp, &device, dock_side, items);
+                println!("banners shown");
+            }
+            popups.frame(&mut comp, &device, dock_side);
         }
         if let Some(panel) = &mut switcher {
             if !switcher_shown && started.elapsed() >= Duration::from_secs(1) {
@@ -831,6 +851,9 @@ pub fn run(args: &[String]) -> i32 {
             wait = wait.min(w);
         }
         if (overview_release && overview_step < 6) || (overview.is_some() && overview_step < 2) {
+            wait = wait.min(Duration::from_millis(50));
+        }
+        if banners.is_some() && !banner_shown {
             wait = wait.min(Duration::from_millis(50));
         }
         if switcher.is_some() && !switcher_shown {

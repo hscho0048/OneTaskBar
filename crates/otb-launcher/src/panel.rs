@@ -191,6 +191,10 @@ pub trait PanelContent {
     fn extra(&mut self, _w: usize, _l: isize) -> bool {
         false
     }
+    /// False for a popup that stays when the user presses elsewhere (a notification's card).
+    fn closes_outside(&self) -> bool {
+        true
+    }
     /// False for a panel that must leave the keyboard where it is (the Alt+Tab strip): it shows without taking it.
     fn activates(&self) -> bool {
         true
@@ -454,6 +458,16 @@ impl<C: PanelContent> Panel<C> {
         self.dirty = true;
     }
 
+    /// Places an open panel again (its content's place changed: a popup moving in its stack).
+    pub fn place_again(&mut self, comp: &mut WinComp, device: &GraphicsDevice, dock: DockSide) -> WinResult<()> {
+        if !self.visible() {
+            return Ok(());
+        }
+        self.place(comp, device, dock)?;
+        self.dirty = true;
+        Ok(())
+    }
+
     pub fn toggle(&mut self, comp: &mut WinComp, device: &GraphicsDevice, dock: DockSide) -> WinResult<()> {
         if self.visible() {
             self.close();
@@ -508,8 +522,10 @@ impl<C: PanelContent> Panel<C> {
             // SAFETY: brings the panel's own window forward so it takes Escape and notices losing activation.
             let _ = unsafe { SetForegroundWindow(self.surface.hwnd()) };
         }
-        HOOK_TARGET.with(|t| t.set(self.surface.hwnd().0 as isize));
-        watch_outside(self.surface.hwnd(), self.window_rect());
+        if self.content.closes_outside() {
+            HOOK_TARGET.with(|t| t.set(self.surface.hwnd().0 as isize));
+            watch_outside(self.surface.hwnd(), self.window_rect());
+        }
         self.hidden_at = None;
         self.last_frame = Some(now);
         tracing::debug!(title = %self.title(), "panel open");

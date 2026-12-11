@@ -321,15 +321,19 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     };
     // New Windows notifications go to the island in place of their popups (`ShowNotice`); the ones there at start
     // are not new. Reading needs the user's earlier consent; this never asks for it.
-    let notices = island.as_ref().map(|_| Arc::new(otb_winrt::notification_feed::NotificationFeedService::new_winrt()));
+    // The popups (`NoticeBanners`) pick what is new; the island and (later) the Buds popup take theirs first. None in
+    // replace mode with NativeNotifications, or with NotificationPopups off (`NoticeBanners::muted`), as C++.
+    let popups_muted = (replace.is_some() && settings.native_notifications) || !settings.notification_popups;
+    let mut banners = (!popups_muted).then(otb_launcher::banners::Banners::new);
+    let mut cue_at: Option<std::time::Instant> = None;
+    let notices = (!popups_muted).then(|| Arc::new(otb_winrt::notification_feed::NotificationFeedService::new_winrt()));
     let notice_sub = notices.as_ref().map(|service| {
-        let target = island.as_ref().map_or(0, |i| i.hwnd().0 as isize);
+        let target = control.hwnd().0 as isize;
         service.subscribe_with_wake(Arc::new(move || {
             // SAFETY: a stale window only makes the post fail.
             let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(windows::Win32::Foundation::HWND(target as *mut _)), windows::Win32::UI::WindowsAndMessaging::WM_NULL, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0)) };
         }))
     });
-    let mut notices_seen: Option<std::collections::HashSet<u32>> = None;
     // The top status bar on the main dock's monitor (`TopStatusBar`, or Dex).
     let mut top_bar = if settings.top_bar {
         let services = DockServices { audio: Some(Arc::new(AudioService::new_win32())), wifi: Some(Arc::new(WifiService::new_win32())) };
@@ -652,16 +656,31 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
         if let Some(row) = &mut chips {
             row.frame(&mut comp, &device);
         }
-        if let Some(island) = &mut island {
-            if let Some(latest) = notice_sub.as_ref().and_then(|s| s.receiver().try_iter().last()) {
-                let ids: std::collections::HashSet<u32> = latest.items.iter().map(|i| i.id).collect();
-                if let Some(seen) = &notices_seen {
-                    for item in latest.items.iter().filter(|i| !seen.contains(&i.id)) {
-                        island.show_notice(item.clone());
-                    }
-                }
-                notices_seen = Some(ids);
+        if let Some(latest) = notice_sub.as_ref().and_then(|s| s.receiver().try_iter().last())
+            && let Some(popups) = &mut banners
+        {
+            let shown = popups.observe(&mut comp, &device, dock_side(&settings), &latest, |item| island.as_mut().is_some_and(|i| i.show_notice(item.clone())));
+            // `NotificationAudio.Notify`: one cue per burst (750 ms apart).
+            if !shown.is_empty()
+                && let Some(file) = &settings.notification_sound
+                && cue_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(750))
+            {
+                cue_at = Some(std::time::Instant::now());
+                otb_system::play_chosen_sound(true, Some(std::path::Path::new(file)), "notification", &otb_system::WaveSoundPlayer);
             }
+        }
+        if let Some(popups) = &mut banners {
+            animating |= popups.frame(&mut comp, &device, dock_side(&settings));
+            for opened in popups.take_opened() {
+                // The sender comes forward (`popups->open`); the app's own notices (the timer) open nothing.
+                if !opened.app_id.is_empty() {
+                    let target = windows::core::HSTRING::from(format!("shell:AppsFolder\\{}", opened.app_id));
+                    // SAFETY: opens the app with the shell.
+                    unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, windows::core::w!("open"), &target, None, None, windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL) };
+                }
+            }
+        }
+        if let Some(island) = &mut island {
             island.frame(&mut comp, &device);
             animating |= island.animating();
             if island.take_sound_request() {
@@ -1050,7 +1069,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             pacer.wait_frame();
             continue;
         }
-        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(start_panel.as_ref().and_then(|p| p.next_wake())).chain(search_panel.as_ref().and_then(|p| p.next_wake())).chain(drawer.as_ref().and_then(|p| p.next_wake())).chain(detail.as_ref().and_then(|p| p.next_wake())).chain(overview.as_ref().and_then(|p| p.next_wake())).chain(switcher.as_ref().and_then(|p| p.next_wake())).chain(now_bar.as_ref().and_then(|b| b.next_wake())).chain(chips.as_ref().and_then(|c| c.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
+        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(start_panel.as_ref().and_then(|p| p.next_wake())).chain(search_panel.as_ref().and_then(|p| p.next_wake())).chain(drawer.as_ref().and_then(|p| p.next_wake())).chain(detail.as_ref().and_then(|p| p.next_wake())).chain(overview.as_ref().and_then(|p| p.next_wake())).chain(switcher.as_ref().and_then(|p| p.next_wake())).chain(banners.as_ref().and_then(|b| b.next_wake())).chain(now_bar.as_ref().and_then(|b| b.next_wake())).chain(chips.as_ref().and_then(|c| c.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
         let mut wait = next.map_or(INFINITE, |w| w.min(Duration::from_secs(3600)).as_millis() as u32);
         if tray_pending.is_some() {
             // Waiting for the revealed taskbar's rescan.
@@ -1086,6 +1105,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     drop(detail);
     drop(overview);
     drop(switcher);
+    drop(banners);
     drop(calendar);
     otb_launcher::panel::shutdown_hook();
     drop(top_bar);

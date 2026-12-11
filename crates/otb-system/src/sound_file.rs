@@ -8,6 +8,19 @@ pub trait SoundPlayer {
     fn play(&self, path: &Path, channel_alias: &str) -> bool;
 }
 
+/// Windows' own player for a wave file, without waiting (`PlaySound`); a newer sound replaces the one playing.
+// ponytail: wave files only (C++ plays other formats through MCI); an MP3 choice stays silent.
+pub struct WaveSoundPlayer;
+
+impl SoundPlayer for WaveSoundPlayer {
+    fn play(&self, path: &Path, _channel_alias: &str) -> bool {
+        use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME, SND_NODEFAULT};
+        let wide = windows::core::HSTRING::from(path.as_os_str());
+        // SAFETY: the path string outlives the call; SND_ASYNC copies what it needs.
+        unsafe { PlaySoundW(&wide, None, SND_FILENAME | SND_ASYNC | SND_NODEFAULT) }.as_bool()
+    }
+}
+
 /// Validates user sound file paths safely before invoking playback (`SoundFile.cpp:18`).
 pub fn is_valid_sound_path(path: &Path) -> bool {
     let raw = path.to_string_lossy();

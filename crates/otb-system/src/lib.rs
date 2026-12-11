@@ -38,7 +38,7 @@ pub use software_update::{
     ALLOWED_DOWNLOAD_PREFIX, InstallerLauncher, MAX_SETUP_BYTES, REDIRECT_POLICY, SemVerRelease,
     UpdateOffer, UpdateVerifyError, verify_and_launch_held,
 };
-pub use sound_file::{SoundPlayer, is_valid_sound_path, play_chosen_sound, play_setting_sound};
+pub use sound_file::{SoundPlayer, WaveSoundPlayer, is_valid_sound_path, play_chosen_sound, play_setting_sound};
 pub use sqlite_snapshot::{
     DEFAULT_MAX_SNAPSHOT_BYTES, SqliteRow, SqliteSnapshot, SqliteSnapshotError, WinsqliteLib,
 };
