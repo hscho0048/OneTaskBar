@@ -851,7 +851,7 @@ mod tests {
         let live = list_app_windows(false);
         let held: usize = dock.items.iter().map(|i| i.windows.len()).sum();
         assert_eq!(held, live.len());
-        assert!(dock.items.len() >= 1 + usize::from(!live.is_empty()));
+        assert!(dock.items.len() > usize::from(!live.is_empty()));
         assert!(dock.items[0].pinned && dock.items[1..].iter().all(|i| !i.pinned && !i.windows.is_empty()));
         // A shell notice only marks the row for the next frame's read.
         assert!(!dock.windows_dirty);
