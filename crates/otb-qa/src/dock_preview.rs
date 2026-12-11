@@ -975,6 +975,10 @@ fn memory(device: &otb_gfx::GraphicsDevice) -> String {
 
 /// `--release-table`: each launcher panel in turn is opened, closed, released (30 s later) and dropped, the process's
 /// memory read at each point (3 s after the release and the drop, once the compositor and the driver have let go).
+/// `dock-preview 400 --release-table`: each panel opened, closed, released and dropped in turn, the memory read at each
+/// point. `OTB_QA_ONLY="widget gallery,search"` measures only those panels (the run still needs its seconds, about 40
+/// a panel); `OTB_QA_HOLD_MS` keeps each open longer for a screen capture, but the release reading is timed from the
+/// opening, so with a hold over 1.5 s it comes before the release: measure with the default.
 mod release_table {
     use std::time::{Duration, Instant};
 
