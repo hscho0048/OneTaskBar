@@ -200,12 +200,46 @@ pub struct Takeover {
     original_state: Option<u32>,
     /// Hold Windows' auto-hide off while holding the taskbars.
     hold_auto_hide: bool,
+    /// Shown for a tray click (`Reveal`): unmasked, auto-hide off, the state to give back in the lease.
+    revealed: Option<u32>,
+}
+
+/// Classes of the windows a tray click leads to (`takeover::InUse`): the taskbars, the overflow, menus, XAML popups.
+const IN_USE_CLASSES: [&str; 6] =
+    ["Shell_TrayWnd", "Shell_SecondaryTrayWnd", "TopLevelWindowForOverflowXamlIsland", "NotifyIconOverflowWindow", "#32768", "Xaml_WindowedPopupClass"];
+
+/// Whether `class` (or an ancestor's) is one of the tray's own windows.
+pub fn is_tray_class(class: &str) -> bool {
+    IN_USE_CLASSES.contains(&class)
+}
+
+/// The tray in use (`takeover::InUse`): the window under the pointer or in front belongs to the taskbar, its overflow,
+/// a menu or a XAML popup (a tray icon's flyout or menu).
+pub fn tray_in_use() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetCursorPos, GetForegroundWindow, GetParent, WindowFromPoint};
+    let belongs = |window: HWND| {
+        let mut at = window;
+        while !at.is_invalid() {
+            let mut class = [0u16; 96];
+            // SAFETY: class name of a live window (or an empty read).
+            let n = unsafe { GetClassNameW(at, &mut class) }.max(0) as usize;
+            if is_tray_class(&String::from_utf16_lossy(&class[..n])) {
+                return true;
+            }
+            // SAFETY: plain parent lookup; ends at a top-level window.
+            at = unsafe { GetParent(at) }.unwrap_or_default();
+        }
+        false
+    };
+    let mut pointer = windows::Win32::Foundation::POINT::default();
+    // SAFETY: plain cursor and window reads.
+    unsafe { (GetCursorPos(&mut pointer).is_ok() && belongs(WindowFromPoint(pointer))) || belongs(GetForegroundWindow()) }
 }
 
 impl Takeover {
     /// `lease` is the file the guard was started with (`--lease`).
     pub fn new(lease: PathBuf, hold_auto_hide: bool) -> Self {
-        Self { lease, held: Vec::new(), original_state: None, hold_auto_hide }
+        Self { lease, held: Vec::new(), original_state: None, hold_auto_hide, revealed: None }
     }
 
     /// Masks every taskbar, recording them in the lease first; `false` (nothing masked) if the lease cannot be written.
@@ -216,6 +250,10 @@ impl Takeover {
     /// Re-applies the hold after Explorer may have undone it (TaskbarCreated, settings, display or theme changes, a
     /// taskbar shown again, a new monitor). Cheap when nothing changed.
     pub fn check(&mut self) -> bool {
+        if self.revealed.is_some() {
+            // Shown for a tray click: `reveal(false)` puts the hold back.
+            return true;
+        }
         let bars = taskbars();
         let ids: Vec<usize> = bars.iter().map(|w| w.0 as usize).collect();
         let current = bar_state();
@@ -284,6 +322,40 @@ impl Takeover {
         masked == bars.len()
     }
 
+    /// Shows the taskbar for a tray click (`Reveal`): its state goes into the lease first (if that fails, nothing
+    /// changes), then the masks come off and auto-hide is switched off so its buttons are there to click. `false`
+    /// puts the hold back (auto-hide as it was, masks on).
+    pub fn reveal(&mut self, show: bool) -> bool {
+        if !show {
+            let Some(state) = self.revealed.take() else { return true };
+            set_bar_state(state);
+            self.held.clear();
+            return self.check();
+        }
+        if self.revealed.is_some() || self.held.is_empty() {
+            return self.revealed.is_some();
+        }
+        let current = bar_state();
+        let Ok(Some(mut registry)) = LeaseStore::new(&self.lease).load() else { return false };
+        registry.saved_taskbar_state = Some(self.original_state.unwrap_or(current));
+        if LeaseStore::new(&self.lease).save_atomic(&registry).is_err() {
+            return false;
+        }
+        for window in taskbars() {
+            unmask(window);
+        }
+        if current & AUTOHIDE != 0 {
+            set_bar_state(current & !AUTOHIDE);
+        }
+        self.revealed = Some(current);
+        tracing::info!(state = current, "taskbar revealed for the tray");
+        true
+    }
+
+    pub fn revealed(&self) -> bool {
+        self.revealed.is_some()
+    }
+
     /// Gives the taskbars back (`Restore`): any overflow left masked, then the taskbars; the lease goes.
     pub fn restore(&mut self) {
         // SAFETY: plain lookups.
@@ -296,6 +368,9 @@ impl Takeover {
         }
         for window in taskbars() {
             unmask(window);
+        }
+        if let Some(state) = self.revealed.take() {
+            set_bar_state(state);
         }
         if let Some(original) = self.original_state.take() {
             set_bar_state(original);
@@ -351,6 +426,12 @@ mod tests {
         // The user switches auto-hide on during the run: kept for afterwards, held off now.
         assert_eq!(decide_state(AUTOHIDE, Some(0)), (AUTOHIDE, 0));
         assert_eq!(decide_state(0, Some(AUTOHIDE)), (AUTOHIDE, 0), "held off by us: original unchanged");
+    }
+
+    #[test]
+    fn tray_windows_are_known_by_class() {
+        assert!(is_tray_class("Shell_TrayWnd") && is_tray_class("#32768") && is_tray_class("Xaml_WindowedPopupClass"));
+        assert!(!is_tray_class("Chrome_WidgetWin_1") && !is_tray_class(""));
     }
 
     #[test]

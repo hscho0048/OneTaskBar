@@ -46,6 +46,8 @@ pub struct DockSurfaces {
     bounds: [Rect; 3],
     /// The dragged app's icon under the pointer (click-through), made on the first drag.
     ghost: Option<Surface>,
+    /// Place and paint without showing (the dock is slid away): nothing flashes on screen.
+    keep_hidden: bool,
 }
 
 fn index(piece: Piece) -> usize {
@@ -73,6 +75,7 @@ impl DockSurfaces {
             icons: DockIcons::default(),
             bounds: [Rect::from_xywh(0.0, 0.0, 0.0, 0.0); 3],
             ghost: None,
+            keep_hidden: false,
         };
         dock.icons.set_wake(dock.apps.hwnd());
         Ok(dock)
@@ -137,12 +140,20 @@ impl DockSurfaces {
             surface.set_input_area(bounds);
             self.bounds[index(piece)] = bounds;
             self.repaint(comp, device, piece, layout, scene)?;
+            let keep_hidden = self.keep_hidden;
             let surface = self.surface_mut(piece);
             surface.set_plate_opacity(1.0);
             surface.set_backdrop_opacity(1.0);
-            surface.show(comp)?;
+            if !keep_hidden {
+                surface.show(comp)?;
+            }
         }
         Ok(boxes)
+    }
+
+    /// While set, [`DockSurfaces::show`] places and paints the pieces but leaves them hidden.
+    pub fn set_keep_hidden(&mut self, hidden: bool) {
+        self.keep_hidden = hidden;
     }
 
     fn surface_mut(&mut self, piece: Piece) -> &mut Surface {

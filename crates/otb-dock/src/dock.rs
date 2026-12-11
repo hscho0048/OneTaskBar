@@ -290,6 +290,16 @@ impl Dock {
         self.relayout = true;
     }
 
+    /// With the taskbar hidden (auto-hide, masked), tray clicks need it revealed first: they are handed to the owner.
+    pub fn set_tray_reveal(&mut self, needed: bool) {
+        self.tray.set_defer(needed);
+    }
+
+    /// Tray clicks waiting for the owner to reveal the taskbar: `(key, context menu)`.
+    pub fn take_tray_requests(&mut self) -> Vec<(String, bool)> {
+        self.tray.take_requests()
+    }
+
     pub fn tray_count(&self) -> usize {
         self.tray.count()
     }
@@ -353,12 +363,12 @@ impl Dock {
             tray: Some(&self.tray),
                         drag: self.drag.as_ref().map(|d| DragView { key: &d.key, slides: &self.slides, pinned: d.pinned }),
         };
+        // Laid out while away: placed and painted, never shown (nothing flashes).
+        self.surfaces.set_keep_hidden(self.away);
         let boxes = self.surfaces.show(comp, device, self.monitor, &self.metrics, &self.layout, &scene)?;
+        self.surfaces.set_keep_hidden(false);
         self.boxes = Some(boxes);
-        if self.away {
-            // Laid out again while away: stay away, at the new places.
-            self.surfaces.hide();
-        } else if self.auto_hide {
+        if !self.away && self.auto_hide {
             self.hide_at = Some(Instant::now() + Duration::from_millis(crate::auto_hide::HIDE_DELAY_MS));
         }
         self.visible = true;

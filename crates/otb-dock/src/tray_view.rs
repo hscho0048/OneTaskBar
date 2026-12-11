@@ -92,6 +92,10 @@ pub struct TrayView {
     hover: Option<usize>,
     down: Option<usize>,
     held_key: Option<String>,
+    /// Clicks are handed to the owner (`take_requests`) instead of invoked here: the taskbar is hidden and must be
+    /// revealed first.
+    defer: bool,
+    requests: Vec<(String, bool)>,
 }
 
 impl TrayView {
@@ -135,6 +139,16 @@ impl TrayView {
     pub fn show_items(&mut self, items: Vec<PinnedTrayItem>) {
         self.items = items;
         self.art.borrow_mut().1.clear();
+    }
+
+    /// Hands clicks to the owner (see [`TrayView::take_requests`]) rather than invoking them.
+    pub fn set_defer(&mut self, defer: bool) {
+        self.defer = defer;
+    }
+
+    /// Clicks waiting for the owner: `(key, context menu)`, oldest first.
+    pub fn take_requests(&mut self) -> Vec<(String, bool)> {
+        std::mem::take(&mut self.requests)
     }
 
     pub fn count(&self) -> usize {
@@ -225,10 +239,12 @@ impl TrayView {
                 }
                 // The click belongs to the icon that was pressed, even if the list changed under it.
                 let key = &self.items[i].key;
-                if let Some(source) = &self.source
-                    && (context || held.as_deref() == Some(key.as_str()))
-                {
-                    source.invoke(key, context);
+                if context || held.as_deref() == Some(key.as_str()) {
+                    if self.defer {
+                        self.requests.push((key.clone(), context));
+                    } else if let Some(source) = &self.source {
+                        source.invoke(key, context);
+                    }
                 }
                 TrayPointer::Taken
             }
@@ -334,5 +350,13 @@ mod tests {
         // The last fitting cell is the "···" key: a click there is the owner's.
         assert_eq!(view.pointer(windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONDOWN, 39.0 + 60.0, 20.0), TrayPointer::Taken);
         assert_eq!(view.pointer(windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP, 39.0 + 60.0, 20.0), TrayPointer::More);
+        // With the taskbar down, a click on an icon is handed to the owner instead of invoked.
+        use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONUP};
+        view.set_defer(true);
+        assert_eq!(view.pointer(WM_LBUTTONDOWN, 39.0 + 5.0, 20.0), TrayPointer::Taken);
+        assert_eq!(view.pointer(WM_LBUTTONUP, 39.0 + 5.0, 20.0), TrayPointer::Taken);
+        assert_eq!(view.pointer(WM_RBUTTONUP, 39.0 + 30.0, 20.0), TrayPointer::Taken);
+        assert_eq!(view.take_requests(), [("k0".to_owned(), false), ("k1".to_owned(), true)]);
+        assert!(view.take_requests().is_empty());
     }
 }

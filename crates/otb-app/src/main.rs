@@ -192,7 +192,8 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     let mut dock = Dock::new(&comp, ThemeStyle::default(), monitor, metrics, inputs, motion)?;
     dock.set_seconds(settings.seconds);
     dock.set_services(DockServices { audio: Some(Arc::new(AudioService::new_win32())), wifi: Some(Arc::new(WifiService::new_win32())) });
-    dock.set_tray_source(Some(Arc::new(PinnedTraySource::start())));
+    let tray_source = Arc::new(PinnedTraySource::start());
+    dock.set_tray_source(Some(Arc::clone(&tray_source)));
     let loaded = load_dock_pins(&store);
     dock.set_pins(loaded.pins.clone(), &loaded.order);
     dock.show(&mut comp, &device)?;
@@ -206,6 +207,13 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     // The dock hides itself when the user has the taskbar hide automatically (held off by the replace mode or not).
     let user_auto_hide = |hold: &Option<otb_dock::takeover::Takeover>| hold.as_ref().map_or_else(otb_dock::takeover::windows_auto_hide, |h| h.user_auto_hide());
     dock.set_auto_hide(&comp, user_auto_hide(&takeover));
+    // Replace mode keeping Windows' auto-hide: the taskbar is down, so a tray click reveals it first.
+    let tray_needs_reveal = |hold: &Option<otb_dock::takeover::Takeover>| hold.is_some() && !settings.replace_live_tray && otb_dock::takeover::windows_auto_hide();
+    dock.set_tray_reveal(tray_needs_reveal(&takeover));
+    // A tray click waiting for the revealed taskbar's buttons: (key, context menu, scans before, since).
+    let mut tray_pending: Option<(String, bool, u32, std::time::Instant)> = None;
+    // While revealed: when to look whether the tray is still in use.
+    let mut reveal_look: Option<std::time::Instant> = None;
     // Explorer's own windows showing or changing state: maybe a taskbar came back unmasked.
     let mut taskbar_events = takeover.as_ref().map(|_| control::TaskbarWatch::start());
     let mut last_check = std::time::Instant::now();
@@ -249,6 +257,36 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
         }
         if events & control::SHELL_CHANGED != 0 {
             dock.set_auto_hide(&comp, user_auto_hide(&takeover));
+            if takeover.as_ref().is_none_or(|h| !h.revealed()) {
+                dock.set_tray_reveal(tray_needs_reveal(&takeover));
+            }
+        }
+        // Tray clicks with the taskbar down (`AppControl::ShowTray`): reveal, wait for its buttons (a rescan, 1 s at
+        // most), click, then hold it again once the tray's flyout or menu is done with.
+        for (key, context) in dock.take_tray_requests() {
+            let revealed = takeover.as_mut().is_some_and(|hold| hold.reveal(true));
+            if revealed {
+                tray_pending = Some((key, context, tray_source.counts().scans, std::time::Instant::now()));
+            } else {
+                tray_source.invoke(&key, context);
+            }
+        }
+        if let Some((key, context, scans, since)) = &tray_pending
+            && (tray_source.counts().scans > *scans || since.elapsed() >= Duration::from_secs(1))
+        {
+            tray_source.invoke(key, *context);
+            tray_pending = None;
+            reveal_look = Some(std::time::Instant::now() + Duration::from_millis(400));
+        }
+        if reveal_look.is_some_and(|at| std::time::Instant::now() >= at) {
+            if otb_dock::takeover::tray_in_use() {
+                reveal_look = Some(std::time::Instant::now() + Duration::from_millis(400));
+            } else {
+                reveal_look = None;
+                if let Some(hold) = &mut takeover {
+                    hold.reveal(false);
+                }
+            }
         }
         // The 30 s safety check rests while the dock is away.
         if let Some(hold) = &mut takeover
@@ -287,6 +325,12 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             continue;
         }
         let mut wait = dock.next_wake().map_or(INFINITE, |w| w.min(Duration::from_secs(3600)).as_millis() as u32);
+        if tray_pending.is_some() {
+            // Waiting for the revealed taskbar's rescan.
+            wait = wait.min(50);
+        } else if reveal_look.is_some() {
+            wait = wait.min(400);
+        }
         if takeover.is_some() && !dock.away() {
             // The 30 s safety check of the hold (events do the real work).
             wait = wait.min(30_000);
