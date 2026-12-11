@@ -63,6 +63,8 @@ pub struct WidgetTile {
     /// The reminder list's first shown row and the last it can start at.
     pub list_first: i32,
     pub list_last: i32,
+    /// The weather as the host last read it (`otb_system::weather::Weather`).
+    pub weather: crate::tiles_weather::WeatherView,
 }
 
 impl WidgetTile {

@@ -13,6 +13,7 @@ pub mod tiles_action;
 pub mod tiles_clock;
 pub mod tiles_device;
 pub mod tiles_extra;
+pub mod tiles_weather;
 pub mod tiles_more;
 pub mod wallpaper;
 

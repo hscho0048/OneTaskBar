@@ -29,6 +29,13 @@ pub fn run(args: &[String]) -> i32 {
             otb_desktop::tiles_clock::Level { icon: "laptop", level: 80, charging: true, name: "PC".into() },
             otb_desktop::tiles_clock::Level { icon: "earbuds", level: 15, charging: false, name: "Galaxy Buds".into() },
         ];
+        // A sample report (nothing is asked of the network).
+        tile.weather = otb_desktop::tiles_weather::WeatherView {
+            report: Some(otb_system::weather::WeatherReport { temperature: 3.4, code: 2, rain_percent: 60, day: true, summary: "오후 1:00 이후에 비가 내릴 가능성이 있습니다".into() }),
+            problem: String::new(),
+            place: "서울".into(),
+            configured: true,
+        };
         let (w, h) = (tile.width() * 0.72, tile.height() * 0.72);
         let Ok(mut canvas) = Canvas::new(&kit.factory, (w * scale) as i32, (h * scale) as i32, scale) else { continue };
         let back = canvas.bitmap(&wallpaper.pixels, wallpaper.width, wallpaper.height).ok();

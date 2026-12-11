@@ -28,6 +28,8 @@ pub fn draw(tile: &mut WidgetTile, family: &str, p: &mut TilePainter<'_, '_>, sc
         "player" => crate::tiles_action::player(tile, p, scheme),
         "search" => crate::tiles_action::search(tile, p, scheme),
         "todo" => crate::tiles_action::todo(tile, p, scheme),
+        "weather" => crate::tiles_weather::weather(tile, p, scheme),
+        "rain" => crate::tiles_weather::rain(tile, p, scheme),
         "gauges" => crate::tiles_clock::gauges(tile, p, scheme, &tile.levels.clone(), tile.ring),
         _ => {
             // ponytail: until each family is ported its title shows in place of its content.

@@ -43,6 +43,8 @@ impl TilePainter<'_, '_> {
         unsafe {
             let layout = self.write.CreateTextLayout(&wide, &format, width.max(1.0), 10_000.0)?;
             layout.SetWordWrapping(windows::Win32::Graphics::DirectWrite::DWRITE_WORD_WRAPPING_WRAP)?;
+            // The shared formats centre vertically; a paragraph starts at its top.
+            layout.SetParagraphAlignment(windows::Win32::Graphics::DirectWrite::DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
             Ok(layout)
         }
     }
@@ -97,6 +99,28 @@ impl TilePainter<'_, '_> {
     /// A named glyph (the C++ `glyphs::Draw`) centred at `at`.
     pub fn named(&mut self, kind: &str, at: Point, size: f32, color: Color) -> WinResult<()> {
         otb_theme::draw_named_glyph(self.dc, self.glyphs, kind, color, at, size, None).map(|_| ())
+    }
+
+    /// An SVG path stretched uniformly into `rect` and filled (a Path with Stretch=Uniform).
+    pub fn symbol(&mut self, svg: &'static str, rect: Rect, color: Color) -> WinResult<()> {
+        let path = self.glyphs.get_or_build_for(self.dc.factory, self.dc.generation, svg)?;
+        let brush = self.dc.paint_cache.brush(self.dc.ctx, self.dc.generation, color)?;
+        // SAFETY: bounds of a live geometry, then a fill with the transform restored.
+        unsafe {
+            let b = path.GetBounds(None)?;
+            let (bw, bh) = (b.right - b.left, b.bottom - b.top);
+            if bw <= 0.0 || bh <= 0.0 {
+                return Ok(());
+            }
+            let k = (rect.width() / bw).min(rect.height() / bh);
+            let (x, y) = (rect.left + (rect.width() - bw * k) / 2.0 - b.left * k, rect.top + (rect.height() - bh * k) / 2.0 - b.top * k);
+            let mut before = Matrix3x2::identity();
+            self.dc.ctx.GetTransform(&mut before);
+            self.dc.ctx.SetTransform(&(Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: x, M32: y } * before));
+            self.dc.ctx.FillGeometry(&path, &brush, None);
+            self.dc.ctx.SetTransform(&before);
+        }
+        Ok(())
     }
 
     /// A stroked line with round caps.

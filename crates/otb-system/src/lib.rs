@@ -13,6 +13,7 @@ pub mod software_update;
 pub mod sound_file;
 pub mod sqlite_snapshot;
 pub mod tray_pixels;
+pub mod weather;
 pub mod wifi;
 
 pub use audio::{
