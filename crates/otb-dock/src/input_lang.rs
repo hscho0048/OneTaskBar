@@ -6,7 +6,8 @@
 //! first (the hook sees the key before the IME does), asks the IME window with `SendMessageTimeoutW` (50 ms, never
 //! on the UI thread) and posts `WM_NULL` to the status window when the letter changed.
 //!
-//! Known limit: a mode change made with the mouse on Windows' own IME indicator shows on the next of those events.
+//! Known limits: a mode change made with the mouse on Windows' own IME indicator, or with Caps Lock on a Chinese IME
+//! set to switch that way, shows on the next of those events.
 
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;

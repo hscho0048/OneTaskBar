@@ -30,11 +30,15 @@ pub struct ModifierState {
 }
 
 /// Whether a key event may have switched the input language or IME mode, so the dock's letter should be read again:
-/// the IME keys (Hangul/Kana, Hanja/Kanji, Convert, NonConvert) and the switch chords Alt+Shift, Ctrl+Shift and
-/// Win+Space, all on key-up (the IME acts on the key after this hook sees it).
+/// the IME keys (Hangul/Kana, Hanja/Kanji, IME on/off, Convert, NonConvert, the Japanese 0xF0-0xF6 keys such as
+/// 半角/全角) and the switch chords Alt+Shift, Ctrl+Shift, Win+Space, Shift+Space and Ctrl+Space, all on key-up (the
+/// IME acts on the key after this hook sees it). Not covered: Chinese IMEs set to switch with Caps Lock (reading on
+/// every Caps Lock would cost more than it shows).
 pub fn is_input_switch(vk: u32, down: bool, mods: ModifierState) -> bool {
     const VK_HANGUL: u32 = 0x15;
+    const VK_IME_ON: u32 = 0x16;
     const VK_HANJA: u32 = 0x19;
+    const VK_IME_OFF: u32 = 0x1A;
     const VK_CONVERT: u32 = 0x1C;
     const VK_NONCONVERT: u32 = 0x1D;
     const VK_SPACE: u32 = 0x20;
@@ -44,10 +48,10 @@ pub fn is_input_switch(vk: u32, down: bool, mods: ModifierState) -> bool {
     let shift = matches!(vk, VK_SHIFT | 0xA0 | 0xA1);
     let ctrl = matches!(vk, VK_CONTROL | 0xA2 | 0xA3);
     let alt = matches!(vk, VK_MENU | 0xA4 | 0xA5);
-    matches!(vk, VK_HANGUL | VK_HANJA | VK_CONVERT | VK_NONCONVERT)
+    matches!(vk, VK_HANGUL | VK_IME_ON | VK_HANJA | VK_IME_OFF | VK_CONVERT | VK_NONCONVERT | 0xF0..=0xF6)
         || (shift && (mods.alt || mods.ctrl))
         || ((alt || ctrl) && mods.shift)
-        || (vk == VK_SPACE && mods.win)
+        || (vk == VK_SPACE && (mods.win || mods.shift || mods.ctrl))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -318,6 +322,10 @@ mod input_switch_tests {
         assert!(is_input_switch(0xA3, false, ModifierState { shift: true, ..none }), "Shift+Ctrl");
         assert!(is_input_switch(0x20, false, ModifierState { win: true, ..none }), "Win+Space");
         assert!(!is_input_switch(0x20, false, none), "plain space");
+        assert!(is_input_switch(0x20, false, ModifierState { shift: true, ..none }), "Shift+Space");
+        assert!(is_input_switch(0x20, false, ModifierState { ctrl: true, ..none }), "Ctrl+Space");
+        assert!(is_input_switch(0xF3, false, none), "半角/全角 up");
+        assert!(is_input_switch(0x16, false, none) && is_input_switch(0x1A, false, none), "IME on/off");
         assert!(!is_input_switch(VK_SHIFT, false, none), "plain shift");
         assert!(!is_input_switch(0x41, false, ModifierState { alt: true, shift: true, ..none }), "a letter");
     }
