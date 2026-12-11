@@ -164,6 +164,10 @@ pub fn run(args: &[String]) -> i32 {
     let mut island = if args.iter().any(|a| a == "--island" || a == "--island-card" || a == "--island-record" || a == "--island-notice") {
         let services = otb_island::host::IslandServices { audio: Some(Arc::clone(&audio)), media: Some(Arc::new(otb_winrt::media_session::MediaSessionService::new_winrt())) };
         let mut island = otb_island::host::Island::new(&comp, monitor, &services, true).ok();
+        if let Some(island) = &mut island {
+            // `--squircle`: the squircle style.
+            island.set_squircle(args.iter().any(|a| a == "--squircle"));
+        }
         if let Some(island) = &mut island
             && let Err(e) = island.show(&mut comp, &device)
         {

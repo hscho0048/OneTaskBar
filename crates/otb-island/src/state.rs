@@ -28,6 +28,13 @@ pub const CARD_RADIUS: f32 = 38.0;
 pub const NOTICE_WIDTH: f32 = 360.0;
 pub const NOTICE_HEIGHT: f32 = 156.0;
 pub const NOTICE_RADIUS: f32 = 29.0;
+/// The squircle island's cards (`SquircleIsland`, from the phone videos): dropped 12 below the top.
+pub const SQUIRCLE_CARD_WIDTH: f32 = 357.0;
+pub const SQUIRCLE_CARD_HEIGHT: f32 = 150.0;
+pub const SQUIRCLE_CARD_RADIUS: f32 = 46.0;
+pub const SQUIRCLE_CARD_TOP: f32 = 12.0;
+pub const SQUIRCLE_ACTIVITY_WIDTH: f32 = 330.0;
+pub const SQUIRCLE_ACTIVITY_HEIGHT: f32 = 88.0;
 
 /// How long a passing moment stays.
 pub const VOLUME_HOLD: Duration = Duration::from_millis(1600);
@@ -80,6 +87,16 @@ fn mix(a: Rect, b: Rect, k: f32) -> Rect {
 
 fn union(a: Rect, b: Rect) -> Rect {
     Rect::from_ltrb(a.left.min(b.left), a.top.min(b.top), a.right.max(b.right), a.bottom.max(b.bottom))
+}
+
+/// The shape for `of`: the squircle island's (`SquircleTarget`) differs only in its cards.
+pub fn target_shape_for(of: &Content, squircle: bool) -> Rect {
+    if squircle && of.kind == Kind::Card {
+        let (width, height) = if of.source == Source::Media { (SQUIRCLE_CARD_WIDTH, SQUIRCLE_CARD_HEIGHT) } else { (SQUIRCLE_ACTIVITY_WIDTH, SQUIRCLE_ACTIVITY_HEIGHT) };
+        let left = (HOST_WIDTH - width) / 2.0;
+        return Rect::from_ltrb(left, SQUIRCLE_CARD_TOP, left + width, SQUIRCLE_CARD_TOP + height);
+    }
+    target_shape(of)
 }
 
 /// The shape for `of` on the Mac-style island (`TargetShape`).
@@ -135,6 +152,10 @@ pub struct IslandState {
     live: Vec<Source>,
     expires: Option<Instant>,
     animations: bool,
+    /// The squircle island (`SquircleIsland`).
+    pub squircle: bool,
+    /// A squircle pill changing activity: where the new one comes from (-1 left, 1 right, 0 none).
+    pub swap: i32,
 }
 
 impl IslandState {
@@ -158,6 +179,8 @@ impl IslandState {
             live: Vec::new(),
             expires: None,
             animations,
+            squircle: false,
+            swap: 0,
         }
     }
 
@@ -198,6 +221,41 @@ impl IslandState {
         live.dedup();
         self.live = live;
         self.rearrange(now);
+    }
+
+    /// The live sources in their fixed order, for the slivers (`Ordered`).
+    pub fn ordered(&self) -> Vec<Source> {
+        [Source::Recording, Source::Timer, Source::Stopwatch, Source::Media].into_iter().filter(|s| self.live.contains(s)).collect()
+    }
+
+    /// The sliver at the left (-1) or right (1) of the settled squircle pill, for the activities before or after its
+    /// own (`Sliver`).
+    pub fn sliver(&self, side: i32) -> Option<Rect> {
+        if self.content.kind != Kind::Compact {
+            return None;
+        }
+        let list = self.ordered();
+        let at = list.iter().position(|s| *s == self.content.source)?;
+        if (side < 0 && at == 0) || (side > 0 && at + 1 >= list.len()) {
+            return None;
+        }
+        let middle = (self.to.top + self.to.bottom) / 2.0;
+        Some(if side < 0 {
+            Rect::from_ltrb(self.to.left - 8.0, middle - 9.0, self.to.left - 2.0, middle + 9.0)
+        } else {
+            Rect::from_ltrb(self.to.right + 2.0, middle - 9.0, self.to.right + 8.0, middle + 9.0)
+        })
+    }
+
+    /// The activity before (-1) or after (1) takes the pill (`Step_`: a sliver pressed, the wheel).
+    pub fn step_activity(&mut self, side: i32, now: Instant) {
+        let list = self.ordered();
+        let Some(at) = list.iter().position(|s| *s == self.content.source) else { return };
+        let next = at as i64 + i64::from(side.signum());
+        if let Some(&source) = usize::try_from(next).ok().and_then(|i| list.get(i)) {
+            self.preferred = source;
+            self.rearrange(now);
+        }
     }
 
     pub fn press_neighbour(&mut self, index: usize, now: Instant) {
@@ -247,7 +305,13 @@ impl IslandState {
         // The words leave at once; the shape moves from wherever it is now.
         self.content_age = 0.0;
         self.from = self.current;
-        self.to = target_shape(&next);
+        self.to = target_shape_for(&next, self.squircle);
+        // Two squircle pills give way to each other from the side the new activity comes from.
+        self.swap = if self.squircle && self.before.kind == Kind::Compact && next.kind == Kind::Compact {
+            if next.source > self.before.source { 1 } else { -1 }
+        } else {
+            0
+        };
         self.spring.reset(0.0);
         self.spring.set_target(1.0);
         if !self.animations {
@@ -433,6 +497,23 @@ mod tests {
         assert_eq!(island.content.kind, Kind::Card);
         island.set_live(Vec::new(), now);
         assert_eq!(island.content.kind, Kind::Idle);
+    }
+
+    #[test]
+    fn the_squircle_pill_steps_between_activities_by_its_slivers() {
+        let now = Instant::now();
+        let mut island = IslandState::new(true);
+        island.squircle = true;
+        island.set_live(vec![Source::Timer, Source::Media, Source::Recording], now);
+        assert_eq!(island.content.source, Source::Recording);
+        assert!(island.sliver(-1).is_none() && island.sliver(1).is_some(), "only those after");
+        island.step_activity(1, now);
+        assert_eq!((island.content.source, island.swap), (Source::Timer, 1), "comes from the right");
+        assert!(island.sliver(-1).is_some() && island.sliver(1).is_some());
+        island.step_activity(-1, now);
+        assert_eq!((island.content.source, island.swap), (Source::Recording, -1));
+        island.set_expanded(true, now);
+        assert_eq!((island.to.top, island.to.right - island.to.left), (SQUIRCLE_CARD_TOP, SQUIRCLE_ACTIVITY_WIDTH), "the activity card drops below");
     }
 
     #[test]

@@ -26,7 +26,7 @@ use otb_widgets::text::{TextAlign, TextFormatCache, draw_text};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
 use windows::Win32::System::Power::{HPOWERNOTIFY, RegisterPowerSettingNotification, UnregisterPowerSettingNotification};
 use windows::Win32::System::SystemServices::GUID_ACDC_POWER_SOURCE;
-use windows::Win32::UI::WindowsAndMessaging::{DEVICE_NOTIFY_WINDOW_HANDLE, PostMessageW, WM_LBUTTONUP, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP};
+use windows::Win32::UI::WindowsAndMessaging::{DEVICE_NOTIFY_WINDOW_HANDLE, PostMessageW, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP};
 use otb_activity::recordings::{ActivityItem, ActivityKind};
 use windows::core::{Interface, Result as WinResult};
 use windows_numerics::Matrix3x2;
@@ -95,11 +95,18 @@ pub struct Island {
     /// The notice on the island, and those pressed open for the owner to bring forward.
     notice: Option<otb_winrt::notification_feed::NotificationItem>,
     opened: Vec<otb_winrt::notification_feed::NotificationItem>,
+    /// The squircle card's output key was pressed: the owner opens the sound page.
+    sound_asked: bool,
+    /// The sound device's name (the squircle card shows it).
+    device: String,
 }
 
 /// What a place on the card does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Spot {
+pub(crate) enum Spot {
+    Output,
+    Shuffle,
+    Repeat,
     Open,
     Close,
     Stop,
@@ -114,7 +121,7 @@ fn union(a: Rect, b: Rect) -> Rect {
     Rect::from_ltrb(a.left.min(b.left), a.top.min(b.top), a.right.max(b.right), a.bottom.max(b.bottom))
 }
 
-fn rect(r: Rect) -> D2D_RECT_F {
+pub(crate) fn rect(r: Rect) -> D2D_RECT_F {
     D2D_RECT_F { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
 }
 
@@ -125,7 +132,7 @@ impl Island {
         let queue: Queue = Rc::default();
         let sink = Rc::clone(&queue);
         surface.set_message_handler(Some(Box::new(move |msg, w: WPARAM, l: LPARAM| match msg {
-            WM_LBUTTONUP | WM_RBUTTONUP | WM_POWERBROADCAST | COLLAPSE => {
+            WM_LBUTTONUP | WM_RBUTTONUP | WM_POWERBROADCAST | COLLAPSE | WM_MOUSEWHEEL => {
                 sink.borrow_mut().push((msg, w.0, l.0));
                 Some(LRESULT(if msg == WM_POWERBROADCAST { 1 } else { 0 }))
             }
@@ -172,6 +179,8 @@ impl Island {
             tick_at: None,
             notice: None,
             opened: Vec::new(),
+            sound_asked: false,
+            device: String::new(),
         };
         let wake = Arc::clone(&waker);
         island.watcher = otb_activity::watch::ActivityWatcher::start(Arc::new(move || wake()));
@@ -237,6 +246,20 @@ impl Island {
         true
     }
 
+    /// The squircle style (`SquircleIsland`): its cards drop below the top and its pill shows slivers.
+    pub fn set_squircle(&mut self, squircle: bool) {
+        if self.state.squircle != squircle {
+            self.state.set_expanded(false, Instant::now());
+            self.state.squircle = squircle;
+            self.wake();
+        }
+    }
+
+    /// The squircle card's output key was pressed since the last call.
+    pub fn take_sound_request(&mut self) -> bool {
+        std::mem::take(&mut self.sound_asked)
+    }
+
     /// The window's DPI scale (for the owner's band).
     pub fn scale(&self) -> f32 {
         self.surface.scale()
@@ -275,7 +298,9 @@ impl Island {
                 }
             }
             Kind::Compact => {
-                if let Some(i) = (0..self.state.neighbours.len()).find(|i| inside(satellite(self.state.to, *i, 1.0))) {
+                if let Some(side) = [-1, 1].into_iter().find(|side| self.state.squircle && self.state.sliver(*side).is_some_and(|r| at.x >= r.left - 2.0 && at.x < r.right + 2.0)) {
+                    self.state.step_activity(side, now);
+                } else if let Some(i) = (0..self.state.neighbours.len()).filter(|_| !self.state.squircle).find(|i| inside(satellite(self.state.to, *i, 1.0))) {
                     self.state.press_neighbour(i, now);
                 } else if inside(self.state.to) {
                     self.state.set_expanded(true, now);
@@ -313,13 +338,21 @@ impl Island {
                         stop_recording(self.found.recording.as_ref().map(|r| r.0.as_str()).unwrap_or_default());
                     }
                     Some((_, Spot::Play)) => send(MediaCommand::PlayPause),
+                    Some((_, Spot::Shuffle)) => send(MediaCommand::ToggleShuffle),
+                    Some((_, Spot::Repeat)) => send(MediaCommand::CycleRepeat),
+                    Some((_, Spot::Output)) => {
+                        // The sound page (`openSound`): the owner opens it.
+                        self.state.set_expanded(false, now);
+                        self.sound_asked = true;
+                    }
                     Some((r, Spot::Seek)) if self.media.can_seek && self.media.duration > 0.0 => {
                         let k = ((at.x - r.left) / (r.right - r.left)).clamp(0.0, 1.0) as f64;
                         send(MediaCommand::SeekSeconds(k * self.media.duration));
                     }
                     Some((_, which @ (Spot::Back | Spot::Forward))) => {
                         let forward = which == Spot::Forward;
-                        if skips_track(&self.media) {
+                        // The squircle card has previous and next keys, as the phone's.
+                        if self.state.squircle || skips_track(&self.media) {
                             send(if forward { MediaCommand::Next } else { MediaCommand::Previous });
                         } else {
                             let to = (current_position(&self.media) + if forward { 10.0 } else { -10.0 }).clamp(0.0, self.media.duration);
@@ -372,6 +405,7 @@ impl Island {
         if let Some(latest) = self.audio.as_ref().and_then(|s| s.receiver().try_iter().last())
             && latest.available
         {
+            self.device = latest.device_name.clone();
             let seen = (latest.volume, latest.muted);
             if self.audio_seen.is_some_and(|before| before != seen) {
                 self.state.show_volume(i32::from(latest.volume), latest.muted, now);
@@ -472,6 +506,12 @@ impl Island {
                     self.state.set_expanded(false, now);
                     open_clock();
                 }
+                // The wheel on a pill steps between its activities (`Step_`).
+                WM_MOUSEWHEEL if self.state.content.kind == Kind::Compact => {
+                    let delta = ((w >> 16) & 0xFFFF) as u16 as i16;
+                    self.state.step_activity(if delta > 0 { -1 } else { 1 }, now);
+                    self.wake();
+                }
                 COLLAPSE => {
                     self.state.set_expanded(false, now);
                     self.last_frame.get_or_insert(now);
@@ -560,7 +600,8 @@ impl Island {
         let elapsed = self.started.elapsed().as_secs_f64();
         let activities = self.activities();
         let (state, media) = (&self.state, &self.media);
-        let Self { surface, geom_cache, paint_cache, glyphs, formats, cover, spots, notice, .. } = self;
+        let Self { surface, geom_cache, paint_cache, glyphs, formats, cover, spots, notice, device, .. } = self;
+        let device = device.as_str();
         let formats = formats.get_or_insert_with(|| TextFormatCache::new(write));
         let mut text = Text { write, formats };
         spots.clear();
@@ -578,7 +619,7 @@ impl Island {
                 *cover = media.cover.as_ref().and_then(|c| cover_bitmap(ctx, &c.0)).map(|b| (key, b));
             }
             let mut dc = DrawCtx { ctx, factory, geom_cache, paint_cache, generation };
-            let mut kit = Kit { glyphs, text: &mut text, cover: cover.as_ref().map(|c| &c.1), spots, activities: &activities, notice: notice.as_ref() };
+            let mut kit = Kit { glyphs, text: &mut text, cover: cover.as_ref().map(|c| &c.1), spots, activities: &activities, notice: notice.as_ref(), device };
             // ponytail: a failed draw keeps the last picture; the next change paints again.
             let _ = draw(&mut dc, &mut kit, state, media, scale, elapsed);
         })?;
@@ -603,7 +644,7 @@ impl Drop for Island {
 }
 
 /// One SVG glyph in a 24 box centred on `at`, `size` across: stroked at 1.8, or filled.
-fn glyph(dc: &mut DrawCtx<'_>, glyphs: &mut GlyphPathCache, svg: &'static str, at: Point, size: f32, colour: Color, fill: bool) -> WinResult<()> {
+pub(crate) fn glyph(dc: &mut DrawCtx<'_>, glyphs: &mut GlyphPathCache, svg: &'static str, at: Point, size: f32, colour: Color, fill: bool) -> WinResult<()> {
     let geometry: ID2D1Geometry = glyphs.get_or_build_for(dc.factory, dc.generation, svg)?.cast()?;
     let brush = dc.paint_cache.brush(dc.ctx, dc.generation, colour)?;
     let k = size / 24.0;
@@ -633,22 +674,26 @@ fn shape_of(kind: Kind, box_: Rect) -> CornerShape {
 
 /// The black island and what it shows (`Render`, `DrawCompact`, `DrawLevel`).
 /// What the pictures draw with: glyphs, words, the cover, and where the presses go.
-struct Kit<'a, 'b> {
-    glyphs: &'a mut GlyphPathCache,
-    text: &'a mut Text<'b>,
-    cover: Option<&'a windows::Win32::Graphics::Direct2D::ID2D1Bitmap>,
-    spots: &'a mut Vec<(Rect, Spot)>,
-    activities: &'a [ActivityItem],
-    notice: Option<&'a otb_winrt::notification_feed::NotificationItem>,
+pub(crate) struct Kit<'a, 'b> {
+    pub(crate) glyphs: &'a mut GlyphPathCache,
+    pub(crate) text: &'a mut Text<'b>,
+    pub(crate) cover: Option<&'a windows::Win32::Graphics::Direct2D::ID2D1Bitmap>,
+    pub(crate) spots: &'a mut Vec<(Rect, Spot)>,
+    pub(crate) activities: &'a [ActivityItem],
+    pub(crate) notice: Option<&'a otb_winrt::notification_feed::NotificationItem>,
+    pub(crate) device: &'a str,
 }
 
 /// DirectWrite for the island's words.
-struct Text<'a> {
-    write: &'a IDWriteFactory,
-    formats: &'a mut TextFormatCache,
+pub(crate) struct Text<'a> {
+    pub(crate) write: &'a IDWriteFactory,
+    pub(crate) formats: &'a mut TextFormatCache,
 }
 
 fn draw(dc: &mut DrawCtx<'_>, kit: &mut Kit<'_, '_>, state: &IslandState, media: &MediaState, scale: f32, elapsed: f64) -> WinResult<()> {
+    if state.squircle {
+        return crate::squircle::draw(dc, kit, state, media, scale, elapsed);
+    }
     let black = Color::from_rgba8(0, 0, 0, 255);
     let edge = Color::new(0.0, 0.0, 0.0, 0.34);
     let content = state.content;
@@ -688,7 +733,7 @@ fn draw(dc: &mut DrawCtx<'_>, kit: &mut Kit<'_, '_>, state: &IslandState, media:
 
 /// Draws `body` inside `clip` (an origin geometry placed at `at`) at `opacity`, blurred by `blur` DIPs while that is
 /// more than a hair (`island::Soft`): recorded into a command list only then, so a settled picture costs nothing.
-fn soft(dc: &mut DrawCtx<'_>, blur: f32, opacity: f32, clip: &ID2D1Geometry, at: Rect, body: &mut dyn FnMut(&mut DrawCtx<'_>) -> WinResult<()>) -> WinResult<()> {
+pub(crate) fn soft(dc: &mut DrawCtx<'_>, blur: f32, opacity: f32, clip: &ID2D1Geometry, at: Rect, body: &mut dyn FnMut(&mut DrawCtx<'_>) -> WinResult<()>) -> WinResult<()> {
     use windows::Win32::Graphics::Direct2D::Common::D2D1_COMPOSITE_MODE_SOURCE_OVER;
     use windows::Win32::Graphics::Direct2D::{CLSID_D2D1GaussianBlur, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_PROPERTY_TYPE_FLOAT};
     let layered = |dc: &mut DrawCtx<'_>, body: &mut dyn FnMut(&mut DrawCtx<'_>) -> WinResult<()>| -> WinResult<()> {
@@ -770,7 +815,7 @@ fn art(dc: &mut DrawCtx<'_>, cover: Option<&windows::Win32::Graphics::Direct2D::
 }
 
 /// Seconds into the track now: where the session last said, plus the time since while playing (`Current`).
-fn current_position(media: &MediaState) -> f64 {
+pub(crate) fn current_position(media: &MediaState) -> f64 {
     if !media.playing || media.sampled_100ns == 0 {
         return media.position;
     }
@@ -786,7 +831,7 @@ fn skips_track(media: &MediaState) -> bool {
 }
 
 /// "m:ss", or "h:mm:ss" past an hour.
-fn clock(seconds: f64) -> String {
+pub(crate) fn clock(seconds: f64) -> String {
     let total = (seconds + 0.5).max(0.0) as u64;
     if total >= 3600 { format!("{}:{:02}:{:02}", total / 3600, total / 60 % 60, total % 60) } else { format!("{}:{:02}", total / 60, total % 60) }
 }
@@ -871,11 +916,11 @@ const RECORD_RING: &str = "M2,12 A10,10 0 1 1 22,12 A10,10 0 1 1 2,12";
 const RECORD_DOT: &str = "M6.5,12 A5.5,5.5 0 1 1 17.5,12 A5.5,5.5 0 1 1 6.5,12 Z";
 const STOPWATCH: &str = "M3.5,13.5 A8.5,8.5 0 1 1 20.5,13.5 A8.5,8.5 0 1 1 3.5,13.5 M9.5,1.8 L14.5,1.8 M12,1.8 L12,5 M18.5,7 L20.5,5 M12,13.5 L15.5,10";
 
-fn rgb(colour: u32, alpha: f32) -> Color {
+pub(crate) fn rgb(colour: u32, alpha: f32) -> Color {
     Color::new(((colour >> 16) & 0xFF) as f32 / 255.0, ((colour >> 8) & 0xFF) as f32 / 255.0, (colour & 0xFF) as f32 / 255.0, alpha)
 }
 
-fn activity_of(kit: &Kit<'_, '_>, source: Source) -> Option<ActivityItem> {
+pub(crate) fn activity_of(kit: &Kit<'_, '_>, source: Source) -> Option<ActivityItem> {
     let kind = match source {
         Source::Recording => ActivityKind::Recording,
         Source::Timer => ActivityKind::Timer,
@@ -886,7 +931,7 @@ fn activity_of(kit: &Kit<'_, '_>, source: Source) -> Option<ActivityItem> {
 }
 
 /// An activity's mark (`activity::Glyph`): the record ring, the timer's hourglass, the stopwatch.
-fn activity_glyph(dc: &mut DrawCtx<'_>, glyphs: &mut GlyphPathCache, kind: ActivityKind, at: Point, size: f32, ink: Color) -> WinResult<()> {
+pub(crate) fn activity_glyph(dc: &mut DrawCtx<'_>, glyphs: &mut GlyphPathCache, kind: ActivityKind, at: Point, size: f32, ink: Color) -> WinResult<()> {
     match kind {
         ActivityKind::Recording => {
             glyph(dc, glyphs, RECORD_RING, at, size, ink, false)?;
@@ -898,7 +943,7 @@ fn activity_glyph(dc: &mut DrawCtx<'_>, glyphs: &mut GlyphPathCache, kind: Activ
 }
 
 /// The time an activity shows (`activity::Text`): a countdown shows the second it is in.
-fn activity_text(item: &ActivityItem, tenths: bool) -> String {
+pub(crate) fn activity_text(item: &ActivityItem, tenths: bool) -> String {
     otb_activity::recordings::format_activity_clock(item.seconds, item.kind == ActivityKind::Timer, tenths)
 }
 
@@ -932,7 +977,7 @@ fn draw_satellite(dc: &mut DrawCtx<'_>, kit: &mut Kit<'_, '_>, circle: Rect, sou
 
 /// The activity card (`DrawActivityCard`), on its 64-high design scaled to the card: round keys (stop for a
 /// recording; open the Clock and dismiss for a timer or stopwatch) and the time large at the right.
-fn draw_activity_card(dc: &mut DrawCtx<'_>, kit: &mut Kit<'_, '_>, shape: Rect, source: Source) -> WinResult<()> {
+pub(crate) fn draw_activity_card(dc: &mut DrawCtx<'_>, kit: &mut Kit<'_, '_>, shape: Rect, source: Source) -> WinResult<()> {
     let Some(item) = activity_of(kit, source) else { return Ok(()) };
     let k = (shape.bottom - shape.top) / (crate::state::ACTIVITY_CARD_HEIGHT / 1.5);
     let (x0, y0) = (shape.left, shape.top);
@@ -978,7 +1023,7 @@ fn draw_activity_card(dc: &mut DrawCtx<'_>, kit: &mut Kit<'_, '_>, shape: Rect, 
 
 /// A notification on the island (`DrawNotice`): the fold chevron at the top right, then the app, the title and up
 /// to two lines of text. ponytail: the app's logo (36) comes with the notification centre's icons.
-fn draw_notice(dc: &mut DrawCtx<'_>, kit: &mut Kit<'_, '_>, card: Rect) -> WinResult<()> {
+pub(crate) fn draw_notice(dc: &mut DrawCtx<'_>, kit: &mut Kit<'_, '_>, card: Rect) -> WinResult<()> {
     let Some(item) = kit.notice else { return Ok(()) };
     glyph(dc, kit.glyphs, "M5,9 L12,16 19,9", Point::new(card.right - 26.0, card.top + 14.0), 14.0, Color::WHITE, false)?;
     let middle = card.top + 28.0 + (card.bottom - card.top - 28.0) / 2.0;
@@ -1034,7 +1079,7 @@ fn draw_bars(dc: &mut DrawCtx<'_>, centre: Point, high: f32, colour: Color, play
     Ok(())
 }
 
-fn fill_round(dc: &mut DrawCtx<'_>, r: Rect, radius: f32, colour: Color) -> WinResult<()> {
+pub(crate) fn fill_round(dc: &mut DrawCtx<'_>, r: Rect, radius: f32, colour: Color) -> WinResult<()> {
     let brush = dc.paint_cache.brush(dc.ctx, dc.generation, colour)?;
     let rounded = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT { rect: rect(r), radiusX: radius, radiusY: radius };
     // SAFETY: fill on the live context.
@@ -1051,7 +1096,7 @@ fn draw_media_pill(dc: &mut DrawCtx<'_>, kit: &mut Kit<'_, '_>, box_: Rect, medi
 
 /// The keyboard bar's slider inside the island (`DrawLevel`): the pill is the bar, filled to the level; charging is
 /// blue with its light running along and the percentage.
-fn draw_level(dc: &mut DrawCtx<'_>, glyphs: &mut GlyphPathCache, text: &mut Text<'_>, box_: Rect, content: &Content, level: f32, elapsed: f64) -> WinResult<()> {
+pub(crate) fn draw_level(dc: &mut DrawCtx<'_>, glyphs: &mut GlyphPathCache, text: &mut Text<'_>, box_: Rect, content: &Content, level: f32, elapsed: f64) -> WinResult<()> {
     const INSET: f32 = 4.0;
     let track = Rect::from_ltrb(box_.left + INSET, box_.top + INSET, box_.right - INSET, box_.bottom - INSET);
     let height = track.bottom - track.top;

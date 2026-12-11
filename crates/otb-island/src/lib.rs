@@ -3,4 +3,5 @@
 pub const CRATE_NAME: &str = "otb-island";
 
 pub mod host;
+mod squircle;
 pub mod state;

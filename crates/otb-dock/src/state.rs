@@ -183,8 +183,9 @@ pub struct DockSettings {
     pub monitor_selection: String,
     /// The top status bar (`TopStatusBar`, and always with Dex, whose status lives there).
     pub top_bar: bool,
-    /// The Dynamic Island at the top centre (`DynamicIsland`).
+    /// The Dynamic Island at the top centre (`DynamicIsland`), in its squircle style (`SquircleIsland`).
     pub island: bool,
+    pub squircle_island: bool,
 }
 
 impl Default for DockSettings {
@@ -271,6 +272,7 @@ impl DockSettings {
             dock_theme: core.as_ref().filter(|s| s.separate_dock_theme).map(|s| s.dock_theme),
             dock_outline: core.as_ref().is_some_and(|s| s.dock_outline),
             island: flag("DynamicIsland", false),
+            squircle_island: flag("SquircleIsland", false),
             top_bar: flag("TopStatusBar", false) || core.as_ref().is_some_and(|s| s.effective_ui_version(true) >= 95 && s.dex_desktop),
             monitor_selection: settings.get("DockMonitor").and_then(Value::as_str).unwrap_or_default().to_owned(),
         }

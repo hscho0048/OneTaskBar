@@ -276,10 +276,11 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             media: Some(Arc::new(otb_winrt::media_session::MediaSessionService::new_winrt())),
         };
         let mut island = otb_island::host::Island::new(&comp, primary, &services, true).inspect_err(|e| tracing::warn!(%e, "island")).ok();
-        if let Some(island) = &mut island
-            && let Err(e) = island.show(&mut comp, &device)
-        {
-            tracing::warn!(%e, "island not shown");
+        if let Some(island) = &mut island {
+            island.set_squircle(settings.squircle_island);
+            if let Err(e) = island.show(&mut comp, &device) {
+                tracing::warn!(%e, "island not shown");
+            }
         }
         island
     } else {
@@ -520,6 +521,10 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             }
             island.frame(&mut comp, &device);
             animating |= island.animating();
+            if island.take_sound_request() {
+                // ponytail: the sound page comes with the quick settings panels (Phase 4).
+                tracing::debug!("island asked for the sound page");
+            }
             for opened in island.take_opened() {
                 // The sender comes forward (`popups->open`). ponytail: the toast's own launch arguments come with the
                 // notification centre.

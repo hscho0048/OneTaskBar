@@ -209,6 +209,16 @@ fn build_linear_gradient(
     }
 }
 
+/// A linear gradient brush from `from` to `to` through `stops` (position 0..1, colour), at full opacity.
+pub fn build_linear_gradient_brush(
+    ctx: &ID2D1DeviceContext,
+    stops: &[(f32, Color)],
+    from: (f32, f32),
+    to: (f32, f32),
+) -> WinResult<ID2D1LinearGradientBrush> {
+    build_linear_gradient(ctx, stops, from, to, 1.0)
+}
+
 /// Borrowed Direct2D drawing resources + theme caches for a single frame/pass.
 pub struct DrawCtx<'a> {
     pub ctx: &'a ID2D1DeviceContext,
