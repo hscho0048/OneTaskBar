@@ -616,6 +616,22 @@ C++를 퇴역시킬 때 동등성 차이로 오인하지 않도록, Rust에서 �
 | 고정 트레이 UIA 속성 감시 | 위치·이름 등 속성 변경 이벤트 | 힙 값이 없는 스칼라 속성(IsOffscreen)만 감시 | windows-rs 0.62 `#[implement]` shim의 VARIANT 이중 해제 (§6.2 FFI 규칙) |
 | 고정 트레이 스캔 | 보이는 동안 1초 `PrintWindow` 픽셀 폴링 | UIA 구조·속성 이벤트로만 다시 스캔 | 상시 아이들 폴링 제거 (§5.3) |
 
+### 9.2 Phase 3 현황 (2026-12-11)
+
+옮긴 것: 독 4변과 Dex, 교체 모드(마스크, 자동 숨김 유지·Reveal, 리스), 독 자동 숨김, 전체 화면 숨김(모니터별), 더보기 패널, 툴팁, 창 미리보기, 다중 모니터(제자리 재배치), 독 판과 테마 추종, 투명 효과 꺼짐에서의 잉크, TopBar(핀 트레이, 위 띠 예약), Dynamic Island(Mac/Squircle, 미디어 카드와 커버, 활동, 알림, 위 띠 예약). 모두 쉬는 동안 프레임 0·폴링 없음(Clock hive와 녹화 확인만 C++처럼 2·6초/1초).
+
+완료 기준 대비 남은 것:
+- 4변/Dex 독 + TopBar + Island(Mac/Squircle) **1×/2× DPI 스크린샷 비교**: 2× 캡처만 있음, 1× 비교와 C++ 나란히 비교는 아직.
+- 적응 잉크 2단계(투명 효과 켜짐에서 이벤트 샘플링), dock_look(사용자 독 바탕·사진·블러), 독 진행바·`9+` 배지, 미디어 칩(TopBar)과 NowBar, 알림 앱 아이콘, 창 미리보기 FluidArrival, Island 제목 marquee·눌림 표시·ShareX 녹화 폴더·OBS/Snipping Tool 정지.
+- Phase 3 #3 나머지 호스트(TouchInput WM_POINTER, TextField IMM32, GlassMenu 창 호스트), #4 FluidLook·GPU Refraction 등은 첫 사용처(Phase 4)와 함께.
+
+실기 확인 목록(사용자 동의 필요, 한 번에 부탁):
+- 세로 독(클릭, 드래그, 자동 숨김 슬라이드), 세로 교체 모드, Dex(시작·데스크톱·작업 보기·파인더, 글자 가독성).
+- 더보기 패널(220ms 열기, 330ms 닫기, 휠, 클릭), 툴팁 위치, 창 미리보기(클릭 전환, X 닫기), 두 모니터 독과 창 이동.
+- 교체 + TopBar 또는 Island: 위 26px 예약, 작업 끝내기·--stop 뒤 해제.
+- Island: 실제 음악 재생(커버, 카드 키, 시크), 카드 연 채 다른 앱에서 마우스 끊김 없음, Clock 앱 타이머/스톱워치, Game Bar 녹화(Win+Alt+R), 실제 알림 표시와 열기, Squircle 스타일.
+- 투명 효과 켜고 독 판·잉크.
+
 ## 10. 검증 전략 및 완료 기준 (Verification & Done Criteria)
 
 1. **연속곡률(G2) 및 원형 보존 검증** (`continuous-corner-curvature-plan.md` §6 기준):

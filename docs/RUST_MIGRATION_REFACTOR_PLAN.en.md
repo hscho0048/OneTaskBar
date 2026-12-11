@@ -616,6 +616,22 @@ Kept in one place so these are not mistaken for parity gaps when the C++ build i
 | Pinned tray UIA property watch | property events such as bounds and name | only scalar properties with no heap value (IsOffscreen) | the windows-rs 0.62 `#[implement]` shim frees a VARIANT twice (§6.2 FFI rule) |
 | Pinned tray scans | 1 s `PrintWindow` pixel polling while visible | rescans on UIA structure and property events only | no idle polling (§5.3) |
 
+### 9.2 Phase 3 status (2026-12-11)
+
+Ported: docks on all four edges and Dex, replace mode (masks, auto-hide kept with Reveal, lease), dock auto-hide, full-screen hiding per monitor, the hidden apps panel, tooltips, window previews, several monitors (re-placed in place), the dock plate following the theme, ink with transparency effects off, the top bar (pinned tray, top band), the Dynamic Island (Mac and squircle, media card with cover, activities, notices, top band). None of it draws or wakes at rest and none polls (only the Clock hive and a running recording are looked at every 2 or 6 s and every second, as in C++).
+
+Left against the done criteria:
+- **1x/2x DPI screenshot comparison** of the docks, top bar and island: only 2x captures so far; no 1x or side-by-side with C++ yet.
+- Adaptive ink stage 2 (event sampling with transparency on), dock_look (the user's dock background, picture, blur), dock progress bars and `9+` badge, the top bar's media chip and the NowBar, notification app icons, the previews' FluidArrival, the island's title marquee, pressed look, ShareX folder and OBS/Snipping Tool stop.
+- Phase 3 #3's remaining hosts (TouchInput WM_POINTER, TextField IMM32, GlassMenu window host) and #4 (FluidLook, GPU refraction) come with their first users in Phase 4.
+
+On-device checks (need the user's consent; asked for together):
+- Side docks (clicks, drag, auto-hide slide), side replace mode, Dex (Start, desktops, task view, finder, legibility).
+- Hidden apps panel (opens at 220 ms, closes at 330 ms, wheel, clicks), tooltip placement, window previews (switch on click, close key), two monitors and moving windows.
+- Replace mode with the top bar or the island: top 26 px reserved, released after End task or --stop.
+- Island: real playback (cover, card keys, seek), no mouse stutter in other apps with the card open, Clock timer and stopwatch, Game Bar recording (Win+Alt+R), real notices shown and opened, squircle style.
+- Transparency effects on: the dock plate and ink.
+
 ## 10. Verification Strategy and Done Criteria
 
 1. **Verifying continuous curvature (G2) and circle preservation** (per §6 of `continuous-corner-curvature-plan.md`):
