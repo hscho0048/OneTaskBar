@@ -1,7 +1,8 @@
 //! The Clock app's timer and stopwatch and a running screen recording, watched on a thread of their own
 //! (`native/src/activity/Activities.cpp` `Watching`): folder change notices wake it; the Clock's hive is written back
-//! late, so it is also looked at on its own (every 2 s while a timer or stopwatch shows, else 6 s), and a running
-//! recording every second. What it finds is handed over with a wake.
+//! late, so a notice from its folder brings two more reads (2 s and 6 s on); a running recording is looked at every
+//! second. Nothing else wakes it (C++ also read the hive every 2 or 6 s at all times). The owner runs it only while
+//! something shows it. What it finds is handed over with a wake.
 //!
 //! A recording is a video file in a recorder's folder that something still holds open for writing.
 
@@ -157,6 +158,9 @@ pub fn scan(folders: &[Folder], now: i64) -> Option<(String, i64)> {
     newest
 }
 
+/// How often watcher threads woke (measurements: none at rest).
+pub static WAKES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The watcher thread; stops on drop.
 pub struct ActivityWatcher {
     found: Arc<Mutex<Found>>,
@@ -219,9 +223,17 @@ fn watching(stop: HANDLE, out: &Mutex<Found>, changed: &(dyn Fn() + Send + Sync)
     let mut backend = Win32ClockHiveBackend;
     let mut last = Found::default();
     let mut first = true;
+    // The Clock writes its hive back late: after a notice from its folder, two more reads (2 s and 6 s on). No
+    // standing period: at rest with nothing recording the thread sleeps until a folder changes.
+    let mut rechecks: Vec<std::time::Instant> = Vec::new();
     loop {
-        let has_clock = last.clock.timer || last.clock.watch;
-        let wait = if last.recording.is_some() { 1000 } else if clock.is_none() { INFINITE } else if has_clock { 2000 } else { 6000 };
+        let soonest = rechecks.iter().min().map(|at| at.saturating_duration_since(std::time::Instant::now()).as_millis() as u32);
+        let wait = match (last.recording.is_some(), soonest) {
+            (true, Some(ms)) => ms.min(1000),
+            (true, None) => 1000,
+            (false, Some(ms)) => ms,
+            (false, None) => INFINITE,
+        };
         // SAFETY: waits on handles owned by this thread (and the stop event, alive until joined).
         let result = if first { WAIT_TIMEOUT } else { unsafe { WaitForMultipleObjects(&handles, false, wait) } };
         if result == WAIT_OBJECT_0 || result.0 >= WAIT_OBJECT_0.0 + handles.len() as u32 && result != WAIT_TIMEOUT {
@@ -232,8 +244,14 @@ fn watching(stop: HANDLE, out: &Mutex<Found>, changed: &(dyn Fn() + Send + Sync)
             // SAFETY: re-arms the notice that fired.
             let _ = unsafe { FindNextChangeNotification(handles[i]) };
         }
+        WAKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let now = now_100ns();
         let mut next = last.clone();
+        let instant = std::time::Instant::now();
+        if fired.is_some() && fired == clock_index {
+            rechecks = vec![instant + Duration::from_secs(2), instant + Duration::from_secs(6)];
+        }
+        rechecks.retain(|at| *at > instant);
         if first || fired.is_some_and(|i| Some(i) != clock_index) || (result == WAIT_TIMEOUT && last.recording.is_some()) {
             // A recorder writes several times a second: at most two looks a second.
             if fired.is_some() {

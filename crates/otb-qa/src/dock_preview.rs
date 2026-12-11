@@ -479,6 +479,7 @@ pub fn run(args: &[String]) -> i32 {
         && !card
     {
         println!("island paints while resting: {}", island.painted() - island_rest);
+        println!("activity watcher wakes in the whole run: {}", otb_activity::watch::WAKES.load(std::sync::atomic::Ordering::Relaxed));
     }
     println!("animation frames: {frames}, idle wakes: {wakes}, input letter: {:?}, tray icons: {}", dock.status().input_label, dock.tray_count());
     if self_test {
