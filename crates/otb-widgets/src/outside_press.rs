@@ -106,20 +106,25 @@ impl OutsidePress {
 impl Drop for OutsidePress {
     fn drop(&mut self) {
         WATCHES.lock().retain(|w| w.id != self.id);
-        // The thread may not have started its loop yet: ask until it has an id, then wait for it.
+        // The thread may not have started its loop yet: ask until it has an id, then wait for it. A thread that has
+        // an id but takes no message is gone already (the process is ending and took it, as when a thread-local owner
+        // drops at exit): it is not waited for.
         if let Some(worker) = self.worker.take() {
             loop {
                 let id = self.thread.load(Ordering::Acquire);
-                // SAFETY: ends the hook thread's message loop.
-                if id != 0 && unsafe { PostThreadMessageW(id as u32, WM_QUIT, WPARAM(0), LPARAM(0)) }.is_ok() {
+                if id != 0 {
+                    // SAFETY: ends the hook thread's message loop.
+                    if unsafe { PostThreadMessageW(id as u32, WM_QUIT, WPARAM(0), LPARAM(0)) }.is_ok() {
+                        let _ = worker.join();
+                    }
                     break;
                 }
                 if worker.is_finished() {
+                    let _ = worker.join();
                     break;
                 }
                 std::thread::yield_now();
             }
-            let _ = worker.join();
         }
     }
 }
