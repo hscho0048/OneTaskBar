@@ -170,8 +170,10 @@ pub fn run(_args: &[String]) -> i32 {
     println!("되돌린 뒤: 버튼 {} (트레이 {}), 루트 offscreen={}", restored.0, restored.1, restored.2);
     let _ = std::fs::remove_file(&lease);
 
-    let keeps_tree = masked.0 > 0 && masked.1 > 0 && !masked.2;
-    let keeps_capture = colours_masked > 8;
+    // Judged against the unmasked taskbar: the mask must change nothing the tray reader uses. (The root's own
+    // IsOffscreen is not a criterion: some taskbars report it true while on screen; the reader handles that.)
+    let keeps_tree = masked.0 > 0 && masked.1 > 0 && masked.0 == before.0 && masked.1 == before.1 && masked.2 == before.2;
+    let keeps_capture = colours_masked > 8 && colours_before > 8;
     println!("UIA 트리 유지: {}", if keeps_tree { "예" } else { "아니오" });
     println!("캡처 유지: {}", if keeps_capture { "예" } else { "아니오" });
     println!("판정: {}", if keeps_tree && keeps_capture { "(B) 제자리 마스크 가능" } else { "(A) C++ 방식(자동 숨김 + Reveal)" });
