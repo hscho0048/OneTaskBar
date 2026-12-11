@@ -1055,6 +1055,16 @@ impl Painter<'_, '_> {
         };
     }
 
+    /// The film face (`material::Film`): a row's quieter plate.
+    pub fn film(&mut self, rect: Rect, corner: f32) -> WinResult<()> {
+        otb_theme::material::draw_film(&mut self.dc, self.look, rect, CornerShape::g2(corner), 1.0)
+    }
+
+    /// `body` turned by `degrees` around `centre`.
+    pub fn turned(&mut self, degrees: f32, centre: Point, body: impl FnOnce(&mut Self) -> WinResult<()>) -> WinResult<()> {
+        self.layer(Matrix3x2::rotation_around(degrees, windows_numerics::Vector2 { X: centre.x, Y: centre.y }), 1.0, body)
+    }
+
     /// The card face (`material::Card`).
     pub fn card(&mut self, rect: Rect, corner: f32) -> WinResult<()> {
         draw_card(&mut self.dc, self.look, rect, CornerShape::g2(corner), 1.0)

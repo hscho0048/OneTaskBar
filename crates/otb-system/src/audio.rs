@@ -38,6 +38,9 @@ pub struct AudioState {
     pub muted: bool,
     pub device_name: String,
     pub endpoints: Vec<AudioEndpointInfo>,
+    /// Windows lets the default output be chosen here (the policy interface could be made); otherwise only the
+    /// output in use is shown.
+    pub can_switch: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +83,17 @@ mod policy {
         fn SetDefaultEndpoint(&self, id: PCWSTR, role: i32) -> HRESULT;
     }
 
+    /// Whether the policy object can be made here (asked once; a refusal is logged once).
+    pub fn available() -> bool {
+        use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+        // SAFETY: makes and drops the policy object on this (COM) worker thread.
+        let made = unsafe { CoCreateInstance::<_, IPolicyConfig>(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL) }.is_ok();
+        if !made {
+            tracing::warn!("Windows' output policy interface is not available; outputs are not switched here");
+        }
+        made
+    }
+
     /// The device for the console, multimedia and communications roles; true when all three took it.
     pub fn set_default(id: &str) -> bool {
         use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
@@ -109,6 +123,8 @@ pub struct Win32AudioBackend {
     devices: Option<IMMNotificationClient>,
     /// The endpoint id the volume callback is registered on, its volume interface and the callback.
     bound: Option<(String, IAudioEndpointVolume, IAudioEndpointVolumeCallback)>,
+    /// Whether the policy interface could be made, asked once.
+    can_switch: Option<bool>,
 }
 
 // SAFETY: the service bus builds the backend on its worker thread after joining the MTA (`ServiceBus` worker,
@@ -281,6 +297,7 @@ impl AudioBackend for Win32AudioBackend {
                 muted,
                 device_name,
                 endpoints: Self::list_render_endpoints_readonly(),
+                can_switch: *self.can_switch.get_or_insert_with(policy::available),
             }
         }
     }
@@ -288,7 +305,7 @@ impl AudioBackend for Win32AudioBackend {
     fn apply(&mut self, cmd: AudioCommand, current: &AudioState) {
         if let AudioCommand::SetDefaultEndpoint(id) = &cmd {
             // Only an endpoint id Windows itself listed goes to the undocumented interface.
-            if is_render_endpoint_id(id) && current.endpoints.iter().any(|e| e.id == *id) && !policy::set_default(id) {
+            if current.can_switch && is_render_endpoint_id(id) && current.endpoints.iter().any(|e| e.id == *id) && !policy::set_default(id) {
                 tracing::warn!("Windows kept the default output as it was");
             }
             return;
@@ -493,6 +510,7 @@ mod tests {
             muted: false,
             device_name: "Speakers".into(),
             endpoints: Vec::new(),
+            can_switch: true,
         }));
         let st_c = Arc::clone(&state);
         let svc = AudioService::with_backend(false, move || FakeAudioBackend {

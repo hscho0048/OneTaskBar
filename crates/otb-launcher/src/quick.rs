@@ -76,8 +76,8 @@ pub enum QuickRequest {
     Power,
     /// A toggle changed this `settings.json` key; the owner applies it.
     Preference(String),
-    /// The sound page takes the panel's place (the player's output key).
-    Sound,
+    /// A quick settings page takes the panel's place (the player's output key, the Wi-Fi tile's shortcut).
+    Page(crate::detail::Page),
 }
 
 /// The live sources quick settings watches while open.
@@ -410,12 +410,15 @@ impl Quick {
             self.close = true;
             return;
         }
+        if key == "wifi" {
+            self.requests.push(QuickRequest::Page(crate::detail::Page::Wifi));
+            return;
+        }
         let target = match key {
             "windows" => "ms-settings:",
             "capture" => "ms-screenclip:",
             "manager" => "taskmgr.exe",
             "night-light" => "ms-settings:nightlight",
-            "wifi" => "ms-settings:network-wifi",
             "bluetooth" => "ms-settings:bluetooth",
             "dnd" => "ms-settings:notifications",
             "efficiency" => "ms-settings:powersleep",
@@ -1021,7 +1024,7 @@ impl PanelContent for Quick {
                     media.send(MediaCommand::PlayPause);
                 }
             }
-            MEDIA_OUTPUT => self.requests.push(QuickRequest::Sound),
+            MEDIA_OUTPUT => self.requests.push(QuickRequest::Page(crate::detail::Page::Sound)),
             MEDIA_ART => tracing::debug!(id, "quick key not native yet"),
             _ => {}
         }

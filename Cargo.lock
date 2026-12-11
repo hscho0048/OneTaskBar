@@ -364,6 +364,7 @@ version = "10.0.2"
 dependencies = [
  "otb-activity",
  "otb-core",
+ "otb-dock",
  "otb-gfx",
  "otb-i18n",
  "otb-search",
@@ -379,6 +380,7 @@ dependencies = [
  "windows",
  "windows-core",
  "windows-numerics",
+ "zeroize",
 ]
 
 [[package]]
@@ -467,6 +469,7 @@ version = "10.0.2"
 dependencies = [
  "crossbeam-channel",
  "otb-core",
+ "otb-i18n",
  "otb-storage",
  "otb-winrt",
  "parking_lot",
@@ -504,6 +507,7 @@ dependencies = [
  "windows",
  "windows-core",
  "windows-numerics",
+ "zeroize",
 ]
 
 [[package]]

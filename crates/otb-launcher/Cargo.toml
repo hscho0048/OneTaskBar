@@ -15,6 +15,7 @@ otb-search = { path = "../otb-search" }
 otb-storage = { path = "../otb-storage" }
 otb-winrt = { path = "../otb-winrt" }
 otb-system = { path = "../otb-system" }
+zeroize.workspace = true
 otb-shell = { path = "../otb-shell" }
 otb-activity = { path = "../otb-activity" }
 otb-gfx = { path = "../otb-gfx" }

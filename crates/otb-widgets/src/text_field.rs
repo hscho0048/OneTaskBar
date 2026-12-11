@@ -63,6 +63,22 @@ impl TextField {
     #[inline]
     pub fn set_masked(&mut self, masked: bool) {
         self.masked = masked;
+        if masked {
+            // A secret is typed into room made once, so no insert moves (and leaves behind) the old buffer.
+            self.text.reserve(self.limit * 4);
+        }
+    }
+
+    /// Zeroes the text and the composition in place, then empties them (a password after its use and when the
+    /// panel hides).
+    // ponytail: the short-lived copies made while typing or drawing (`insert`'s filtered run, `shown`) are not
+    // wiped; a locked field type if that ever matters.
+    pub fn wipe(&mut self, now_ms: u64) {
+        use zeroize::Zeroize;
+        self.text.zeroize();
+        self.composition.zeroize();
+        (self.caret, self.anchor, self.pending_high) = (0, 0, None);
+        self.blink_start_ms = now_ms;
     }
 
     #[inline]
@@ -143,7 +159,12 @@ impl TextField {
     }
 
     pub fn set_text(&mut self, value: &str, now_ms: u64) {
-        self.text = value.chars().take(self.limit).collect();
+        if self.masked {
+            self.wipe(now_ms);
+            self.text.extend(value.chars().take(self.limit));
+        } else {
+            self.text = value.chars().take(self.limit).collect();
+        }
         self.composition.clear();
         let chars = self.text.chars().count();
         self.caret = chars;
@@ -514,6 +535,24 @@ fn char_to_byte_index(s: &str, char_idx: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_masked_field_types_in_place_and_wipes_to_zero() {
+        let mut f = TextField::new(63);
+        f.set_masked(true);
+        let room = f.text.as_ptr();
+        f.insert("p&ss<w>rd'\"", 0);
+        f.paste("한글비번", 0);
+        assert_eq!(f.text.as_ptr(), room, "typing a secret never moves its buffer");
+        f.select_all();
+        assert_eq!(f.selected_text(), None, "a password is never copied");
+        let (ptr, cap) = (f.text.as_ptr(), f.text.capacity());
+        f.wipe(0);
+        assert!(f.committed().is_empty());
+        // SAFETY: the buffer is still owned by the field (wipe keeps its room); only read back.
+        let left = unsafe { std::slice::from_raw_parts(ptr, cap) };
+        assert!(left.iter().all(|&b| b == 0), "the wiped room holds no plaintext");
+    }
 
     #[test]
     fn paste_flattens_lines_and_wm_char_pairs_surrogates() {

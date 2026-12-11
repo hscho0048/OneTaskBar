@@ -235,18 +235,29 @@ pub fn run(args: &[String]) -> i32 {
         otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} search", otb_launcher::search::RADIUS, otb_launcher::PanelStyle::Launcher, otb_launcher::search::Search::new(otb_storage::DataStore::from_env())).ok()
     }).flatten();
     let mut search_step = 0u8;
-    // `--sound`: the sound page at 1 s with two sample outputs (nothing is switched).
-    let mut sound_page = args.iter().any(|a| a == "--sound").then(|| {
-        let mut page = otb_launcher::detail::Detail::new(None);
+    // `--sound` / `--wifi`: the page at 1 s with sample outputs and networks (nothing reaches Windows).
+    let wifi_page = args.iter().any(|a| a == "--wifi" || a == "--wifi-ask");
+    let mut sound_page = args.iter().any(|a| a == "--sound" || a == "--wifi" || a == "--wifi-ask").then(|| {
+        let mut page = otb_launcher::detail::Detail::new(otb_launcher::QuickServices::default());
+        if wifi_page {
+            page.set_page(otb_launcher::detail::Page::Wifi);
+        }
+        let net = |name: &str, signal, generation, secure, connected| otb_system::wifi::WifiNetwork { name: name.into(), signal, generation, secure, connected, ..Default::default() };
+        let wifi = otb_system::wifi::WifiState {
+            available: true,
+            networks: vec![net("Office", 92, 6, true, true), net("Galaxy S24 Ultra", 70, 6, true, false), net("Cafe Guest", 45, 5, false, false), net("Home&5G", 20, 7, true, false)],
+            ..Default::default()
+        };
         page.probe(otb_system::audio::AudioState {
             available: true,
             volume: 46,
+            can_switch: true,
             endpoints: vec![
                 otb_system::audio::AudioEndpointInfo { id: "a".into(), name: "Speakers (Realtek(R) Audio)".into(), is_default: true },
                 otb_system::audio::AudioEndpointInfo { id: "b".into(), name: "Galaxy Buds2 Pro".into(), is_default: false },
             ],
             ..Default::default()
-        });
+        }, wifi);
         otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} page", otb_launcher::detail::RADIUS, otb_launcher::PanelStyle::Rise, page).ok()
     }).flatten();
     let mut sound_step = 0u8;
@@ -497,6 +508,10 @@ pub fn run(args: &[String]) -> i32 {
             if sound_step == 0 && started.elapsed() >= Duration::from_secs(1) {
                 sound_step = 1;
                 let _ = panel.open(&mut comp, &device, dock_side);
+                if args.iter().any(|a| a == "--wifi-ask") {
+                    panel.content.press_network(3);
+                    panel.time_changed();
+                }
                 println!("sound page open: {}", panel.visible());
             }
             panel.frame(&mut comp, &device);

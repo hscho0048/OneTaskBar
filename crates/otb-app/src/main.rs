@@ -710,7 +710,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                     // The clock: the calendar beside quick settings.
                     otb_launcher::QuickRequest::Calendar => intents.push(PanelIntent::Calendar(panel.hwnd().0 as isize)),
                     otb_launcher::QuickRequest::Notices => intents.push(PanelIntent::Notices),
-                    otb_launcher::QuickRequest::Sound => intents.push(PanelIntent::Page(otb_launcher::detail::Page::Sound)),
+                    otb_launcher::QuickRequest::Page(page) => intents.push(PanelIntent::Page(page)),
                     // ponytail: the settings window and the power menu come with their panels.
                     other => tracing::debug!(?other, "quick settings request"),
                 }
@@ -893,7 +893,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                 }
                 PanelIntent::Page(page) => {
                     if detail.is_none() {
-                        detail = otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} page", otb_launcher::detail::RADIUS, otb_launcher::PanelStyle::Rise, otb_launcher::detail::Detail::new(quick_services.audio.clone()))
+                        detail = otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} page", otb_launcher::detail::RADIUS, otb_launcher::PanelStyle::Rise, otb_launcher::detail::Detail::new(quick_services.clone()))
                             .inspect_err(|e| tracing::warn!(%e, "quick settings page"))
                             .ok();
                     }

@@ -13,7 +13,10 @@ use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
 use windows::Win32::NetworkManagement::WiFi::{
     L2_NOTIFICATION_DATA, WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO_LIST, WLAN_NOTIFICATION_SOURCE_ACM,
     WLAN_NOTIFICATION_SOURCE_MSM, WLAN_NOTIFICATION_SOURCE_NONE, WlanCloseHandle, WlanEnumInterfaces, WlanFreeMemory,
-    WlanOpenHandle, WlanQueryInterface, WlanRegisterNotification, wlan_interface_state_connected,
+    WlanOpenHandle, WlanQueryInterface, WlanRegisterNotification, wlan_interface_state_connected, WLAN_AVAILABLE_NETWORK_CONNECTED,
+    WLAN_AVAILABLE_NETWORK_LIST, WLAN_CONNECTION_PARAMETERS, WLAN_PROFILE_USER, WlanConnect, WlanDisconnect, WlanGetAvailableNetworkList,
+    WlanScan, WlanSetProfile, dot11_BSS_type_any, wlan_connection_mode_profile, wlan_notification_acm_scan_complete,
+    wlan_notification_acm_scan_fail,
     wlan_intf_opcode_current_connection, wlan_notification_acm_connection_complete, wlan_notification_acm_disconnected,
     wlan_notification_acm_interface_arrival, wlan_notification_acm_interface_removal, wlan_notification_msm_connected,
     wlan_notification_msm_disconnected, wlan_notification_msm_signal_quality_change,
@@ -50,6 +53,8 @@ pub struct WifiState {
     /// Wi-Fi generation of the current connection (4-7), `0` when unknown or not connected.
     pub generation: u8,
     pub networks: Vec<WifiNetwork>,
+    /// What the last scan or connection attempt reported (Windows' error text), empty when it went well.
+    pub notice: String,
 }
 
 /// Password-carrying connect payload with `zeroize` drop guarantee; intentionally omits `Debug` on password
@@ -63,10 +68,23 @@ pub struct WifiConnectRequest {
     pub password: Zeroizing<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum WifiCommand {
     RefreshScan,
     Disconnect,
+    /// Join a network (its stored profile, else one made from the passphrase).
+    Connect(WifiConnectRequest),
+}
+
+/// Never prints the passphrase.
+impl std::fmt::Debug for WifiCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RefreshScan => f.write_str("RefreshScan"),
+            Self::Disconnect => f.write_str("Disconnect"),
+            Self::Connect(req) => write!(f, "Connect({:?})", req.name),
+        }
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -181,10 +199,12 @@ pub trait WifiBackend: Send + 'static {
 
 /// WLAN backend. Reads the first interface's current connection (`WifiWatcher::ReadNow`); while attached it listens
 /// for connection (ACM) and signal (MSM) notices, which only ask the worker to read again.
-// ponytail: no byte counters (`GetIfEntry2`) for the traffic arrows, no scan list, connect or profiles yet; they
-// come with the quick settings port.
+// ponytail: no byte counters (`GetIfEntry2`) for the traffic arrows. Scans and connections use the first adapter, as
+// does the connection read; a second Wi-Fi adapter is not offered.
 #[derive(Default)]
 pub struct Win32WifiBackend {
+    /// What the last scan or connection attempt reported.
+    notice: String,
     client: Option<HANDLE>,
     /// The notice callback's context; freed after the callback is unregistered and the handle closed.
     context: Option<Box<Sender<BusCmd<WifiCommand>>>>,
@@ -215,7 +235,14 @@ unsafe extern "system" fn wlan_notice(data: *mut L2_NOTIFICATION_DATA, context: 
     let (notice, wake) = unsafe { (&*data, &*(context as *const Sender<BusCmd<WifiCommand>>)) };
     let code = notice.NotificationCode as i32;
     let relevant = if notice.NotificationSource == WLAN_NOTIFICATION_SOURCE_ACM {
-        [wlan_notification_acm_connection_complete, wlan_notification_acm_disconnected, wlan_notification_acm_interface_arrival, wlan_notification_acm_interface_removal]
+        [
+            wlan_notification_acm_connection_complete,
+            wlan_notification_acm_disconnected,
+            wlan_notification_acm_interface_arrival,
+            wlan_notification_acm_interface_removal,
+            wlan_notification_acm_scan_complete,
+            wlan_notification_acm_scan_fail,
+        ]
             .iter()
             .any(|c| c.0 == code)
     } else {
@@ -249,6 +276,122 @@ impl Win32WifiBackend {
             let _ = WlanCloseHandle(handle, None);
             count
         }
+    }
+}
+
+/// Windows' message for a WLAN error code (`WifiScan.cpp` ErrorText).
+fn error_text(code: u32) -> String {
+    let text = windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(code)).message();
+    let text = text.trim_end().to_string();
+    if text.is_empty() { format!("{} {code}", otb_i18n::t("오류")) } else { text }
+}
+
+/// One entry per name (the connected one, else one with a profile), the connected first, then by signal
+/// (`WifiScan.cpp` ReadNetworks, as C#).
+fn best_networks(all: Vec<WifiNetwork>) -> Vec<WifiNetwork> {
+    let mut best: Vec<WifiNetwork> = Vec::new();
+    for network in all {
+        match best.iter_mut().find(|held| held.name == network.name) {
+            None => best.push(network),
+            Some(held) => {
+                let better = if network.connected != held.connected { network.connected } else { !network.profile_name.is_empty() && held.profile_name.is_empty() };
+                if better {
+                    *held = network;
+                }
+            }
+        }
+    }
+    best.sort_by(|a, b| b.connected.cmp(&a.connected).then(b.signal.cmp(&a.signal)));
+    best
+}
+
+impl Win32WifiBackend {
+    /// The first adapter's id.
+    fn adapter(client: HANDLE) -> Option<windows::core::GUID> {
+        // SAFETY: WLAN query on an open client; the list is freed.
+        unsafe {
+            let mut list: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+            if WlanEnumInterfaces(client, None, &mut list) != ERROR_SUCCESS.0 || list.is_null() {
+                return None;
+            }
+            let id = ((*list).dwNumberOfItems > 0).then(|| (*list).InterfaceInfo[0].InterfaceGuid);
+            WlanFreeMemory(list.cast());
+            id
+        }
+    }
+
+    /// Windows' last list of the networks in reach.
+    fn networks(client: HANDLE, adapter: &windows::core::GUID) -> Vec<WifiNetwork> {
+        let mut all = Vec::new();
+        // SAFETY: WLAN query on an open client; `Network` is a trailing array of `dwNumberOfItems` entries; freed.
+        unsafe {
+            let mut list: *mut WLAN_AVAILABLE_NETWORK_LIST = std::ptr::null_mut();
+            if WlanGetAvailableNetworkList(client, adapter, 0, None, &mut list) != ERROR_SUCCESS.0 || list.is_null() {
+                return all;
+            }
+            let items = std::slice::from_raw_parts((*list).Network.as_ptr(), (*list).dwNumberOfItems as usize);
+            for item in items {
+                let length = (item.dot11Ssid.uSSIDLength as usize).min(32);
+                if length == 0 {
+                    continue;
+                }
+                let ssid = item.dot11Ssid.ucSSID[..length].to_vec();
+                let profile_len = item.strProfileName.iter().position(|&c| c == 0).unwrap_or(item.strProfileName.len());
+                let auth = item.dot11DefaultAuthAlgorithm.0;
+                let secure = item.bSecurityEnabled.as_bool();
+                let phys = (item.uNumberOfPhyTypes as usize).min(item.dot11PhyTypes.len());
+                all.push(WifiNetwork {
+                    name: String::from_utf8_lossy(&ssid).into_owned(),
+                    ssid,
+                    profile_name: String::from_utf16_lossy(&item.strProfileName[..profile_len]),
+                    signal: item.wlanSignalQuality.min(100) as u8,
+                    secure,
+                    // DOT11_AUTH_ALGO_RSNA_PSK (7) and WPA3-SAE (9) can be made from a passphrase; others need a profile.
+                    auth: match (secure, auth) {
+                        (false, _) => WifiAuthKind::Open,
+                        (true, 7) => WifiAuthKind::Wpa2Psk,
+                        (true, 9) => WifiAuthKind::Wpa3Sae,
+                        _ => WifiAuthKind::EnterpriseUnsupported,
+                    },
+                    connected: item.dwFlags & WLAN_AVAILABLE_NETWORK_CONNECTED != 0,
+                    generation: item.dot11PhyTypes[..phys].iter().map(|p| generation_of(p.0)).max().unwrap_or(0),
+                });
+            }
+            WlanFreeMemory(list.cast());
+        }
+        best_networks(all)
+    }
+
+    /// Joins `req`'s network: with its stored profile, else a profile made from the passphrase (`ConnectWifi`).
+    /// The profile is built and handed over in zeroed-on-drop buffers and never logged.
+    fn connect(client: HANDLE, adapter: &windows::core::GUID, req: &WifiConnectRequest) -> Result<(), String> {
+        let profile = match &req.profile_name {
+            Some(name) if !name.is_empty() => name.clone(),
+            _ => {
+                let xml = build_wlan_profile_xml(req).map_err(|e| e.to_string())?;
+                // UTF-16 is never longer in units than UTF-8 in bytes: the room is made once.
+                let mut wide = Zeroizing::new(Vec::<u16>::with_capacity(xml.len() + 1));
+                wide.extend(xml.encode_utf16());
+                wide.push(0);
+                let mut reason = 0u32;
+                // SAFETY: the NUL-terminated profile outlives the call on an open client.
+                let code = unsafe { WlanSetProfile(client, adapter, WLAN_PROFILE_USER, windows::core::PCWSTR(wide.as_ptr()), None, true, None, &mut reason) };
+                if code != ERROR_SUCCESS.0 {
+                    return Err(error_text(code));
+                }
+                req.name.clone()
+            }
+        };
+        let name = windows::core::HSTRING::from(profile.as_str());
+        let parameters = WLAN_CONNECTION_PARAMETERS {
+            wlanConnectionMode: wlan_connection_mode_profile,
+            strProfile: windows::core::PCWSTR(name.as_ptr()),
+            dot11BssType: dot11_BSS_type_any,
+            ..Default::default()
+        };
+        // SAFETY: the parameters and the profile name outlive the call.
+        let code = unsafe { WlanConnect(client, adapter, &parameters, None) };
+        if code != ERROR_SUCCESS.0 { Err(error_text(code)) } else { Ok(()) }
     }
 }
 
@@ -313,11 +456,45 @@ impl WifiBackend for Win32WifiBackend {
                 }
             }
             WlanFreeMemory(list.cast());
+            if let Some(adapter) = Self::adapter(client) {
+                state.networks = Self::networks(client, &adapter);
+            }
         }
+        state.notice = self.notice.clone();
         state
     }
 
-    fn send_command(&mut self, _cmd: WifiCommand) {}
+    fn send_command(&mut self, cmd: WifiCommand) {
+        let Some(client) = self.client else { return };
+        let Some(adapter) = Self::adapter(client) else {
+            self.notice = otb_i18n::t("Wi-Fi 어댑터를 찾지 못했습니다.");
+            return;
+        };
+        self.notice.clear();
+        match cmd {
+            // The scan's end (or failure) comes back as a notice that asks for a read.
+            WifiCommand::RefreshScan => {
+                // SAFETY: asks the open client to scan the adapter.
+                let code = unsafe { WlanScan(client, &adapter, None, None, None) };
+                if code != ERROR_SUCCESS.0 {
+                    self.notice = otb_i18n::t("재검색을 완료하지 못해 Windows의 마지막 네트워크 목록을 표시합니다.");
+                }
+            }
+            WifiCommand::Disconnect => {
+                // SAFETY: disconnects the adapter on the open client.
+                let code = unsafe { WlanDisconnect(client, &adapter, None) };
+                if code != ERROR_SUCCESS.0 {
+                    self.notice = error_text(code);
+                }
+            }
+            WifiCommand::Connect(req) => {
+                if let Err(text) = Self::connect(client, &adapter, &req) {
+                    tracing::warn!(network = %req.name, "Wi-Fi connection refused");
+                    self.notice = text;
+                }
+            }
+        }
+    }
 
     fn detach(&mut self) {
         if let Some(client) = self.client.take() {
@@ -438,10 +615,27 @@ impl WifiBackend for FakeWifiBackend {
     }
 
     fn send_command(&mut self, cmd: WifiCommand) {
-        if cmd == WifiCommand::Disconnect {
-            let mut guard = self.state.lock();
-            guard.connected = false;
-            guard.ssid.clear();
+        let mut guard = self.state.lock();
+        match cmd {
+            WifiCommand::Disconnect => {
+                guard.connected = false;
+                guard.ssid.clear();
+                guard.networks.iter_mut().for_each(|n| n.connected = false);
+            }
+            // The sample joins any network whose passphrase is not "wrong" (nothing reaches Windows).
+            WifiCommand::Connect(req) => {
+                if req.password.as_str() == "wrong" {
+                    guard.notice = otb_i18n::t("네트워크 보안 키가 올바르지 않습니다.");
+                    return;
+                }
+                guard.notice.clear();
+                guard.connected = true;
+                guard.ssid = req.name.clone();
+                for n in &mut guard.networks {
+                    n.connected = n.name == req.name;
+                }
+            }
+            WifiCommand::RefreshScan => {}
         }
     }
 
@@ -453,6 +647,39 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn one_entry_per_name_connected_first_and_the_passphrase_never_printed() {
+        let net = |name: &str, signal, profile: &str, connected| WifiNetwork { name: name.into(), signal, profile_name: profile.into(), connected, ..Default::default() };
+        let best = best_networks(vec![net("Cafe", 90, "", false), net("Home", 40, "", false), net("Home", 30, "Home", false), net("Office", 20, "", true)]);
+        let names: Vec<_> = best.iter().map(|n| (n.name.as_str(), n.profile_name.as_str())).collect();
+        assert_eq!(names, [("Office", ""), ("Cafe", ""), ("Home", "Home")]);
+        let cmd = WifiCommand::Connect(WifiConnectRequest {
+            name: "Home".into(),
+            ssid: b"Home".to_vec(),
+            profile_name: None,
+            auth: WifiAuthKind::Wpa2Psk,
+            password: Zeroizing::new("hunter2".into()),
+        });
+        assert!(!format!("{cmd:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn profile_xml_escapes_the_name_and_the_passphrase() {
+        let req = WifiConnectRequest {
+            name: "A&B <\"5G\">'".into(),
+            ssid: "A&B <\"5G\">'".as_bytes().to_vec(),
+            profile_name: None,
+            auth: WifiAuthKind::Wpa2Psk,
+            password: Zeroizing::new("p&<>\"'w".into()),
+        };
+        let xml = build_wlan_profile_xml(&req).expect("profile xml");
+        assert!(xml.contains("<name>A&amp;B &lt;&quot;5G&quot;&gt;&apos;</name>"));
+        assert!(xml.contains("<keyMaterial>p&amp;&lt;&gt;&quot;&apos;w</keyMaterial>"));
+        assert_eq!(xml.matches("<name>").count(), 2, "the structure is unchanged");
+        let open = WifiConnectRequest { auth: WifiAuthKind::Open, ..req };
+        assert!(!build_wlan_profile_xml(&open).expect("open").contains("keyMaterial"));
+    }
 
     #[test]
     fn generates_zeroizing_profile_xml_with_exact_single_allocation() {
@@ -490,6 +717,7 @@ mod tests {
             signal: 88,
             generation: 6,
             networks: Vec::new(),
+            notice: String::new(),
         }));
         let st_c = Arc::clone(&st);
         let svc = WifiService::with_backend(false, move || FakeWifiBackend {
