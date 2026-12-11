@@ -2,6 +2,11 @@
 //!
 //! Replaces unconditional 1-second pixel polling with UIA structure/property events + coalesced debounce
 //! and pauses all capture when the host taskbar/tray UI is hidden (`PinnedTray.cpp:141-180`).
+//!
+//! Pinned tray peers are app notification icons (`SystemTrayIcon` + a class with `NotifyIcon`); Windows' own
+//! indicators are not taken (the dock draws them). Limit: on Windows 11 26300 the class of a pinned app icon is not yet
+//! seen on a real device; its system buttons were (`SystemTray.AccentButton`, `SystemTray.ShowDesktopButton`). If a
+//! dock reports no icons with app icons pinned, start from `watch_live_tray` (pinned_tray_uia diagnosis).
 
 use std::time::{Duration, Instant};
 
