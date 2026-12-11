@@ -745,6 +745,18 @@ impl Dock {
         let _ = self.surfaces.paint_overflow(comp, device, panel, &shown, self.dark_ink[1]);
     }
 
+    /// The monitor's size, work area or scale changed (display settings, taskbar size): the dock lays out and
+    /// places itself again on the next frame. Only the screen-derived parts are taken; the row's own inputs stay.
+    pub fn set_place(&mut self, metrics: DockMetrics, screen_length: f32) {
+        let same = metrics.monitor == self.metrics.monitor && metrics.work == self.metrics.work && screen_length == self.inputs.screen_width;
+        if same {
+            return;
+        }
+        self.metrics = metrics;
+        self.inputs.screen_width = screen_length;
+        self.relayout = true;
+    }
+
     /// Keep to the apps open on this dock's screen (a secondary dock with `SecondaryDockOpenWindowsOnly`).
     pub fn set_screen_only(&mut self, on: bool) {
         if self.screen_only != on {
@@ -1346,6 +1358,12 @@ mod tests {
         assert!(main.items.iter().any(|i| i.key == "pinned-tool"), "the main dock keeps its pins");
         assert!(other.items.iter().all(|i| i.key != "pinned-tool" && !i.windows.is_empty()), "the screen-only dock shows open apps only");
         assert!(other.items.len() <= main.items.len());
+        // A new work area or scale lays the dock out again; the same one does nothing.
+        main.relayout = false;
+        main.set_place(metrics, main.inputs.screen_width);
+        assert!(!main.relayout);
+        main.set_place(DockMetrics { work: RECT { bottom: 900, ..Default::default() }, ..metrics }, main.inputs.screen_width);
+        assert!(main.relayout && main.metrics.work.bottom == 900);
     }
 
     #[test]

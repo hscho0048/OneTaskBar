@@ -249,9 +249,13 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     dock.show(&mut comp, &device)?;
     // A dock on each other monitor the selection asks for; remade only when that set changes.
     let replacing = replace.is_some();
-    let make_others = |comp: &mut WinComp| -> (Vec<otb_dock::displays::Display>, Vec<Dock>) {
+    // (the monitors asked for, the docks made on them with their monitor)
+    let make_others = |comp: &mut WinComp| -> (Vec<otb_dock::displays::Display>, Vec<(usize, Dock)>) {
         let displays = secondary_displays(&settings, monitor);
-        let docks = displays.iter().filter_map(|d| secondary_dock(comp, &device, &settings, d, replacing, &store).inspect_err(|e| tracing::warn!(%e, device = %d.device, "secondary dock")).ok()).collect();
+        let docks = displays
+            .iter()
+            .filter_map(|d| secondary_dock(comp, &device, &settings, d, replacing, &store).inspect_err(|e| tracing::warn!(%e, device = %d.device, "secondary dock")).ok().map(|dock| (d.monitor, dock)))
+            .collect();
         (displays, docks)
     };
     let (mut other_displays, mut others) = make_others(&mut comp);
@@ -312,7 +316,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             concealed = fullscreen;
             dock.conceal(&mut comp, &device, fullscreen)?;
             // ponytail: every dock hides for a full-screen app; per monitor needs the full-screen window's monitor.
-            for other in &mut others {
+            for (_, other) in &mut others {
                 other.conceal(&mut comp, &device, fullscreen)?;
             }
             tracing::info!(fullscreen, "dock concealed for a full-screen app");
@@ -323,7 +327,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
         }
         if events & control::TIME_CHANGED != 0 {
             dock.time_changed();
-            others.iter_mut().for_each(Dock::time_changed);
+            others.iter_mut().for_each(|(_, d)| d.time_changed());
         }
         if events & control::SHELL_CHANGED != 0 {
             // Transparency effects or the colour mode may have changed (`ImmersiveColorSet`): plate and ink together.
@@ -332,17 +336,23 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             dock.set_style(style);
             dock.set_dark_ink(DockSettings::dark_ink(style, look));
             dock.set_auto_hide(&comp, user_auto_hide(&takeover));
-            for other in &mut others {
+            for (_, other) in &mut others {
                 other.set_style(style);
                 other.set_dark_ink(DockSettings::dark_ink(style, look));
                 other.set_auto_hide(&comp, user_auto_hide(&takeover));
             }
+            // A monitor's size, scale or work area changed: each dock lays out again where it is.
+            let (metrics, inputs) = dock_place(&settings, monitor, replacing);
+            dock.set_place(metrics, inputs.screen_width);
+            for (on, other) in &mut others {
+                let (metrics, inputs) = dock_place(&settings, HMONITOR(*on as *mut _), replacing);
+                other.set_place(metrics, inputs.screen_width);
+            }
             // Monitors came or went (`WM_DISPLAYCHANGE`): the secondary docks are remade, between frames.
-            // ponytail: a kept monitor whose DPI or work area changed keeps its first placement until the next set.
             if secondary_displays(&settings, monitor) != other_displays {
                 others.clear();
                 (other_displays, others) = make_others(&mut comp);
-                for other in &mut others {
+                for (_, other) in &mut others {
                     other.set_auto_hide(&comp, user_auto_hide(&takeover));
                 }
                 tracing::info!(secondary = others.len(), "dock displays changed");
@@ -396,12 +406,12 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
         }
         if events & control::INPUT_CHANGED != 0 {
             dock.input_changed();
-            others.iter().for_each(Dock::input_changed);
+            others.iter().for_each(|(_, d)| d.input_changed());
         }
         let mut animating = dock.frame(&mut comp, &device);
         let mut actions = dock.take_actions();
         let mut reorders = dock.take_reorders();
-        for other in &mut others {
+        for (_, other) in &mut others {
             animating |= other.frame(&mut comp, &device);
             actions.extend(other.take_actions());
             reorders.extend(other.take_reorders());
@@ -417,7 +427,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             save_reorder(&store, &change);
             let reloaded = load_dock_pins(&store);
             dock.set_pins(reloaded.pins.clone(), &reloaded.order);
-            for other in &mut others {
+            for (_, other) in &mut others {
                 other.set_pins(reloaded.pins.clone(), &reloaded.order);
             }
         }
@@ -425,7 +435,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             pacer.wait_frame();
             continue;
         }
-        let next = std::iter::once(&dock).chain(others.iter()).filter_map(Dock::next_wake).min();
+        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).min();
         let mut wait = next.map_or(INFINITE, |w| w.min(Duration::from_secs(3600)).as_millis() as u32);
         if tray_pending.is_some() {
             // Waiting for the revealed taskbar's rescan.
