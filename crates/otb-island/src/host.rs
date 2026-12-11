@@ -33,6 +33,8 @@ use windows_numerics::Matrix3x2;
 use crate::state::{Content, IslandState, Kind, Source, radius, satellite, smooth};
 
 const BARS_FRAME: Duration = Duration::from_millis(33);
+/// A press outside the open card (`kCollapseMessage`).
+const COLLAPSE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 51;
 const PBT_POWERSETTINGCHANGE: usize = 0x8013;
 const SPEAKER: &str = "M3,9 L7,9 12,5 12,19 7,15 3,15 Z";
 const NEAR_WAVE: &str = "M15.5,8 Q19.5,12 15.5,16";
@@ -78,9 +80,8 @@ pub struct Island {
     cover: Option<(usize, windows::Win32::Graphics::Direct2D::ID2D1Bitmap)>,
     /// The pressable places of the last picture (host DIPs).
     spots: Vec<(Rect, Spot)>,
-    /// While the card is open: a press anywhere outside it closes it (`OutsideHook`).
-    outside: Option<(otb_widgets::OutsideClickHook, otb_widgets::OutsideClickToken)>,
-    outside_hit: Rc<std::cell::Cell<bool>>,
+    /// While the card is open: a press anywhere outside it closes it (`OutsideHook`, on a thread of its own).
+    outside: Option<otb_widgets::OutsidePress>,
     /// A synthetic track (previews): device and session events do not replace it.
     probe: bool,
 }
@@ -110,7 +111,7 @@ impl Island {
         let queue: Queue = Rc::default();
         let sink = Rc::clone(&queue);
         surface.set_message_handler(Some(Box::new(move |msg, w: WPARAM, l: LPARAM| match msg {
-            WM_LBUTTONUP | WM_POWERBROADCAST => {
+            WM_LBUTTONUP | WM_POWERBROADCAST | COLLAPSE => {
                 sink.borrow_mut().push((msg, w.0, l.0));
                 Some(LRESULT(if msg == WM_POWERBROADCAST { 1 } else { 0 }))
             }
@@ -150,7 +151,6 @@ impl Island {
             cover: None,
             spots: Vec::new(),
             outside: None,
-            outside_hit: Rc::default(),
             probe: false,
         };
         island.read_signals(Instant::now());
@@ -251,12 +251,9 @@ impl Island {
     fn follow_card(&mut self) {
         let open = self.state.content.kind == Kind::Card;
         if open && self.outside.is_none() {
-            let manager = otb_widgets::OutsideClickManager::new();
-            let hit = Rc::clone(&self.outside_hit);
-            let token = manager.register(self.card_screen_rect(), true, None, Box::new(move || hit.set(true)));
-            if let Ok(hook) = otb_widgets::OutsideClickHook::install(manager) {
-                self.outside = Some((hook, token));
-            }
+            let r = self.card_screen_rect();
+            let area = windows::Win32::Foundation::RECT { left: r.left as i32, top: r.top as i32, right: r.right as i32, bottom: r.bottom as i32 };
+            self.outside = Some(otb_widgets::OutsidePress::start(self.surface.hwnd(), COLLAPSE, area));
         } else if !open {
             self.outside = None;
         }
@@ -328,16 +325,16 @@ impl Island {
                     }
                     self.on_ac = Some(ac);
                 }
+                COLLAPSE => {
+                    self.state.set_expanded(false, now);
+                    self.last_frame.get_or_insert(now);
+                }
                 WM_LBUTTONUP => {
                     let at = self.host_point((l & 0xFFFF) as i16 as i32, ((l >> 16) & 0xFFFF) as i16 as i32);
                     self.press(at, now);
                 }
                 _ => {}
             }
-        }
-        if self.outside_hit.take() {
-            self.state.set_expanded(false, now);
-            self.last_frame.get_or_insert(now);
         }
         self.read_signals(now);
         self.follow_card();

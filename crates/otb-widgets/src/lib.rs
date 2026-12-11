@@ -6,6 +6,7 @@ pub mod glass_menu_host;
 pub mod marquee;
 pub mod outside_click;
 pub mod outside_click_hook;
+pub mod outside_press;
 pub mod pill_slider;
 pub mod scroll_view;
 pub mod text;
@@ -26,6 +27,7 @@ pub use glass_menu_host::{GlassMenuHost, MenuSession};
 pub use marquee::{Marquee, MarqueeEnvironment};
 pub use outside_click::{OutsideClickManager, OutsideClickToken};
 pub use outside_click_hook::OutsideClickHook;
+pub use outside_press::OutsidePress;
 pub use pill_slider::{
     PillSliderFill, PillSliderLayout, compute_classic_slider_layout, compute_glass_slider_layout,
     draw_classic_slider, draw_glass_slider,
