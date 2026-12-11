@@ -85,9 +85,6 @@ pub struct Island {
     outside: Option<otb_widgets::OutsidePress>,
     /// A synthetic track (previews): device and session events do not replace it.
     probe: bool,
-    /// The Clock app's timer and stopwatch and a running recording, watched only while the island shows.
-    watcher: Option<otb_activity::watch::ActivityWatcher>,
-    waker: Option<otb_winrt::Waker>,
     found: otb_activity::watch::Found,
     /// Timer and stopwatch instances dismissed from the card: (start mark, remaining or elapsed).
     hidden: [Option<(i64, i64)>; 2],
@@ -174,8 +171,6 @@ impl Island {
             spots: Vec::new(),
             outside: None,
             probe: false,
-            watcher: None,
-            waker: None,
             found: otb_activity::watch::Found::default(),
             hidden: [None; 2],
             tick_at: None,
@@ -184,27 +179,28 @@ impl Island {
             sound_asked: false,
             device: String::new(),
         };
-        island.waker = Some(waker);
         island.read_signals(Instant::now());
         Ok(island)
     }
 
     pub fn show(&mut self, comp: &mut WinComp, device: &GraphicsDevice) -> WinResult<()> {
-        if self.watcher.is_none()
-            && let Some(waker) = &self.waker
-        {
-            let wake = Arc::clone(waker);
-            self.watcher = otb_activity::watch::ActivityWatcher::start(Arc::new(move || wake()));
-        }
         self.surface.use_monitor_dpi(self.monitor);
         self.paint(comp, device)?;
         self.surface.show(comp)
     }
 
-    /// Hidden (a full-screen app): the activity watcher stops with it.
+    /// Hidden (a full-screen app); the owner stops watching activities when nothing that shows them is visible.
     pub fn hide(&mut self) {
-        self.watcher = None;
         self.surface.hide();
+    }
+
+    /// The Clock app's timer and stopwatch and a running recording, from the owner's watcher (shared with the
+    /// dock's activity chips).
+    pub fn set_activities(&mut self, found: otb_activity::watch::Found) {
+        if found != self.found {
+            self.found = found;
+            self.follow_live(Instant::now());
+        }
     }
 
     pub fn hwnd(&self) -> HWND {
@@ -432,12 +428,6 @@ impl Island {
             if live != was {
                 self.follow_live(now);
             }
-        }
-        if let Some(found) = self.watcher.as_ref().map(otb_activity::watch::ActivityWatcher::found)
-            && found != self.found
-        {
-            self.found = found;
-            self.follow_live(now);
         }
     }
 

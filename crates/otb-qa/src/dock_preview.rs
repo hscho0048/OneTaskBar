@@ -178,6 +178,7 @@ pub fn run(args: &[String]) -> i32 {
         None
     };
     let mut island_step = 0u8;
+    let mut activity_watch: Option<otb_activity::watch::ActivityWatcher> = None;
     // `--island-card`: a sample track, its pill pressed open into the card at 2 s, folded at 4.5 s.
     let card = args.iter().any(|a| a == "--island-card");
     // `--island-notice`: a sample Windows notification on the island at 1 s.
@@ -326,6 +327,21 @@ pub fn run(args: &[String]) -> i32 {
             dock.inject(Piece::Apps, WM_LBUTTONUP, px(x2), y);
         }
         let animating = dock.frame(&mut comp, &device);
+        // The activities (the Clock's timer and stopwatch, a recording) are watched once, for the island and the dock's
+        // chips alike, and only while one of them shows (19a6a4a).
+        let shows_activities = island.as_ref().is_some_and(|i| i.visible());
+        if shows_activities && activity_watch.is_none() {
+            let target = dock.hwnd(Piece::Apps).0 as isize;
+            activity_watch = otb_activity::watch::ActivityWatcher::start(Arc::new(move || {
+                // SAFETY: a stale window only makes the post fail.
+                let _ = unsafe { PostMessageW(Some(windows::Win32::Foundation::HWND(target as *mut _)), windows::Win32::UI::WindowsAndMessaging::WM_NULL, WPARAM(0), LPARAM(0)) };
+            }));
+        } else if !shows_activities {
+            activity_watch = None;
+        }
+        if let (Some(watch), Some(island)) = (&activity_watch, &mut island) {
+            island.set_activities(watch.found());
+        }
         if let Some(island) = &mut island
             && card
         {

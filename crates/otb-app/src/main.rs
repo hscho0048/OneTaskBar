@@ -354,6 +354,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
         bar.set_settings(&store.load_value("settings.json").ok().flatten().unwrap_or_default(), settings.theme_style(look), settings.animations && system_animations());
     }
     let mut now_line: Option<(isize, i32, i32, bool)> = None;
+    let mut activity_watch: Option<otb_activity::watch::ActivityWatcher> = None;
     // A full-screen app on the dock's monitor (the Now Bar leaves with the dock).
     let mut now_concealed = false;
     let dock_side = |settings: &DockSettings| otb_launcher::DockSide {
@@ -580,6 +581,21 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             animating |= other.frame(&mut comp, &device);
             actions.extend(other.take_actions());
             reorders.extend(other.take_reorders());
+        }
+        // The activities (the Clock's timer and stopwatch, a recording) are watched once, for the island and the dock's
+        // chips alike, and only while one of them shows (19a6a4a).
+        let shows_activities = island.as_ref().is_some_and(|i| i.visible());
+        if shows_activities && activity_watch.is_none() {
+            let target = dock.hwnd(otb_dock::surfaces::Piece::Apps).0 as isize;
+            activity_watch = otb_activity::watch::ActivityWatcher::start(Arc::new(move || {
+                // SAFETY: a stale window only makes the post fail.
+                let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(windows::Win32::Foundation::HWND(target as *mut _)), windows::Win32::UI::WindowsAndMessaging::WM_NULL, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0)) };
+            }));
+        } else if !shows_activities {
+            activity_watch = None;
+        }
+        if let (Some(watch), Some(island)) = (&activity_watch, &mut island) {
+            island.set_activities(watch.found());
         }
         if let Some(island) = &mut island {
             if let Some(latest) = notice_sub.as_ref().and_then(|s| s.receiver().try_iter().last()) {
