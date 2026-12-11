@@ -198,9 +198,18 @@ impl DesktopWidgets {
         });
     }
 
-    /// Adds `family` at `size` on monitor `screen`, at the free place nearest (`x`, `y`) DIPs; the gallery's words for
-    /// what happened.
-    pub fn add_widget(&mut self, family: &str, size: &str, screen: usize, near: Option<(f32, f32)>) -> String {
+    /// How many monitors the widgets know, and the one under `point` (screen pixels).
+    pub fn screen_count(&self) -> usize {
+        self.screens.len()
+    }
+
+    pub fn screen_at(&self, point: POINT) -> usize {
+        crate::screens::at(&self.screens.iter().map(|s| s.screen.clone()).collect::<Vec<_>>(), point)
+    }
+
+    /// Adds `family` at `size` on monitor `screen`, at the free place nearest `near` (screen pixels: where the desktop
+    /// menu opened), else from the top left; the gallery's words for what happened.
+    pub fn add_widget(&mut self, family: &str, size: &str, screen: usize, near: Option<POINT>) -> String {
         if !writable() {
             return otb_i18n::t("C# One TaskBar이 실행 중이라 저장하지 않습니다");
         }
@@ -209,7 +218,7 @@ impl DesktopWidgets {
         }
         let (Some((columns, rows)), Some(s)) = (crate::catalog::span(size), self.screens.get(screen)) else { return String::new() };
         let (w, h) = (span(columns), span(rows));
-        let (x, y) = near.unwrap_or((STEP, STEP));
+        let (x, y) = near.map_or((STEP, STEP), |p| ((p.x - s.screen.work.left) as f32 / s.screen.scale, (p.y - s.screen.work.top) as f32 / s.screen.scale));
         let blocked: Vec<Area> = self.widgets.iter().filter(|o| o.screen == screen).map(|o| o.area()).collect();
         let chosen = find_free(Area { x, y, w, h }, &blocked, s.screen.width, s.screen.height);
         let monitor = s.screen.id.clone();
@@ -363,7 +372,7 @@ impl DesktopWidgets {
         let count = self.widgets.len();
         step(count > 0 && writable());
         let before: Vec<String> = self.widgets.iter().map(|w| w.row.id.clone()).collect();
-        self.add_widget("search", "2x1", 0, Some((STEP, STEP)));
+        self.add_widget("search", "2x1", 0, None);
         self.pump();
         let added = self.widgets.iter().map(|w| w.row.id.clone()).find(|id| !before.contains(id)).unwrap_or_default();
         step(self.widgets.len() == count + 1 && !added.is_empty());

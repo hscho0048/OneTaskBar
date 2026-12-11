@@ -225,6 +225,32 @@ impl TilePainter<'_, '_> {
         Ok(())
     }
 
+    /// Draws `body` clipped to `rect` with G2 corners of `radius` (a card's shape: nothing pokes out of its corners).
+    pub fn shaped(&mut self, rect: Rect, radius: f32, body: impl FnOnce(&mut Self) -> WinResult<()>) -> WinResult<()> {
+        use windows::Win32::Graphics::Direct2D::{D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1};
+        use windows::core::Interface;
+        let shape = if radius * 2.0 >= rect.width().min(rect.height()) - 0.01 { CornerShape::Pill } else { CornerShape::g2(radius) };
+        let geometry = otb_theme::build_contour(rect, shape).to_d2d_geometry(self.dc.factory)?;
+        // SAFETY: a layer pushed here and popped below on the same context.
+        unsafe {
+            let params = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: D2D_RECT_F { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom },
+                geometricMask: std::mem::ManuallyDrop::new(Some(geometry.cast()?)),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+            };
+            self.dc.ctx.PushLayer(&params, None);
+            drop(std::mem::ManuallyDrop::into_inner(params.geometricMask));
+        }
+        let out = body(self);
+        // SAFETY: pops the layer pushed above.
+        unsafe { self.dc.ctx.PopLayer() };
+        out
+    }
+
     /// Records a spot a press lands on.
     pub fn spot(&mut self, id: i32, rect: Rect) {
         self.spots.push(Spot { rect, id });

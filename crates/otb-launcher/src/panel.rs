@@ -959,6 +959,11 @@ pub struct Painter<'a, 'b> {
 }
 
 impl<'a, 'b> Painter<'a, 'b> {
+    /// The drawing pieces, for painters of their own (the widget gallery's live tiles).
+    pub fn parts(&mut self) -> (&mut DrawCtx<'a>, &'b IDWriteFactory, &mut TextFormatCache, &mut GlyphPathCache) {
+        (&mut self.dc, self.write, &mut *self.formats, &mut *self.glyphs)
+    }
+
     /// A painter for a window of its own (the Now Bar), with no press motion of its own.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(

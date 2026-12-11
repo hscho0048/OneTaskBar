@@ -466,6 +466,8 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
         )
     };
     let (mut widget_media, mut widget_wifi) = widget_feeds(&widgets);
+    // The widget gallery (`WidgetGallery`), from a widget's "위젯 추가": made on first use, released after it hides.
+    let mut gallery: Option<otb_launcher::Panel<otb_launcher::gallery::Gallery>> = None;
     // The power menus act only in the real app (not under an isolated data folder).
     if std::env::var_os("ONETASKBAR_DATA_FOLDER").is_none() {
         otb_launcher::system_actions::allow();
@@ -904,8 +906,28 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                         }
                     }
                     otb_desktop::widgets::Action::OpenSearch => intents_early.push(PanelIntent::Search(String::new())),
-                    // ponytail: the widget gallery is not ported yet; "위젯 추가" does nothing until it is.
-                    otb_desktop::widgets::Action::Gallery(_) => tracing::debug!("widget gallery asked for"),
+                    otb_desktop::widgets::Action::Gallery(at) => {
+                        if gallery.is_none() {
+                            gallery = otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} 바탕화면 위젯", otb_launcher::gallery::RADIUS, otb_launcher::PanelStyle::Launcher, otb_launcher::gallery::Gallery::new())
+                                .inspect_err(|e| tracing::warn!(%e, "widget gallery"))
+                                .ok();
+                        }
+                        if let Some(panel) = &mut gallery {
+                            let look = otb_theme::WindowsLook::read();
+                            let style = settings.theme_style(look);
+                            panel.content.coloured = style.fluid;
+                            panel.content.dark = look.apps_dark;
+                            panel.content.prepare(host.screen_count(), host.screen_at(at), Some(at));
+                            panel.set_look(style, settings.animations && system_animations());
+                            // SAFETY: plain monitor query.
+                            let under = unsafe { windows::Win32::Graphics::Gdi::MonitorFromPoint(at, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY) };
+                            if !panel.visible()
+                                && let Err(e) = panel.toggle(&mut comp, &device, otb_launcher::DockSide { monitor: under, ..dock_side(&settings) })
+                            {
+                                tracing::warn!(%e, "widget gallery not shown");
+                            }
+                        }
+                    }
                     otb_desktop::widgets::Action::OpenApp(app) => {
                         otb_desktop::catalog::launch(&format!("app:{app}"));
                     }
@@ -986,6 +1008,19 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
         if let Some(panel) = &mut overview {
             panel.frame(&mut comp, &device);
             animating |= panel.animating();
+        }
+        if let Some(panel) = &mut gallery {
+            panel.frame(&mut comp, &device);
+            animating |= panel.animating();
+            for request in panel.content.take_requests() {
+                let otb_launcher::gallery::GalleryRequest::Add { family, span, screen, at } = request;
+                if let Some(host) = &mut widgets {
+                    let status = host.add_widget(family, span, screen, at);
+                    host.pump();
+                    panel.content.set_status(status);
+                    panel.repaint();
+                }
+            }
         }
         if let Some(panel) = &mut switcher {
             panel.frame(&mut comp, &device);
@@ -1259,7 +1294,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             pacer.wait_frame();
             continue;
         }
-        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(start_panel.as_ref().and_then(|p| p.next_wake())).chain(search_panel.as_ref().and_then(|p| p.next_wake())).chain(drawer.as_ref().and_then(|p| p.next_wake())).chain(detail.as_ref().and_then(|p| p.next_wake())).chain(overview.as_ref().and_then(|p| p.next_wake())).chain(switcher.as_ref().and_then(|p| p.next_wake())).chain(banners.as_ref().and_then(|b| b.next_wake())).chain(buds_popup.as_ref().and_then(|p| p.next_wake())).chain(hud.as_ref().and_then(|h| h.next_wake())).chain(now_bar.as_ref().and_then(|b| b.next_wake())).chain(chips.as_ref().and_then(|c| c.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
+        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(start_panel.as_ref().and_then(|p| p.next_wake())).chain(search_panel.as_ref().and_then(|p| p.next_wake())).chain(drawer.as_ref().and_then(|p| p.next_wake())).chain(detail.as_ref().and_then(|p| p.next_wake())).chain(overview.as_ref().and_then(|p| p.next_wake())).chain(gallery.as_ref().and_then(|p| p.next_wake())).chain(switcher.as_ref().and_then(|p| p.next_wake())).chain(banners.as_ref().and_then(|b| b.next_wake())).chain(buds_popup.as_ref().and_then(|p| p.next_wake())).chain(hud.as_ref().and_then(|h| h.next_wake())).chain(now_bar.as_ref().and_then(|b| b.next_wake())).chain(chips.as_ref().and_then(|c| c.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
         let mut wait = next.map_or(INFINITE, |w| w.min(Duration::from_secs(3600)).as_millis() as u32);
         if tray_pending.is_some() {
             // Waiting for the revealed taskbar's rescan.
@@ -1294,6 +1329,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     drop(drawer);
     drop(detail);
     drop(overview);
+    drop(gallery);
     drop(switcher);
     drop(banners);
     drop(buds_popup);

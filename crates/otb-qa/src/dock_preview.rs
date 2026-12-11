@@ -1022,10 +1022,20 @@ mod release_table {
         otb_storage::DataStore::from_env()
     }
 
-    /// The panels measured, in order.
+    /// The panels measured, in order (`OTB_QA_ONLY`: only those named, comma separated).
     pub fn panels() -> Vec<(&'static str, Make)> {
+        let only = std::env::var("OTB_QA_ONLY").unwrap_or_default();
+        let mut all = every();
+        if !only.is_empty() {
+            all.retain(|(name, _)| only.split(',').any(|o| o == *name));
+        }
+        all
+    }
+
+    fn every() -> Vec<(&'static str, Make)> {
         use otb_launcher::PanelStyle::{Appear, Launcher, Rise};
         vec![
+            ("widget gallery", |c| entry(c, "gallery", otb_launcher::gallery::RADIUS, Launcher, otb_launcher::gallery::Gallery::new(), |g| g.prepare(1, 0, None))),
             ("calendar", |c| entry(c, "calendar", 30.0, Rise, otb_launcher::Calendar::default(), |_| {})),
             ("quick settings", |c| entry(c, "quick", otb_launcher::quick::RADIUS, Appear, otb_launcher::Quick::new(store(), otb_launcher::QuickServices::default()), |_| {})),
             ("notification centre", |c| entry(c, "notices", otb_launcher::notice::RADIUS, Rise, otb_launcher::Notices::new(otb_launcher::NoticeServices::default()), |n| n.probe_sample(false))),
@@ -1080,7 +1090,7 @@ mod release_table {
                     }
                     (self.step, self.since) = (1, Instant::now());
                 }
-                1 if at >= Duration::from_millis(1500) => {
+                1 if at >= Duration::from_millis(std::env::var("OTB_QA_HOLD_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(1500)) => {
                     self.row.push(memory(device));
                     if let Some(panel) = &mut self.current {
                         panel.close();

@@ -7,6 +7,7 @@ pub mod calendar;
 pub mod catalog_refresh;
 pub mod detail;
 pub mod drawer;
+pub mod gallery;
 pub mod hud;
 pub mod overview;
 pub mod switcher;

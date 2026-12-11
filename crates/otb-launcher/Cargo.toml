@@ -22,6 +22,7 @@ otb-gfx = { path = "../otb-gfx" }
 otb-theme = { path = "../otb-theme" }
 otb-widgets = { path = "../otb-widgets" }
 otb-dock = { path = "../otb-dock" }
+otb-desktop = { path = "../otb-desktop" }
 parking_lot.workspace = true
 tracing.workspace = true
 windows.workspace = true

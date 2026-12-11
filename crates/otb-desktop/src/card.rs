@@ -56,6 +56,14 @@ fn linear(dc: &DrawCtx<'_>, stops: &[(f32, Color)], from: (f32, f32), to: (f32, 
     }
 }
 
+/// A rounded card filled with a top-left to bottom-right gradient of two `0xRRGGBB` colours (the gallery's keys).
+pub fn gradient_card(dc: &mut DrawCtx<'_>, r: Rect, radius: f32, top: u32, bottom: u32) -> WinResult<()> {
+    let brush = linear(dc, &[(0.0, crate::catalog::rgb(top, 1.0)), (1.0, crate::catalog::rgb(bottom, 1.0))], (r.left, r.top), (r.right, r.bottom))?;
+    // SAFETY: a fill on the live context.
+    unsafe { dc.ctx.FillRoundedRectangle(&rounded(r, radius), &brush) };
+    Ok(())
+}
+
 /// A soft pool of `color` fading out from `centre` over the radii, inside `area` (`Pool`).
 fn pool(dc: &DrawCtx<'_>, area: Rect, centre: (f32, f32), rx: f32, ry: f32, color: Color) -> WinResult<()> {
     let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: d2d(color) }, D2D1_GRADIENT_STOP { position: 1.0, color: d2d(color.with_alpha(0.0)) }];
