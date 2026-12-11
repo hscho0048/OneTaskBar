@@ -181,6 +181,12 @@ pub trait PanelContent {
     fn wheel(&mut self, _delta: i16, _at: Point) -> bool {
         false
     }
+    /// Its own motion (a card swiped away) by `seconds`; true while it moves.
+    fn step(&mut self, _seconds: f64) -> bool {
+        false
+    }
+    /// A right click on a button (`Context`).
+    fn context(&mut self, _id: i32) {}
     /// After a press: true when the panel should close (an app or a page opened elsewhere).
     fn wants_close(&mut self) -> bool {
         false
@@ -726,6 +732,12 @@ impl<C: PanelContent> Panel<C> {
                         }
                     }
                 }
+                WM_RBUTTONUP => {
+                    if let Some(id) = self.hit(at) {
+                        self.content.context(id);
+                        self.dirty = true;
+                    }
+                }
                 WM_CANCELMODE => {
                     if let Some(id) = self.down.take() {
                         self.presses.entry(id).or_default().up(false, version, on);
@@ -739,12 +751,20 @@ impl<C: PanelContent> Panel<C> {
         if self.surface.visible() && !self.closing && self.content.poll() {
             self.dirty = true;
         }
+        // The content's own motion began (a swipe let go): frames until it settles.
+        if self.last_frame.is_none() && self.surface.visible() && !self.closing && self.content.step(0.0) {
+            self.last_frame = Some(now);
+        }
         if self.content.due().is_some_and(|due| now >= due) {
             self.time_changed();
         }
         if let Some(last) = self.last_frame {
             let dt = now.duration_since(last).as_secs_f64();
             let mut moving = self.step(dt, comp, device);
+            if self.surface.visible() && !self.closing && self.content.step(dt) {
+                self.dirty = true;
+                moving = true;
+            }
             let mut pressing = false;
             for press in self.presses.values_mut() {
                 press.step(dt);
@@ -857,6 +877,51 @@ impl Painter<'_, '_> {
         otb_theme::draw_named_glyph(&mut self.dc, self.glyphs, kind, color, at, size, wifi).map(|_| ())
     }
 
+    fn layout(&mut self, text: &str, size: f32, weight: u32, width: f32) -> WinResult<windows::Win32::Graphics::DirectWrite::IDWriteTextLayout> {
+        let format = self.formats.ui(self.write, size, weight, TextAlign::Leading)?;
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        // SAFETY: a DirectWrite layout over a local buffer.
+        unsafe {
+            let layout = self.write.CreateTextLayout(&wide, &format, width.max(1.0), 10_000.0)?;
+            layout.SetWordWrapping(windows::Win32::Graphics::DirectWrite::DWRITE_WORD_WRAPPING_WRAP)?;
+            layout.SetParagraphAlignment(windows::Win32::Graphics::DirectWrite::DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+            Ok(layout)
+        }
+    }
+
+    /// The height of words wrapped at `width` (`TextHeight`).
+    pub fn text_height(&mut self, text: &str, size: f32, weight: u32, width: f32) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let Ok(layout) = self.layout(text, size, weight, width) else { return 0.0 };
+        let mut metrics = windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+        // SAFETY: reads the layout's metrics into a local.
+        let _ = unsafe { layout.GetMetrics(&mut metrics) };
+        metrics.height.ceil()
+    }
+
+    /// Words wrapped in `rect`, from its top, cut at its bottom (`Label` with wrapping).
+    pub fn paragraph(&mut self, text: &str, size: f32, weight: u32, align: TextAlign, rect: Rect, color: Color) -> WinResult<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let layout = self.layout(text, size, weight, rect.width())?;
+        let brush = self.dc.paint_cache.brush(self.dc.ctx, self.dc.generation, color)?;
+        // SAFETY: draws the layout clipped to its box on the live context.
+        unsafe {
+            layout.SetTextAlignment(match align {
+                TextAlign::Leading => windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_LEADING,
+                TextAlign::Center => windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_CENTER,
+                TextAlign::Trailing => windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_TRAILING,
+            })?;
+            self.dc.ctx.PushAxisAlignedClip(&D2D_RECT_F { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom }, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            self.dc.ctx.DrawTextLayout(windows_numerics::Vector2 { X: rect.left, Y: rect.top }, &layout, &brush, windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE);
+            self.dc.ctx.PopAxisAlignedClip();
+        }
+        Ok(())
+    }
+
     /// The width of one line of words.
     pub fn text_width(&mut self, text: &str, size: f32, weight: u32) -> f32 {
         self.formats.ui(self.write, size, weight, TextAlign::Leading).map_or(0.0, |f| otb_widgets::text::measure_text_width(self.write, &f, text))
@@ -890,6 +955,11 @@ impl Painter<'_, '_> {
             *r = Rect::from_ltrb(r.left.max(view.left), r.top.max(view.top), r.right.min(view.right), r.bottom.min(view.bottom));
         }
         out
+    }
+
+    /// Shifted by (`dx`, `dy`) at `opacity` (a card being swiped away).
+    pub fn moved(&mut self, dx: f32, dy: f32, opacity: f32, body: impl FnOnce(&mut Self) -> WinResult<()>) -> WinResult<()> {
+        self.layer(Matrix3x2::translation(dx, dy), opacity, body)
     }
 
     /// At `opacity` (an unavailable toggle, the dimmed edit body).

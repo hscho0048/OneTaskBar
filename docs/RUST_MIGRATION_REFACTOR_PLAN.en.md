@@ -634,6 +634,7 @@ On-device checks (need the user's consent; asked for together):
 - Island: real playback (cover, card keys, seek), no mouse stutter in other apps with the card open, Clock timer and stopwatch, Game Bar recording (Win+Alt+R), real notices shown and opened, squircle style.
 - Transparency effects on: the dock plate and ink.
 - The calendar (top bar clock, quick settings clock) and quick settings (the dock status key): open, close, Escape, a press outside, slider drags and the wheel, unfolding the group. Toggles that change the system are each **switched and then switched back**: do-not-disturb, the Wi-Fi radio, the Bluetooth radio, mute, keep awake, dark mode (the app setting), one settings switch.
+- The notification centre (the dock clock, quick settings' "알림 ›"): unfold and fold a group, show a long one whole, press one to open its app, **swipe a single notification away**. "모두 지우기" removes real Windows notifications for good: only when the user wants it. Without access, the "Windows 알림 연결" key (asks only when pressed).
 
 ## 10. Verification Strategy and Done Criteria
 

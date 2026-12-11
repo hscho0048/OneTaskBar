@@ -1,11 +1,13 @@
 //! Launcher panels, StartMenu, AppDrawer, Search, QuickPanel, DetailPanel, Notice, NowBar, Overview
 
 pub mod calendar;
+pub mod notice;
 pub mod quick;
 pub mod quick_model;
 pub mod panel;
 
 pub use calendar::Calendar;
+pub use notice::{NoticeRequest, NoticeServices, Notices};
 pub use quick::{Quick, QuickRequest, QuickServices};
 pub use panel::{DockSide, Panel, PanelContent, PanelStyle, Painter, Placing};
 

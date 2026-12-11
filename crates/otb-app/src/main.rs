@@ -181,6 +181,14 @@ fn secondary_displays(settings: &DockSettings, main: HMONITOR) -> Vec<otb_dock::
     wanted
 }
 
+/// A panel asked for this loop turn (the dock's keys, the panels' own keys).
+enum PanelIntent {
+    Quick,
+    Notices,
+    /// The calendar beside this window.
+    Calendar(isize),
+}
+
 /// Windows' own "animation effects" (`SPI_GETCLIENTAREAANIMATION`); motion runs only with them.
 fn system_animations() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW};
@@ -325,6 +333,9 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     // Quick settings from the dock's status key (`QuickPanel`), made at its first opening; it watches its sources
     // only while open.
     let mut quick: Option<otb_launcher::Panel<otb_launcher::Quick>> = None;
+    // The notification centre from the dock clock (`NoticePanel`); reads Windows' notifications while open, never
+    // asks for access by itself.
+    let mut notice_panel: Option<otb_launcher::Panel<otb_launcher::Notices>> = None;
     let quick_services = otb_launcher::QuickServices {
         audio: Some(Arc::new(AudioService::new_win32())),
         wifi: Some(Arc::new(WifiService::new_win32())),
@@ -598,29 +609,13 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                 }
             }
         }
+        let mut intents: Vec<PanelIntent> = Vec::new();
         for action in actions {
             match action {
                 DockAction::StartClick => otb_shell::start_key_hook::system_start(),
-                DockAction::StatusClick(otb_dock::layout::StatusHit::Quick) => {
-                    if quick.is_none() {
-                        quick = otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} quick settings", otb_launcher::quick::RADIUS, otb_launcher::PanelStyle::Appear, otb_launcher::Quick::new(DataStore::from_env(), quick_services.clone()))
-                            .inspect_err(|e| tracing::warn!(%e, "quick settings"))
-                            .ok();
-                    }
-                    if let Some(panel) = &mut quick {
-                        if !panel.visible()
-                            && let Some(days) = &mut calendar
-                        {
-                            days.hide_now();
-                        }
-                        let look = otb_theme::WindowsLook::read();
-                        panel.set_look(settings.theme_style(look), settings.animations && system_animations());
-                        panel.set_owned(vec![dock.hwnd(otb_dock::surfaces::Piece::Status)]);
-                        if let Err(e) = panel.toggle(&mut comp, &device, dock_side(&settings)) {
-                            tracing::warn!(%e, "quick settings not shown");
-                        }
-                    }
-                }
+                DockAction::StatusClick(otb_dock::layout::StatusHit::Quick) => intents.push(PanelIntent::Quick),
+                // The clock: the notification centre (`ToggleNotifications`).
+                DockAction::StatusClick(otb_dock::layout::StatusHit::Clock) => intents.push(PanelIntent::Notices),
                 // ponytail: status panels, menus and the overflow are not ported; the dock already did app clicks.
                 other => tracing::debug!(?other, "dock action"),
             }
@@ -639,23 +634,89 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             for request in panel.content.take_requests() {
                 match request {
                     // The clock: the calendar beside quick settings.
-                    otb_launcher::QuickRequest::Calendar => {
-                        if calendar.is_none() {
-                            calendar = otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} calendar", 30.0, otb_launcher::PanelStyle::Rise, otb_launcher::Calendar::default()).ok();
-                        }
-                        if let Some(days) = &mut calendar {
-                            let mut beside = windows::Win32::Foundation::RECT::default();
-                            // SAFETY: plain window read.
-                            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(panel.hwnd(), &mut beside) };
-                            days.content.anchor = Some(beside);
-                            let look = otb_theme::WindowsLook::read();
-                            days.set_look(settings.theme_style(look), settings.animations && system_animations());
-                            days.set_owned(vec![panel.hwnd()]);
-                            let _ = days.toggle(&mut comp, &device, dock_side(&settings));
+                    otb_launcher::QuickRequest::Calendar => intents.push(PanelIntent::Calendar(panel.hwnd().0 as isize)),
+                    otb_launcher::QuickRequest::Notices => intents.push(PanelIntent::Notices),
+                    // ponytail: the settings window and the power menu come with their panels.
+                    other => tracing::debug!(?other, "quick settings request"),
+                }
+            }
+        }
+        if let Some(panel) = &mut notice_panel {
+            panel.frame(&mut comp, &device);
+            animating |= panel.animating();
+            for request in panel.content.take_requests() {
+                match request {
+                    otb_launcher::NoticeRequest::Quick => intents.push(PanelIntent::Quick),
+                    otb_launcher::NoticeRequest::Calendar => intents.push(PanelIntent::Calendar(panel.hwnd().0 as isize)),
+                    // The sender comes forward. ponytail: the toast's own launch arguments come with activation.
+                    otb_launcher::NoticeRequest::Open(item) => {
+                        if !item.app_id.is_empty() {
+                            let target = windows::core::HSTRING::from(format!("shell:AppsFolder\\{}", item.app_id));
+                            // SAFETY: opens the app with the shell.
+                            unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, windows::core::w!("open"), &target, None, None, windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL) };
                         }
                     }
-                    // ponytail: the notification centre, the settings window and the power menu come with their panels.
-                    other => tracing::debug!(?other, "quick settings request"),
+                }
+            }
+        }
+        // The panels open one at a time (`only`): the one asked for toggles, the others go at once.
+        for intent in intents {
+            let look = otb_theme::WindowsLook::read();
+            let (style, motion) = (settings.theme_style(look), settings.animations && system_animations());
+            let status = dock.hwnd(otb_dock::surfaces::Piece::Status);
+            match intent {
+                PanelIntent::Quick => {
+                    if quick.is_none() {
+                        quick = otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} quick settings", otb_launcher::quick::RADIUS, otb_launcher::PanelStyle::Appear, otb_launcher::Quick::new(DataStore::from_env(), quick_services.clone()))
+                            .inspect_err(|e| tracing::warn!(%e, "quick settings"))
+                            .ok();
+                    }
+                    if let Some(panel) = &mut quick {
+                        if !panel.visible() {
+                            notice_panel.iter_mut().for_each(|n| n.hide_now());
+                            calendar.iter_mut().for_each(|d| d.hide_now());
+                        }
+                        panel.set_look(style, motion);
+                        panel.set_owned(vec![status]);
+                        if let Err(e) = panel.toggle(&mut comp, &device, dock_side(&settings)) {
+                            tracing::warn!(%e, "quick settings not shown");
+                        }
+                    }
+                }
+                PanelIntent::Notices => {
+                    if notice_panel.is_none() {
+                        let feed = notices.clone().unwrap_or_else(|| Arc::new(otb_winrt::notification_feed::NotificationFeedService::new_winrt()));
+                        let services = otb_launcher::NoticeServices { feed: Some(feed), dnd: quick_services.dnd.clone() };
+                        notice_panel = otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} notifications", otb_launcher::notice::RADIUS, otb_launcher::PanelStyle::Rise, otb_launcher::Notices::new(services))
+                            .inspect_err(|e| tracing::warn!(%e, "notification centre"))
+                            .ok();
+                    }
+                    if let Some(panel) = &mut notice_panel {
+                        if !panel.visible() {
+                            quick.iter_mut().for_each(|q| q.hide_now());
+                            calendar.iter_mut().for_each(|d| d.hide_now());
+                        }
+                        panel.set_look(style, motion);
+                        panel.set_owned(vec![status]);
+                        if let Err(e) = panel.toggle(&mut comp, &device, dock_side(&settings)) {
+                            tracing::warn!(%e, "notification centre not shown");
+                        }
+                    }
+                }
+                PanelIntent::Calendar(beside) => {
+                    if calendar.is_none() {
+                        calendar = otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} calendar", 30.0, otb_launcher::PanelStyle::Rise, otb_launcher::Calendar::default()).ok();
+                    }
+                    if let Some(days) = &mut calendar {
+                        let beside = windows::Win32::Foundation::HWND(beside as *mut _);
+                        let mut rect = windows::Win32::Foundation::RECT::default();
+                        // SAFETY: plain window read.
+                        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(beside, &mut rect) };
+                        days.content.anchor = Some(rect);
+                        days.set_look(style, motion);
+                        days.set_owned(vec![beside]);
+                        let _ = days.toggle(&mut comp, &device, dock_side(&settings));
+                    }
                 }
             }
         }
@@ -668,7 +729,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             pacer.wait_frame();
             continue;
         }
-        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
+        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
         let mut wait = next.map_or(INFINITE, |w| w.min(Duration::from_secs(3600)).as_millis() as u32);
         if tray_pending.is_some() {
             // Waiting for the revealed taskbar's rescan.
@@ -695,6 +756,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     drop(notice_sub);
     drop(island);
     drop(quick);
+    drop(notice_panel);
     drop(calendar);
     otb_launcher::panel::shutdown_hook();
     drop(top_bar);

@@ -207,6 +207,15 @@ pub fn run(args: &[String]) -> i32 {
         otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} quick settings", otb_launcher::quick::RADIUS, otb_launcher::PanelStyle::Appear, otb_launcher::Quick::new(otb_storage::DataStore::from_env(), services)).ok()
     }).flatten();
     let mut quick_step = 0u8;
+    // `--notices` (`--notices-open`: its group unfolded): the notification centre at 1 s with four sample
+    // notifications, never Windows' own (no feed is given, so nothing can be removed from Windows).
+    let notices_open = args.iter().any(|a| a == "--notices-open");
+    let mut notice_panel = (notices_open || args.iter().any(|a| a == "--notices")).then(|| {
+        let mut notices = otb_launcher::Notices::new(otb_launcher::NoticeServices::default());
+        notices.probe_sample(notices_open);
+        otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} notifications", otb_launcher::notice::RADIUS, otb_launcher::PanelStyle::Rise, notices).ok()
+    }).flatten();
+    let mut notice_step = 0u8;
     let mut quick_rest = 0u64;
     let mut calendar_rest = 0u64;
     // `--topbar`: the top status bar along the top as well.
@@ -389,6 +398,19 @@ pub fn run(args: &[String]) -> i32 {
                 }
             }
         }
+        if let Some(panel) = &mut notice_panel {
+            if notice_step == 0 && started.elapsed() >= Duration::from_secs(1) {
+                notice_step = 1;
+                if let Err(e) = panel.open(&mut comp, &device, dock_side) {
+                    eprintln!("notification centre failed: {e}");
+                }
+                println!("notification centre open: {}, sample notifications: {}", panel.visible(), panel.content.count());
+            }
+            panel.frame(&mut comp, &device);
+            for request in panel.content.take_requests() {
+                println!("notification centre: {request:?}");
+            }
+        }
         if let Some(panel) = &mut quick {
             let at = started.elapsed();
             if quick_step == 0 && at >= Duration::from_secs(1) {
@@ -533,7 +555,7 @@ pub fn run(args: &[String]) -> i32 {
             actions.push(action);
         }
         // The island moves in step with the display, as in the app's loop.
-        if animating || island.as_ref().is_some_and(|i| i.animating()) || calendar.as_ref().is_some_and(|c| c.animating()) || quick.as_ref().is_some_and(|q| q.animating()) {
+        if animating || island.as_ref().is_some_and(|i| i.animating()) || calendar.as_ref().is_some_and(|c| c.animating()) || quick.as_ref().is_some_and(|q| q.animating()) || notice_panel.as_ref().is_some_and(|n| n.animating()) {
             frames += 1;
             pacer.wait_frame();
             continue;
@@ -558,6 +580,12 @@ pub fn run(args: &[String]) -> i32 {
         }
         if let Some(w) = quick.as_ref().and_then(|q| q.next_wake()) {
             wait = wait.min(w);
+        }
+        if let Some(w) = notice_panel.as_ref().and_then(|n| n.next_wake()) {
+            wait = wait.min(w);
+        }
+        if notice_panel.is_some() && notice_step < 1 {
+            wait = wait.min(Duration::from_millis(50));
         }
         if quick.is_some() && quick_step < 3 {
             wait = wait.min(Duration::from_millis(50));
