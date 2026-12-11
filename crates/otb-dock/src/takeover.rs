@@ -8,13 +8,19 @@
 //! instance that died is recognised and its original, not the mask, is recorded. The guard restores from the lease
 //! if this process ends without [`Takeover::restore`].
 //!
+//! With Windows' auto-hide on, the taskbar would slide away and its tray with it, so while replace mode holds it the
+//! auto-hide bit is turned off (only that bit; the original state goes into the lease first, and the guard or
+//! [`Takeover::restore`] puts it back). Turning auto-hide on in Settings during replace mode is taken as the choice
+//! for afterwards: it is recorded and applies once the app ends.
+//!
 //! Limits: the taskbar's own band (its height) is what maximised windows keep clear, not the dock's; Win+T, Win+number
 //! and Win+B still move keyboard focus into the transparent taskbar (as in C++).
 
 use std::path::PathBuf;
 
 use otb_guard::{GuardLeaseRegistry, LeaseKind, LeaseStore, WindowLeaseEntry, query_process_info};
-use windows::Win32::Foundation::{COLORREF, HANDLE, HWND};
+use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM};
+use windows::Win32::UI::Shell::{ABM_GETSTATE, ABM_SETSTATE, APPBARDATA, SHAppBarMessage};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, FindWindowW, GWL_EXSTYLE, GetLayeredWindowAttributes, GetPropW, GetWindowLongPtrW, GetWindowThreadProcessId,
     LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, RemovePropW, SetLayeredWindowAttributes, SetPropW, SetWindowLongPtrW,
@@ -146,16 +152,50 @@ pub fn unmask(window: HWND) {
     }
 }
 
+/// `ABS_AUTOHIDE`.
+const AUTOHIDE: u32 = 1;
+
+/// The taskbar state to give back at the end and the one to apply now, from the shell's state now and the original
+/// already known (this run's, or a lease left by a run that ended without restoring). Unknown: now is the original.
+/// Known: it stays, gaining auto-hide if the user switched it on meanwhile (their choice for afterwards). Applied:
+/// the original without auto-hide, every other bit kept.
+pub fn decide_state(current: u32, known: Option<u32>) -> (u32, u32) {
+    let original = match known {
+        Some(original) if current & AUTOHIDE != 0 => original | AUTOHIDE,
+        Some(original) => original,
+        None => current,
+    };
+    (original, original & !AUTOHIDE)
+}
+
+fn bar_state() -> u32 {
+    let mut data = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, ..Default::default() };
+    // SAFETY: a state query with an initialised structure.
+    unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data) as u32 }
+}
+
+fn set_bar_state(state: u32) -> bool {
+    // SAFETY: the main taskbar's state, as `SetBarState` (`Takeover.cpp:72`).
+    unsafe {
+        let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) else { return false };
+        let mut data = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: tray, lParam: LPARAM(state as isize), ..Default::default() };
+        SHAppBarMessage(ABM_SETSTATE, &mut data);
+    }
+    true
+}
+
 /// The hold on the taskbars for one run of the app.
 pub struct Takeover {
     lease: PathBuf,
     held: Vec<usize>,
+    /// The shell state to give back, when this run changed it (auto-hide was on).
+    original_state: Option<u32>,
 }
 
 impl Takeover {
     /// `lease` is the file the guard was started with (`--lease`).
     pub fn new(lease: PathBuf) -> Self {
-        Self { lease, held: Vec::new() }
+        Self { lease, held: Vec::new(), original_state: None }
     }
 
     /// Masks every taskbar, recording them in the lease first; `false` (nothing masked) if the lease cannot be written.
@@ -168,7 +208,15 @@ impl Takeover {
     pub fn check(&mut self) -> bool {
         let bars = taskbars();
         let ids: Vec<usize> = bars.iter().map(|w| w.0 as usize).collect();
-        if !bars.is_empty() && ids == self.held && bars.iter().all(|w| is_masked(*w)) {
+        let current = bar_state();
+        // A lease left by a run that ended without giving the taskbar back holds the real original, not what is now.
+        let known = self.original_state.or_else(|| {
+            if self.held.is_empty() { LeaseStore::new(&self.lease).load().ok().flatten().and_then(|r| r.saved_taskbar_state) } else { None }
+        });
+        let (original, apply) = decide_state(current, known);
+        let changes_state = original & AUTOHIDE != 0;
+        let state_ok = !changes_state || (current == apply && self.original_state == Some(original));
+        if !bars.is_empty() && ids == self.held && state_ok && bars.iter().all(|w| is_masked(*w)) {
             return true;
         }
         let me = std::process::id();
@@ -197,13 +245,19 @@ impl Takeover {
         let registry = GuardLeaseRegistry {
             owner_pid: me,
             owner_start_time_100ns: query_process_info(me).map_or(0, |i| i.2),
-            saved_taskbar_state: None,
+            saved_taskbar_state: changes_state.then_some(original),
             windows: entries,
             appbars: Vec::new(),
         };
         if let Err(error) = LeaseStore::new(&self.lease).save_atomic(&registry) {
             tracing::warn!(%error, "takeover lease not written: taskbar left alone");
             return false;
+        }
+        // Recorded first; only then the auto-hide bit comes off, and the mask goes on.
+        self.original_state = changes_state.then_some(original);
+        if changes_state && current != apply {
+            set_bar_state(apply);
+            tracing::info!(original, apply, "taskbar auto-hide held off");
         }
         let masked = bars.iter().filter(|w| mask(**w)).count();
         self.held = ids;
@@ -223,6 +277,10 @@ impl Takeover {
         }
         for window in taskbars() {
             unmask(window);
+        }
+        if let Some(original) = self.original_state.take() {
+            set_bar_state(original);
+            tracing::info!(original, "taskbar state restored");
         }
         if !self.held.is_empty() {
             let _ = std::fs::remove_file(&self.lease);
@@ -254,6 +312,20 @@ mod tests {
         assert_eq!(decode(encode(&plain), masked_style, 0), plain);
         let layered = Look { ex_style: 0x100 | WS_EX_LAYERED.0 as isize, color: 0x00ff00, alpha: 200, flags: 3 };
         assert_eq!(decode(encode(&layered), masked_style, 0x00ff00), layered);
+    }
+
+    #[test]
+    fn auto_hide_is_held_off_and_the_original_kept() {
+        const ON_TOP: u32 = 2;
+        // First start, auto-hide on: it is the original; applied without auto-hide, other bits kept.
+        assert_eq!(decide_state(AUTOHIDE | ON_TOP, None), (AUTOHIDE | ON_TOP, ON_TOP));
+        // First start, auto-hide off: nothing to change.
+        assert_eq!(decide_state(ON_TOP, None), (ON_TOP, ON_TOP));
+        // A lease left by a dead run: its original wins over the state that run left (auto-hide off).
+        assert_eq!(decide_state(ON_TOP, Some(AUTOHIDE | ON_TOP)), (AUTOHIDE | ON_TOP, ON_TOP));
+        // The user switches auto-hide on during the run: kept for afterwards, held off now.
+        assert_eq!(decide_state(AUTOHIDE, Some(0)), (AUTOHIDE, 0));
+        assert_eq!(decide_state(0, Some(AUTOHIDE)), (AUTOHIDE, 0), "held off by us: original unchanged");
     }
 
     #[test]
