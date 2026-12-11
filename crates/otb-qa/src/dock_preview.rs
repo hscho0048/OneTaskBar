@@ -102,6 +102,7 @@ pub fn run(args: &[String]) -> i32 {
     }
     let until = Instant::now() + Duration::from_secs(seconds);
     let mut msg = MSG::default();
+    let mut repaints = 0u32;
     while Instant::now() < until {
         // SAFETY: standard non-blocking message pump.
         unsafe {
@@ -111,10 +112,13 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
         if dock.icons_arrived() {
+            repaints += 1;
             let _ = dock.show(&mut comp, &device, monitor, &metrics, &layout, &scene);
         }
         std::thread::sleep(Duration::from_millis(16));
     }
     dock.hide();
+    // Arrived pictures repaint the row a few times at most; a number near the frame count means a repaint loop.
+    println!("icon repaints: {repaints}");
     0
 }

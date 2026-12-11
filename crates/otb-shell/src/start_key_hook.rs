@@ -21,8 +21,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, PostMessageW,
-    PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN,
-    WM_QUIT, WM_SYSKEYDOWN,
+    PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN,
+    WM_QUIT, WM_SYSKEYDOWN, WM_USER,
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
 
@@ -104,9 +104,13 @@ fn hook_thread(ready: mpsc::Sender<Option<u32>>) {
         let _ = ready.send(None);
         return;
     };
+    let mut msg = MSG::default();
+    // SAFETY: creates this thread's message queue before its id is handed out, so `WM_QUIT` can always be posted.
+    unsafe {
+        let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
+    }
     // SAFETY: plain thread id read.
     let _ = ready.send(Some(unsafe { GetCurrentThreadId() }));
-    let mut msg = MSG::default();
     // SAFETY: standard message loop for the hook; `GetMessageW` returns 0 on `WM_QUIT` and -1 on error.
     unsafe {
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -120,9 +124,15 @@ fn hook_thread(ready: mpsc::Sender<Option<u32>>) {
 impl Drop for StartKeyHook {
     fn drop(&mut self) {
         // SAFETY: wakes the hook thread's loop; it unhooks and returns.
-        let _ = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        let posted = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            // Without the quit message the join would never end: leave the thread (and its hook) to process exit.
+            match posted {
+                Ok(()) => {
+                    let _ = thread.join();
+                }
+                Err(e) => tracing::warn!("start key hook thread not stopped: {e}"),
+            }
         }
         *ACTIVE.lock() = None;
     }

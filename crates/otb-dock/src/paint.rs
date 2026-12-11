@@ -66,6 +66,8 @@ pub struct DockIcons {
     generation: DeviceGeneration,
     stroke: Option<ID2D1StrokeStyle>,
     pending: HashSet<IconKey>,
+    /// Sources that failed, and when; not asked again before `FAILED_ICON_RETRY_TTL`.
+    failed: HashMap<IconKey, Instant>,
     arrivals: Arrivals,
     arrived: Arc<AtomicBool>,
     requests: Option<mpsc::Sender<IconKey>>,
@@ -86,8 +88,12 @@ impl Default for DockIcons {
                 // Ends when `DockIcons` drops its sender.
                 while let Ok(key) = queue.recv() {
                     let icon = decoded.get_or_load(key.clone(), Instant::now(), &ShellIconDecoder);
+                    // Only a new picture changes the row; a failure keeps the placeholder already drawn.
+                    let found = icon.is_some();
                     out.lock().insert(key, icon);
-                    flag.store(true, Ordering::Release);
+                    if found {
+                        flag.store(true, Ordering::Release);
+                    }
                 }
             })
             .ok();
@@ -96,6 +102,7 @@ impl Default for DockIcons {
             generation: DeviceGeneration::default(),
             stroke: None,
             pending: HashSet::new(),
+            failed: HashMap::new(),
             arrivals,
             arrived,
             requests: worker.is_some().then_some(requests),
@@ -144,12 +151,18 @@ impl DockIcons {
         let arrived = self.arrivals.lock().remove(&key);
         let icon = match arrived {
             Some(Some(icon)) => icon,
-            // Failed: the worker's cache holds the miss for its retry time, so asking again later is cheap.
             Some(None) => {
                 self.pending.remove(&key);
+                self.failed.insert(key, Instant::now());
                 return None;
             }
             None => {
+                if let Some(at) = self.failed.get(&key) {
+                    if at.elapsed() < otb_shell::FAILED_ICON_RETRY_TTL {
+                        return None;
+                    }
+                    self.failed.remove(&key);
+                }
                 if self.pending.insert(key.clone())
                     && let Some(requests) = &self.requests
                 {
