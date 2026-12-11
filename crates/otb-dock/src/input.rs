@@ -39,13 +39,14 @@ impl Default for MotionStyle {
     }
 }
 
-/// The key a button's motion is stored under (`Dock::PressKey`): the app's pin key, or a fixed name.
-pub fn press_key(hit: ItemHit, items: &[DockItem]) -> Option<String> {
+/// The key a button's motion and clicks are tied to (`Dock::PressKey`): the app's lower-case pin key, or a fixed
+/// name. Keys, not row positions, so a row that changes under a held press never clicks another app.
+pub fn press_key(hit: ItemHit, items: &[DockItem]) -> Option<&str> {
     match hit {
-        ItemHit::Search => Some("#search".into()),
-        ItemHit::Desktops => Some("#desktops".into()),
-        ItemHit::More => Some("#more".into()),
-        ItemHit::App(i) => items.get(i).map(|item| item.pin.key.to_lowercase()),
+        ItemHit::Search => Some("#search"),
+        ItemHit::Desktops => Some("#desktops"),
+        ItemHit::More => Some("#more"),
+        ItemHit::App(i) => items.get(i).map(|item| item.key.as_str()),
         ItemHit::None => None,
     }
 }
@@ -54,9 +55,8 @@ pub fn press_key(hit: ItemHit, items: &[DockItem]) -> Option<String> {
 pub struct DockMotion {
     style: MotionStyle,
     presses: HashMap<String, DockPress>,
-    hover: ItemHit,
     hover_key: Option<String>,
-    pressed: ItemHit,
+    pressed_key: Option<String>,
     start_press: DockPress,
     start_grow: Tween,
     start_hover: bool,
@@ -71,9 +71,8 @@ impl DockMotion {
         Self {
             style,
             presses: HashMap::new(),
-            hover: ItemHit::None,
             hover_key: None,
-            pressed: ItemHit::None,
+            pressed_key: None,
             start_press: DockPress::default(),
             start_grow: Tween::default(),
             start_hover: false,
@@ -84,26 +83,31 @@ impl DockMotion {
         }
     }
 
-    fn press_mut(&mut self, hit: ItemHit, items: &[DockItem]) -> Option<&mut DockPress> {
-        let key = press_key(hit, items)?;
-        Some(self.presses.entry(key).or_default())
+    fn press_at(&mut self, key: Option<&str>) -> Option<&mut DockPress> {
+        let key = key?;
+        if !self.presses.contains_key(key) {
+            self.presses.insert(key.to_owned(), DockPress::default());
+        }
+        self.presses.get_mut(key)
     }
 
     // --- apps -------------------------------------------------------------------------------------------------
 
-    /// Pointer moved over the apps pill onto `hit`.
+    /// Pointer moved over the apps pill onto `hit`. The owner also calls this with the pointer's current hit after
+    /// it replaces `items`, so the hover follows the app now under the pointer.
     pub fn apps_move(&mut self, hit: ItemHit, items: &[DockItem]) -> Option<DockAction> {
-        if hit == self.hover {
+        let key = press_key(hit, items);
+        if key == self.hover_key.as_deref() {
             return None;
         }
         let MotionStyle { version, enabled, hover_grow } = self.style;
-        let was_more = self.hover == ItemHit::More;
-        if let Some(press) = self.press_mut(self.hover, items) {
+        let was_more = self.hover_key.as_deref() == Some("#more");
+        let old = self.hover_key.take();
+        if let Some(press) = self.press_at(old.as_deref()) {
             press.leave(version, enabled);
         }
-        self.hover = hit;
-        self.hover_key = press_key(hit, items);
-        if hover_grow && let Some(press) = self.press_mut(hit, items) {
+        self.hover_key = key.map(str::to_owned);
+        if hover_grow && let Some(press) = self.press_at(key) {
             press.enter(version, enabled);
         }
         match (was_more, hit == ItemHit::More) {
@@ -119,9 +123,10 @@ impl DockMotion {
 
     /// Left button down; the caller captures the pointer when this returns true.
     pub fn apps_down(&mut self, hit: ItemHit, items: &[DockItem]) -> bool {
-        self.pressed = hit;
+        let key = press_key(hit, items);
+        self.pressed_key = key.map(str::to_owned);
         let MotionStyle { version, enabled, .. } = self.style;
-        match self.press_mut(hit, items) {
+        match self.press_at(key) {
             Some(press) => {
                 press.down(version, enabled);
                 true
@@ -130,15 +135,17 @@ impl DockMotion {
         }
     }
 
-    /// Left button up at `hit`: a click when it is the button that was pressed.
+    /// Left button up at `hit`: a click when the button there is the one that was pressed (by key, in the row
+    /// as it is now). `Click` carries the current index.
     pub fn apps_up(&mut self, hit: ItemHit, items: &[DockItem]) -> Option<DockAction> {
-        let was = std::mem::replace(&mut self.pressed, ItemHit::None);
-        let over = was == self.hover;
+        let was = self.pressed_key.take()?;
+        let clicked = press_key(hit, items) == Some(was.as_str());
+        let over = self.hover_key.as_deref() == Some(was.as_str());
         let MotionStyle { version, enabled, .. } = self.style;
-        if let Some(press) = self.press_mut(was, items) {
-            press.up(over, hit == was, version, enabled);
+        if let Some(press) = self.press_at(Some(&was)) {
+            press.up(over, clicked, version, enabled);
         }
-        (hit != ItemHit::None && hit == was).then_some(DockAction::Click(hit))
+        clicked.then_some(DockAction::Click(hit))
     }
 
     pub fn apps_right_up(&self, hit: ItemHit) -> Option<DockAction> {
@@ -259,10 +266,10 @@ impl DockMotion {
     pub fn step(&mut self, seconds: f64) -> [bool; 3] {
         let enabled = self.style.enabled;
         let grow = self.style.hover_grow;
-        let hovered = self.hover_key.clone();
+        let hovered = self.hover_key.as_deref();
         let mut apps = false;
         self.presses.retain(|key, press| {
-            press.step(seconds, grow && hovered.as_deref() == Some(key.as_str()), enabled);
+            press.step(seconds, grow && hovered == Some(key.as_str()), enabled);
             apps |= press.moving();
             !press.at_rest()
         });
@@ -285,7 +292,7 @@ mod tests {
     use crate::state::Pin;
 
     fn items() -> Vec<DockItem> {
-        ["Edge", "Code"].iter().map(|k| DockItem { pin: Pin { key: (*k).into(), ..Default::default() }, pinned: true, ..Default::default() }).collect()
+        ["Edge", "Code"].iter().map(|k| DockItem::new(Pin { key: (*k).into(), ..Default::default() }, true)).collect()
     }
 
     fn settle(m: &mut DockMotion) {
@@ -312,6 +319,25 @@ mod tests {
         settle(&mut m);
         assert!(m.press("edge").is_none());
         assert_eq!(m.step(0.016), [false, false, false]);
+    }
+
+    #[test]
+    fn a_row_that_changes_under_a_held_press_clicks_nothing() {
+        let items = items();
+        let mut m = DockMotion::new(MotionStyle::default());
+        m.apps_move(ItemHit::App(0), &items);
+        assert!(m.apps_down(ItemHit::App(0), &items));
+        // Edge and Code swap places while the button is held: slot 0 is now Code.
+        let swapped: Vec<DockItem> = items.iter().rev().cloned().collect();
+        m.apps_move(ItemHit::App(0), &swapped);
+        assert_eq!(m.apps_up(ItemHit::App(0), &swapped), None);
+        // The hover followed the app now under the pointer; the old one settles back.
+        settle(&mut m);
+        assert!(m.press("edge").is_none());
+        assert!((m.press("code").expect("hovered").scale() - DockPress::HOVER).abs() < 1e-3);
+        // Pressed and released on the same app after the change: a click at its current index.
+        m.apps_down(ItemHit::App(1), &swapped);
+        assert_eq!(m.apps_up(ItemHit::App(1), &swapped), Some(DockAction::Click(ItemHit::App(1))));
     }
 
     #[test]

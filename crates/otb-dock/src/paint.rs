@@ -87,7 +87,8 @@ type Arrivals = Arc<Mutex<HashMap<IconKey, Option<Arc<DecodedIcon>>>>>;
 /// `shell:AppsFolder` app) runs on an STA worker, as the C++ prefetch did; a miss draws the placeholder and
 /// [`DockIcons::take_arrived`] says when to paint again.
 pub struct DockIcons {
-    bitmaps: HashMap<IconKey, ID2D1Bitmap>,
+    /// By the item's key: the decoded size and its device bitmap (looked up by `&str`, no per-frame allocation).
+    bitmaps: HashMap<String, (u32, ID2D1Bitmap)>,
     generation: DeviceGeneration,
     stroke: Option<ID2D1StrokeStyle>,
     pub(crate) glyphs: GlyphPathCache,
@@ -95,7 +96,7 @@ pub struct DockIcons {
     pub(crate) clock: Option<crate::status::ClockLayout>,
     pending: HashSet<IconKey>,
     /// Sources that failed, and when; not asked again before `FAILED_ICON_RETRY_TTL`.
-    failed: HashMap<IconKey, Instant>,
+    failed: HashMap<String, Instant>,
     arrivals: Arrivals,
     arrived: Arc<AtomicBool>,
     requests: Option<mpsc::Sender<IconKey>>,
@@ -174,26 +175,28 @@ impl DockIcons {
         Ok(stroke)
     }
 
-    fn bitmap(&mut self, dc: &DrawCtx<'_>, source: &str, pixels: u32) -> Option<ID2D1Bitmap> {
-        let key = IconKey { source: source.to_owned(), requested_pixels: pixels, theme: String::new(), badged: false };
-        if let Some(found) = self.bitmaps.get(&key) {
+    fn bitmap(&mut self, dc: &DrawCtx<'_>, item: &DockItem, pixels: u32) -> Option<ID2D1Bitmap> {
+        if let Some((size, found)) = self.bitmaps.get(item.key.as_str())
+            && *size == pixels
+        {
             return Some(found.clone());
         }
+        if let Some(at) = self.failed.get(item.key.as_str()) {
+            if at.elapsed() < otb_shell::FAILED_ICON_RETRY_TTL {
+                return None;
+            }
+            self.failed.remove(item.key.as_str());
+        }
+        let key = IconKey { source: icon_path(item), requested_pixels: pixels, theme: String::new(), badged: false };
         let arrived = self.arrivals.lock().remove(&key);
         let icon = match arrived {
             Some(Some(icon)) => icon,
             Some(None) => {
                 self.pending.remove(&key);
-                self.failed.insert(key, Instant::now());
+                self.failed.insert(item.key.clone(), Instant::now());
                 return None;
             }
             None => {
-                if let Some(at) = self.failed.get(&key) {
-                    if at.elapsed() < otb_shell::FAILED_ICON_RETRY_TTL {
-                        return None;
-                    }
-                    self.failed.remove(&key);
-                }
                 if self.pending.insert(key.clone())
                     && let Some(requests) = &self.requests
                 {
@@ -226,7 +229,7 @@ impl DockIcons {
         if self.bitmaps.len() >= 96 {
             self.bitmaps.clear();
         }
-        self.bitmaps.insert(key, bitmap.clone());
+        self.bitmaps.insert(item.key.clone(), (pixels, bitmap.clone()));
         Some(bitmap)
     }
 }
@@ -321,7 +324,7 @@ pub fn draw_apps(dc: &mut DrawCtx<'_>, layout: &DockLayout, scene: &DockScene<'_
     icons.bind(dc.generation);
     let stroke = icons.stroke(dc)?;
     let middle = HEIGHT / 2.0;
-    let key_motion = |hit: ItemHit| motion_of(press_key(hit, scene.items).and_then(|k| scene.motion.press(&k)));
+    let key_motion = |hit: ItemHit| motion_of(press_key(hit, scene.items).and_then(|k| scene.motion.press(k)));
     if layout.search_button {
         let (cell, fade, grow, lift) = key_motion(ItemHit::Search);
         let as_brush: ID2D1Brush = dc.paint_cache.brush(ctx, dc.generation, ink(dark, fade))?.cast()?;
@@ -366,7 +369,7 @@ pub fn draw_apps(dc: &mut DrawCtx<'_>, layout: &DockLayout, scene: &DockScene<'_
         let size = ICON * cell * grow;
         let mid = 22.0 + (20.0 + lift - 22.0) * cell;
         let place = rect(centre - size / 2.0, mid - size / 2.0, centre + size / 2.0, mid + size / 2.0);
-        if let Some(bitmap) = icons.bitmap(dc, &icon_path(item), pixels) {
+        if let Some(bitmap) = icons.bitmap(dc, item, pixels) {
             // SAFETY: draw on the live context.
             unsafe { ctx.DrawBitmap(&bitmap, Some(&place), fade, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) };
         } else {
@@ -406,7 +409,7 @@ mod tests {
 
     #[test]
     fn icon_paths_follow_the_pin_kind() {
-        let mut item = DockItem { pin: Pin { app_id: "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".into(), ..Default::default() }, ..Default::default() };
+        let mut item = DockItem::new(Pin { app_id: "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".into(), ..Default::default() }, true);
         assert_eq!(icon_path(&item), "shell:AppsFolder\\Microsoft.WindowsTerminal_8wekyb3d8bbwe!App");
         item.pin.app_id = r"C:\Tools\a.exe".into();
         item.pin.target = r"C:\Links\a.lnk".into();

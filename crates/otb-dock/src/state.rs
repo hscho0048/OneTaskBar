@@ -32,6 +32,15 @@ pub struct DockItem {
     pub pinned: bool,
     /// Earliest process start of its windows, `0` when unknown.
     pub started: u64,
+    /// The pin key in lower case, computed once: the identity of its button's motion and clicks.
+    pub key: String,
+}
+
+impl DockItem {
+    pub fn new(pin: Pin, pinned: bool) -> Self {
+        let key = lower(&pin.key);
+        Self { pin, windows: Vec::new(), pinned, started: 0, key }
+    }
 }
 
 fn lower(s: &str) -> String {
@@ -63,7 +72,7 @@ pub fn merge_items(
     runtime_order: &mut Vec<String>,
 ) -> Vec<DockItem> {
     let mut next: Vec<DockItem> =
-        pins.iter().map(|p| DockItem { pin: p.clone(), windows: Vec::new(), pinned: true, started: 0 }).collect();
+        pins.iter().map(|p| DockItem::new(p.clone(), true)).collect();
     for window in windows {
         let mut owner = next.iter().position(|item| {
             let same_id = !item.pin.app_id.is_empty()
@@ -90,7 +99,7 @@ pub fn merge_items(
                 executable: window.executable.clone(),
                 ..Pin::default()
             };
-            next.push(DockItem { pin, windows: Vec::new(), pinned: false, started: 0 });
+            next.push(DockItem::new(pin, false));
             next.len() - 1
         });
         let item = &mut next[index];

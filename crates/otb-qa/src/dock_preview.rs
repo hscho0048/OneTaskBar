@@ -125,21 +125,15 @@ pub fn run(args: &[String]) -> i32 {
     };
     // Pinned: two running (one in front), a missing program (placeholder) and a packaged app; one unpinned running.
     let app = |exe: &str, pinned: bool, windows: Vec<usize>| DockItem {
-        pin: Pin { key: exe.to_lowercase(), executable: exe.into(), ..Default::default() },
         windows,
-        pinned,
-        started: 0,
+        ..DockItem::new(Pin { key: exe.into(), executable: exe.into(), ..Default::default() }, pinned)
     };
     let items = [
         app(r"C:\Windows\explorer.exe", true, vec![1]),
         app(r"C:\Windows\System32\notepad.exe", true, vec![2]),
         app(r"C:\Windows\System32\cmd.exe", true, vec![]),
         app(r"C:\Windows\System32\mspaint.exe", true, vec![]),
-        DockItem {
-            pin: Pin { key: "calculator".into(), app_id: "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into(), ..Default::default() },
-            pinned: true,
-            ..Default::default()
-        },
+        DockItem::new(Pin { key: "calculator".into(), app_id: "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".into(), ..Default::default() }, true),
         app(r"C:\Windows\System32\Taskmgr.exe", false, vec![3]),
     ];
     let (battery, charger) = otb_widgets::battery_pill::system_battery_level();
