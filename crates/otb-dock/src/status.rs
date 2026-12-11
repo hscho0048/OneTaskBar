@@ -98,7 +98,7 @@ const NEAR_WAVE: &str = "M15.5,8 Q19.5,12 15.5,16";
 const FAR_WAVE: &str = "M18.5,4.5 Q25,12 18.5,19.5";
 
 /// One path glyph drawn in the current (glyph-space) transform: stroked at `width`, or filled when `width` is 0.
-fn path(dc: &mut DrawCtx<'_>, icons: &mut DockIcons, svg: &'static str, colour: Color, width: f32) -> WinResult<()> {
+pub(crate) fn path(dc: &mut DrawCtx<'_>, icons: &mut DockIcons, svg: &'static str, colour: Color, width: f32) -> WinResult<()> {
     let geometry: ID2D1Geometry = icons.glyphs.get_or_build_for(dc.factory, dc.generation, svg)?.cast()?;
     let brush = dc.paint_cache.brush(dc.ctx, dc.generation, colour)?;
     let stroke = icons.stroke(dc)?;
@@ -113,11 +113,11 @@ fn path(dc: &mut DrawCtx<'_>, icons: &mut DockIcons, svg: &'static str, colour: 
     Ok(())
 }
 
-fn formats<'a>(icons: &'a mut DockIcons, write: &IDWriteFactory) -> &'a mut TextFormatCache {
+pub(crate) fn formats<'a>(icons: &'a mut DockIcons, write: &IDWriteFactory) -> &'a mut TextFormatCache {
     icons.formats.get_or_insert_with(|| TextFormatCache::new(write))
 }
 
-fn draw_wifi(dc: &mut DrawCtx<'_>, icons: &mut DockIcons, write: &IDWriteFactory, at: (Point, f32), dark: bool, connected: bool, mark: WifiMark) -> WinResult<()> {
+pub(crate) fn draw_wifi(dc: &mut DrawCtx<'_>, icons: &mut DockIcons, write: &IDWriteFactory, at: (Point, f32), dark: bool, connected: bool, mark: WifiMark) -> WinResult<()> {
     let (at, size) = at;
     let base = if connected { 1.0 } else { 0.55 };
     let badge = connected && (4..=7).contains(&mark.generation);
@@ -151,7 +151,7 @@ fn draw_wifi(dc: &mut DrawCtx<'_>, icons: &mut DockIcons, write: &IDWriteFactory
     })
 }
 
-fn draw_volume(dc: &mut DrawCtx<'_>, icons: &mut DockIcons, at: (Point, f32), dark: bool, volume: i32, muted: bool) -> WinResult<()> {
+pub(crate) fn draw_volume(dc: &mut DrawCtx<'_>, icons: &mut DockIcons, at: (Point, f32), dark: bool, volume: i32, muted: bool) -> WinResult<()> {
     let colour = ink(dark, 1.0);
     in_glyph_space(dc.ctx, at.0, at.1, || -> WinResult<()> {
         path(dc, icons, SPEAKER, colour, 0.0)?;

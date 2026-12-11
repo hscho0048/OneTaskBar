@@ -125,12 +125,33 @@ pub struct DockIcons {
 }
 
 impl Default for DockIcons {
+    /// No worker yet: it starts with the first picture asked for (a painter of glyphs alone never needs one).
     fn default() -> Self {
-        let arrivals: Arrivals = Arc::default();
-        let arrived = Arc::new(AtomicBool::new(false));
-        let (requests, queue) = mpsc::channel::<IconKey>();
-        let wake = Arc::new(AtomicIsize::new(0));
-        let (out, flag, waker) = (Arc::clone(&arrivals), Arc::clone(&arrived), Arc::clone(&wake));
+        Self {
+            bitmaps: HashMap::new(),
+            generation: DeviceGeneration::default(),
+            stroke: None,
+            glyphs: GlyphPathCache::new(24),
+            formats: None,
+            clock: None,
+            finder: None,
+            pending: HashSet::new(),
+            failed: HashMap::new(),
+            arrivals: Arc::default(),
+            arrived: Arc::new(AtomicBool::new(false)),
+            wake: Arc::new(AtomicIsize::new(0)),
+            requests: None,
+            worker: None,
+        }
+    }
+}
+
+impl DockIcons {
+    /// The decoding worker, started on first use.
+    fn requests(&mut self) -> Option<&mpsc::Sender<IconKey>> {
+        if self.worker.is_none() {
+            let (requests, queue) = mpsc::channel::<IconKey>();
+            let (out, flag, waker) = (Arc::clone(&self.arrivals), Arc::clone(&self.arrived), Arc::clone(&self.wake));
         let worker = std::thread::Builder::new()
             .name("otb-dock-icons".into())
             .spawn(move || {
@@ -153,22 +174,10 @@ impl Default for DockIcons {
                 }
             })
             .ok();
-        Self {
-            bitmaps: HashMap::new(),
-            generation: DeviceGeneration::default(),
-            stroke: None,
-            glyphs: GlyphPathCache::new(24),
-            formats: None,
-            clock: None,
-            finder: None,
-            pending: HashSet::new(),
-            failed: HashMap::new(),
-            arrivals,
-            arrived,
-            wake,
-            requests: worker.is_some().then_some(requests),
-            worker,
+            self.requests = worker.is_some().then_some(requests);
+            self.worker = worker;
         }
+        self.requests.as_ref()
     }
 }
 
@@ -238,7 +247,7 @@ impl DockIcons {
             }
             None => {
                 if self.pending.insert(key.clone())
-                    && let Some(requests) = &self.requests
+                    && let Some(requests) = self.requests()
                 {
                     let _ = requests.send(key);
                 }

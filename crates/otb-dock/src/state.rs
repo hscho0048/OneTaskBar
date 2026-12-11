@@ -181,6 +181,8 @@ pub struct DockSettings {
     pub dock_outline: bool,
     /// Which monitors get a dock (`DockMonitor`): empty for all, `@primary`, or a device name.
     pub monitor_selection: String,
+    /// The top status bar (`TopStatusBar`, and always with Dex, whose status lives there).
+    pub top_bar: bool,
 }
 
 impl Default for DockSettings {
@@ -266,6 +268,7 @@ impl DockSettings {
             ui_theme: core.as_ref().map_or(0, |s| s.ui_theme),
             dock_theme: core.as_ref().filter(|s| s.separate_dock_theme).map(|s| s.dock_theme),
             dock_outline: core.as_ref().is_some_and(|s| s.dock_outline),
+            top_bar: flag("TopStatusBar", false) || core.as_ref().is_some_and(|s| s.effective_ui_version(true) >= 95 && s.dex_desktop),
             monitor_selection: settings.get("DockMonitor").and_then(Value::as_str).unwrap_or_default().to_owned(),
         }
     }

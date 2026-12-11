@@ -259,6 +259,19 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
         (displays, docks)
     };
     let (mut other_displays, mut others) = make_others(&mut comp);
+    // The top status bar on the main dock's monitor (`TopStatusBar`, or Dex).
+    let mut top_bar = if settings.top_bar {
+        let services = DockServices { audio: Some(Arc::new(AudioService::new_win32())), wifi: Some(Arc::new(WifiService::new_win32())) };
+        let mut bar = otb_dock::topbar::TopBar::new(&comp, monitor, services).inspect_err(|e| tracing::warn!(%e, "top bar")).ok();
+        if let Some(bar) = &mut bar
+            && let Err(e) = bar.show(&mut comp, &device)
+        {
+            tracing::warn!(%e, "top bar not shown");
+        }
+        bar
+    } else {
+        None
+    };
     tracing::info!(secondary = others.len(), "dock displays");
     // The dock first, then the hold: a dock that failed to show never leaves the screen with no taskbar at all.
     // A side dock keeps Windows' auto-hide even with DockReplaceLiveTray: held off, the hidden bottom taskbar would
@@ -319,6 +332,13 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             for (_, other) in &mut others {
                 other.conceal(&mut comp, &device, fullscreen)?;
             }
+            if let Some(bar) = &mut top_bar {
+                if fullscreen {
+                    bar.hide();
+                } else {
+                    bar.show(&mut comp, &device)?;
+                }
+            }
             tracing::info!(fullscreen, "dock concealed for a full-screen app");
         }
         let events = control::take_events();
@@ -328,6 +348,9 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
         if events & control::TIME_CHANGED != 0 {
             dock.time_changed();
             others.iter_mut().for_each(|(_, d)| d.time_changed());
+            if let Some(bar) = &mut top_bar {
+                bar.time_changed();
+            }
         }
         if events & control::SHELL_CHANGED != 0 {
             // Transparency effects or the colour mode may have changed (`ImmersiveColorSet`): plate and ink together.
@@ -344,6 +367,9 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             // A monitor's size, scale or work area changed: each dock lays out again where it is.
             let (metrics, inputs) = dock_place(&settings, monitor, replacing);
             dock.set_place(metrics, inputs.screen_width);
+            if let Some(bar) = &mut top_bar {
+                bar.refresh();
+            }
             for (on, other) in &mut others {
                 let (metrics, inputs) = dock_place(&settings, HMONITOR(*on as *mut _), replacing);
                 other.set_place(metrics, inputs.screen_width);
@@ -407,6 +433,9 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
         if events & control::INPUT_CHANGED != 0 {
             dock.input_changed();
             others.iter().for_each(|(_, d)| d.input_changed());
+            if let Some(bar) = &top_bar {
+                bar.input_changed();
+            }
         }
         let mut animating = dock.frame(&mut comp, &device);
         let mut actions = dock.take_actions();
@@ -415,6 +444,13 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             animating |= other.frame(&mut comp, &device);
             actions.extend(other.take_actions());
             reorders.extend(other.take_reorders());
+        }
+        if let Some(bar) = &mut top_bar {
+            bar.frame(&mut comp, &device);
+            for action in bar.take_actions() {
+                // ponytail: the calendar, notification centre, tray panel and quick settings come with Phase 4.
+                tracing::debug!(?action, "top bar action");
+            }
         }
         for action in actions {
             match action {
@@ -435,7 +471,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             pacer.wait_frame();
             continue;
         }
-        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).min();
+        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).min();
         let mut wait = next.map_or(INFINITE, |w| w.min(Duration::from_secs(3600)).as_millis() as u32);
         if tray_pending.is_some() {
             // Waiting for the revealed taskbar's rescan.
@@ -456,6 +492,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     drop(taskbar_events);
     drop(takeover);
     drop(hook);
+    drop(top_bar);
     drop(others);
     drop(dock);
     drop(control);

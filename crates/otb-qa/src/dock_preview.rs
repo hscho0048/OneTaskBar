@@ -149,6 +149,23 @@ pub fn run(args: &[String]) -> i32 {
         items[0].pin.name = "Preview test".into();
     }
     let mut preview_state = 0u8;
+    // `--topbar`: the top status bar along the top as well.
+    let mut topbar = if args.iter().any(|a| a == "--topbar") {
+        let services = DockServices { audio: Some(Arc::clone(&audio)), wifi: Some(Arc::new(WifiService::new_win32())) };
+        let mut bar = otb_dock::topbar::TopBar::new(&comp, monitor, services).ok();
+        if let Some(bar) = &bar {
+            // So a screenshot of the preview shows it.
+            bar.allow_capture();
+        }
+        if let Some(bar) = &mut bar
+            && let Err(e) = bar.show(&mut comp, &device)
+        {
+            eprintln!("top bar failed: {e}");
+        }
+        bar
+    } else {
+        None
+    };
     if let Err(e) = dock.set_items(&mut comp, &device, items).and_then(|()| dock.show(&mut comp, &device)) {
         eprintln!("show failed: {e}");
         return 1;
@@ -241,6 +258,12 @@ pub fn run(args: &[String]) -> i32 {
             dock.inject(Piece::Apps, WM_LBUTTONUP, px(x2), y);
         }
         let animating = dock.frame(&mut comp, &device);
+        if let Some(bar) = &mut topbar {
+            bar.frame(&mut comp, &device);
+            for action in bar.take_actions() {
+                println!("top bar: {action:?}");
+            }
+        }
         if auto_hide && !away_reported && started.elapsed() >= Duration::from_secs(3) {
             away_reported = true;
             // SAFETY: a plain window lookup.
@@ -325,6 +348,9 @@ pub fn run(args: &[String]) -> i32 {
         wakes += 1;
         let left = until.saturating_duration_since(Instant::now());
         let mut wait = dock.next_wake().map_or(left, |w| w.min(left));
+        if let Some(w) = topbar.as_ref().and_then(|b| b.next_wake()) {
+            wait = wait.min(w);
+        }
         if (auto_hide && !revealed_reported) || (more && !more_reported) || (tip && tip_state < 3) || (previews && preview_state < 3) {
             // The checks below run on their own clock; the dock alone would sleep on.
             wait = wait.min(Duration::from_millis(100));
