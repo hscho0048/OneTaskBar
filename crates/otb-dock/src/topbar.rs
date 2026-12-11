@@ -571,6 +571,7 @@ impl TopBand {
         });
         registry.appbars.retain(|a| a.hwnd != window.0 as usize);
         registry.appbars.push(AppBarLeaseEntry { hwnd: window.0 as usize, edge: ABE_TOP });
+        crate::takeover::lease_thread();
         if let Err(error) = store.save_atomic(&registry) {
             tracing::warn!(%error, "top band lease not written: band not reserved");
             return None;
@@ -604,6 +605,7 @@ impl Drop for TopBand {
         let mut data = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: self.window, ..Default::default() };
         // SAFETY: removes this bar's own appbar registration (harmless when it was never made).
         unsafe { SHAppBarMessage(ABM_REMOVE, &mut data) };
+        crate::takeover::lease_thread();
         let store = otb_guard::LeaseStore::new(&self.lease);
         if let Ok(Some(mut registry)) = store.load() {
             registry.appbars.retain(|a| a.hwnd != self.window.0 as usize);

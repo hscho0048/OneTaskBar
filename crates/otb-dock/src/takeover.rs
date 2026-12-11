@@ -204,6 +204,15 @@ pub struct Takeover {
     revealed: Option<u32>,
 }
 
+/// The guard's lease is read, changed and written by several owners (the taskbar hold, the top band) with no lock
+/// between them: only ever from the owner's UI thread, the first one to write it. Checked in debug builds.
+pub(crate) fn lease_thread() {
+    static OWNER: std::sync::OnceLock<std::thread::ThreadId> = std::sync::OnceLock::new();
+    let owner = *OWNER.get_or_init(|| std::thread::current().id());
+    // Tests write it from cargo's many test threads.
+    debug_assert!(cfg!(test) || owner == std::thread::current().id(), "the lease is written from the owner's thread only");
+}
+
 /// Classes of the windows a tray click leads to (`takeover::InUse`): the taskbars, the overflow, menus, XAML popups.
 const IN_USE_CLASSES: [&str; 6] =
     ["Shell_TrayWnd", "Shell_SecondaryTrayWnd", "TopLevelWindowForOverflowXamlIsland", "NotifyIconOverflowWindow", "#32768", "Xaml_WindowedPopupClass"];
@@ -307,6 +316,7 @@ impl Takeover {
             // Bands reserved by the bars (the top bar's) share the lease; they stay as they are.
             appbars: LeaseStore::new(&self.lease).load().ok().flatten().map(|r| r.appbars).unwrap_or_default(),
         };
+        lease_thread();
         if let Err(error) = LeaseStore::new(&self.lease).save_atomic(&registry) {
             tracing::warn!(%error, "takeover lease not written: taskbar left alone");
             return false;
@@ -339,6 +349,7 @@ impl Takeover {
         let current = bar_state();
         let Ok(Some(mut registry)) = LeaseStore::new(&self.lease).load() else { return false };
         registry.saved_taskbar_state = Some(self.original_state.unwrap_or(current));
+        lease_thread();
         if LeaseStore::new(&self.lease).save_atomic(&registry).is_err() {
             return false;
         }
@@ -379,6 +390,7 @@ impl Takeover {
         }
         if !self.held.is_empty() {
             // The taskbars' part of the lease goes; a band still reserved keeps its entry.
+            lease_thread();
             let store = LeaseStore::new(&self.lease);
             match store.load().ok().flatten() {
                 Some(mut registry) if !registry.appbars.is_empty() => {
