@@ -8,10 +8,13 @@
 //! instance that died is recognised and its original, not the mask, is recorded. The guard restores from the lease
 //! if this process ends without [`Takeover::restore`].
 //!
-//! With Windows' auto-hide on, the taskbar would slide away and its tray with it, so while replace mode holds it the
-//! auto-hide bit is turned off (only that bit; the original state goes into the lease first, and the guard or
+//! With Windows' auto-hide on and `hold_auto_hide` (the `DockReplaceLiveTray` setting), the taskbar would slide away
+//! and its tray with it, so while replace mode holds it the auto-hide bit is turned off (only that bit; the original state goes into the lease first, and the guard or
 //! [`Takeover::restore`] puts it back). Turning auto-hide on in Settings during replace mode is taken as the choice
 //! for afterwards: it is recorded and applies once the app ends.
+//!
+//! Without `hold_auto_hide` (the default) Windows' auto-hide stays as the user set it: windows get the whole screen
+//! while the dock is away, and the tray shows the list read while the taskbar was last on screen (`keep_previous`).
 //!
 //! Limits: the taskbar's own band (its height) is what maximised windows keep clear, not the dock's; Win+T, Win+number
 //! and Win+B still move keyboard focus into the transparent taskbar (as in C++).
@@ -195,12 +198,14 @@ pub struct Takeover {
     held: Vec<usize>,
     /// The shell state to give back, when this run changed it (auto-hide was on).
     original_state: Option<u32>,
+    /// Hold Windows' auto-hide off while holding the taskbars.
+    hold_auto_hide: bool,
 }
 
 impl Takeover {
     /// `lease` is the file the guard was started with (`--lease`).
-    pub fn new(lease: PathBuf) -> Self {
-        Self { lease, held: Vec::new(), original_state: None }
+    pub fn new(lease: PathBuf, hold_auto_hide: bool) -> Self {
+        Self { lease, held: Vec::new(), original_state: None, hold_auto_hide }
     }
 
     /// Masks every taskbar, recording them in the lease first; `false` (nothing masked) if the lease cannot be written.
@@ -218,8 +223,17 @@ impl Takeover {
         let known = self.original_state.or_else(|| {
             if self.held.is_empty() { LeaseStore::new(&self.lease).load().ok().flatten().and_then(|r| r.saved_taskbar_state) } else { None }
         });
-        let (original, apply) = decide_state(current, known);
-        let changes_state = original & AUTOHIDE != 0;
+        if !self.hold_auto_hide {
+            // Not holding auto-hide; a state a dead run left held off is given back once.
+            if let Some(left) = known.filter(|_| self.held.is_empty())
+                && left != current
+            {
+                set_bar_state(left);
+                tracing::info!(left, "taskbar state from a previous run restored");
+            }
+        }
+        let (original, apply) = if self.hold_auto_hide { decide_state(current, known) } else { (current, current) };
+        let changes_state = self.hold_auto_hide && original & AUTOHIDE != 0;
         let state_ok = !changes_state || (current == apply && self.original_state == Some(original));
         if !bars.is_empty() && ids == self.held && state_ok && bars.iter().all(|w| is_masked(*w)) {
             return true;

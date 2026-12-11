@@ -164,6 +164,10 @@ pub struct DockSettings {
     pub desktop_strip: bool,
     /// Known keys, once each, four at most.
     pub extras: Vec<String>,
+    /// Replace mode with Windows' auto-hide on: hold auto-hide off so the tray stays live (the taskbar's band then
+    /// stays reserved). Off (the default): auto-hide stays, windows get the whole screen while the dock is away, and
+    /// the tray shows what was last read (`DockReplaceLiveTray`, new in the Rust port).
+    pub replace_live_tray: bool,
 }
 
 impl Default for DockSettings {
@@ -209,6 +213,7 @@ impl DockSettings {
             start_logo: flag("StartIconWindows", false),
             desktop_strip: flag("ShowDesktopButton", false),
             extras,
+            replace_live_tray: flag("DockReplaceLiveTray", false),
         }
     }
 }
@@ -277,5 +282,7 @@ mod tests {
         assert!(!s.search_button && s.desktops_button && s.hover_grow && !s.apps_left);
         assert_eq!(s.extras, ["calendar", "cast", "buds", "desktop"], "known keys once each, four at most");
         assert_eq!(DockSettings::default().spacing, 12.0);
+        assert!(!s.replace_live_tray, "screen space by default");
+        assert!(DockSettings::from_json(&json!({"DockReplaceLiveTray": true})).replace_live_tray);
     }
 }

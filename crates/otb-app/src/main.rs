@@ -197,7 +197,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     dock.set_pins(loaded.pins.clone(), &loaded.order);
     dock.show(&mut comp, &device)?;
     // The dock first, then the hold: a dock that failed to show never leaves the screen with no taskbar at all.
-    let mut takeover = replace.map(otb_dock::takeover::Takeover::new);
+    let mut takeover = replace.map(|lease| otb_dock::takeover::Takeover::new(lease, settings.replace_live_tray));
     if let Some(hold) = &mut takeover
         && !hold.take()
     {
