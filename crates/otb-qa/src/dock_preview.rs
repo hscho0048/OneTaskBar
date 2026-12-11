@@ -690,6 +690,11 @@ pub fn run(args: &[String]) -> i32 {
                     panel.content.probe_edit(stage);
                     panel.repaint();
                 }
+                // `--quick-power`: the power key's menu over the panel (it waits for a press elsewhere or Escape).
+                if args.iter().any(|a| a == "--quick-power") {
+                    let r = panel.window_rect();
+                    panel.content.probe_power_menu(windows::Win32::Foundation::POINT { x: r.right - 60, y: r.bottom - 40 });
+                }
             } else if quick_step == 1 && at >= Duration::from_secs(3) {
                 quick_step = 2;
                 quick_rest = panel.painted();

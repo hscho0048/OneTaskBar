@@ -168,6 +168,10 @@ pub struct Detail {
     peer_action: Option<Receiver<(String, bool)>>,
     /// The list is read again then (1.8 s after a link, at once after a pairing).
     reload_at: Option<Instant>,
+    /// A registered device's menu to show: the device and the screen point.
+    peer_menu: Option<(usize, windows::Win32::Foundation::POINT)>,
+    /// The device whose menu shows.
+    menu_peer: Option<usize>,
     power: PowerView,
     /// The power page's next reading on a timer (only when the mode cannot be watched).
     power_at: Option<Instant>,
@@ -238,6 +242,8 @@ impl Detail {
             peer_scan: None,
             peer_action: None,
             reload_at: None,
+            peer_menu: None,
+            menu_peer: None,
             power: PowerView::default(),
             power_at: None,
             power_watch: None,
@@ -947,12 +953,55 @@ impl PanelContent for Detail {
         }
     }
 
-    /// A right click on a registered device: Windows' Bluetooth page, where it is managed or removed.
+    /// A right click on a registered device: its menu (`SelectPeer` with the menu).
     fn context(&mut self, id: i32) {
-        if id >= PEERS && self.peers.get((id - PEERS) as usize).is_some_and(|p| p.paired) {
-            // SAFETY: opens the settings page with the shell.
-            unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, windows::core::w!("open"), windows::core::w!("ms-settings:bluetooth"), None, None, windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL) };
-            self.close = true;
+        let index = (id - PEERS) as usize;
+        if (PEERS..MODES).contains(&id) && self.peer_action.is_none() && self.peers.get(index).is_some_and(|p| p.paired) {
+            let mut at = windows::Win32::Foundation::POINT::default();
+            // SAFETY: plain cursor read.
+            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut at) };
+            self.peer_menu = Some((index, at));
+        }
+    }
+
+    /// "Windows에서 연결 관리" and "등록된 기기 제거…".
+    fn take_menu(&mut self) -> Option<(Vec<otb_widgets::glass_menu::GlassMenuItem>, windows::Win32::Foundation::POINT)> {
+        use otb_widgets::glass_menu::GlassMenuItem;
+        let (index, at) = self.peer_menu.take()?;
+        self.menu_peer = Some(index);
+        Some((vec![GlassMenuItem::action(1, otb_i18n::t("Windows에서 연결 관리")), GlassMenuItem::action(2, otb_i18n::t("등록된 기기 제거…"))], at))
+    }
+
+    /// Windows' page, or the removal after Windows' own question.
+    fn menu_chosen(&mut self, id: i32) {
+        let Some(peer) = self.menu_peer.take().and_then(|i| self.peers.get(i).cloned()) else { return };
+        match id {
+            1 => {
+                // SAFETY: opens the settings page with the shell.
+                unsafe { windows::Win32::UI::Shell::ShellExecuteW(None, windows::core::w!("open"), windows::core::w!("ms-settings:bluetooth"), None, None, windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL) };
+                self.close = true;
+            }
+            2 => {
+                use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONQUESTION, MB_YESNO, MessageBoxW};
+                let question = windows::core::HSTRING::from(otb_i18n::t(&format!("{} 기기의 등록을 해제할까요? 다시 사용하려면 페어링해야 합니다.", peer.name)));
+                // SAFETY: a modal question owned by the page's window.
+                let answer = unsafe { MessageBoxW(Some(HWND(self.window as *mut _)), &question, &windows::core::HSTRING::from(otb_i18n::t("기기 제거")), MB_YESNO | MB_ICONQUESTION) };
+                if answer != IDYES || self.peer_action.is_some() {
+                    return;
+                }
+                let (tx, rx) = channel();
+                let (ops, window) = (self.bluetooth, self.window);
+                std::thread::spawn(move || {
+                    let text = match (ops.pair)(peer.address, true, HWND(window as *mut _)) {
+                        PairOutcome::Unpaired => "등록을 해제했습니다",
+                        _ => "기기를 제거하지 못했습니다.",
+                    };
+                    let _ = tx.send((otb_i18n::t(text), true));
+                    wake_window(window);
+                });
+                self.peer_action = Some(rx);
+            }
+            _ => {}
         }
     }
 

@@ -217,6 +217,12 @@ pub trait PanelContent {
     }
     /// A right click on a button (`Context`).
     fn context(&mut self, _id: i32) {}
+    /// A menu to show now (its items and the screen point), asked after a press or a right click.
+    fn take_menu(&mut self) -> Option<(Vec<otb_widgets::glass_menu::GlassMenuItem>, POINT)> {
+        None
+    }
+    /// The menu's choice (0 when it was put away).
+    fn menu_chosen(&mut self, _id: i32) {}
     /// After a press: true when the panel should close (an app or a page opened elsewhere).
     fn wants_close(&mut self) -> bool {
         false
@@ -277,6 +283,8 @@ pub struct Panel<C: PanelContent> {
     /// When the driver is asked to give back what the release freed (a moment after, once the compositor has let
     /// the surfaces go).
     trim_at: Option<Instant>,
+    /// The content's menus (`glass_menu::Run`), made at the first one and let go with the surfaces.
+    menu: Option<otb_widgets::glass_menu_host::GlassMenuHost>,
     geom_cache: GeometryCache,
     paint_cache: PaintCache,
     glyphs: GlyphPathCache,
@@ -361,6 +369,7 @@ impl<C: PanelContent> Panel<C> {
             direct: false,
             hidden_at: None,
             trim_at: None,
+            menu: None,
             geom_cache: GeometryCache::new(32),
             paint_cache: PaintCache::new(16, 8),
             glyphs: GlyphPathCache::new(16),
@@ -438,6 +447,7 @@ impl<C: PanelContent> Panel<C> {
             return;
         }
         self.hidden_at = None;
+        self.menu = None;
         self.surface.release_visuals();
         self.content.released();
         self.geom_cache.clear();
@@ -595,7 +605,7 @@ impl<C: PanelContent> Panel<C> {
         String::from_utf16_lossy(&buf[..n.max(0) as usize])
     }
 
-    fn window_rect(&self) -> RECT {
+    pub fn window_rect(&self) -> RECT {
         let mut r = RECT::default();
         // SAFETY: reads the panel window's rectangle.
         let _ = unsafe { GetWindowRect(self.surface.hwnd(), &mut r) };
@@ -878,6 +888,15 @@ impl<C: PanelContent> Panel<C> {
         }
         if std::mem::take(&mut self.dirty) && self.surface.visible() {
             let _ = self.paint(comp, device);
+        }
+        if let Some((items, at)) = self.content.take_menu() {
+            // After the panel is drawn: blocks in the menu's own loop until a choice or a press elsewhere, the panel open
+            // under it.
+            let look = self.look;
+            let host = self.menu.get_or_insert_with(|| otb_widgets::glass_menu_host::GlassMenuHost::new(device, look));
+            let chosen = host.run(comp, device, items, at);
+            self.content.menu_chosen(chosen);
+            self.dirty = true;
         }
         if !self.presses.is_empty() && self.last_frame.is_none() && self.presses.values().any(ButtonPress::moving) {
             self.last_frame = Some(now);

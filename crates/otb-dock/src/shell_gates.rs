@@ -172,13 +172,15 @@ pub struct WindowGate {
     lease: PathBuf,
     held: Vec<WindowLeaseEntry>,
     hooks: Vec<HWINEVENTHOOK>,
+    /// The processes the hooks watch.
+    watched: Vec<u32>,
     active: bool,
 }
 
 impl WindowGate {
     /// Starts holding (`active` says whether this app shows its own popups now); `lease` is the guard's file.
     pub fn new(kind: GateKind, lease: PathBuf, active: bool) -> Self {
-        let mut gate = Self { kind, lease, held: Vec::new(), hooks: Vec::new(), active };
+        let mut gate = Self { kind, lease, held: Vec::new(), hooks: Vec::new(), watched: Vec::new(), active };
         gate.rehook();
         gate.refresh();
         gate
@@ -197,7 +199,8 @@ impl WindowGate {
             GateKind::Osd => (&[(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW)], &["explorer.exe"]),
             GateKind::Toast => (&[(EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE), (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE)], &["shellexperiencehost.exe", "shellhost.exe"]),
         };
-        for pid in processes_named(programs) {
+        self.watched = processes_named(programs);
+        for &pid in &self.watched {
             for &(from, to) in ranges {
                 // SAFETY: an out-of-context hook on one process, delivered on this thread's messages; unhooked here or on drop.
                 let hook = unsafe { SetWinEventHook(from, to, None, Some(noticed), pid, 0, flags) };
@@ -207,6 +210,16 @@ impl WindowGate {
             }
         }
         tracing::debug!(kind = ?self.kind, hooks = self.hooks.len(), "gate watching");
+    }
+
+    /// Finds the watched processes again when none was running or one has gone (the popup host starts on demand and
+    /// can be made again): asked when a notification arrives, not on a timer.
+    pub fn ensure_watching(&mut self) {
+        let gone = self.watched.is_empty() || self.watched.iter().any(|&pid| query_process_info(pid).is_none());
+        if gone {
+            self.rehook();
+            self.refresh();
+        }
     }
 
     /// Masks what exists now, or (no longer active) gives everything back.
@@ -420,7 +433,7 @@ mod tests {
         let entry = |kind, hwnd| WindowLeaseEntry { kind, hwnd, pid: 1, start_time_100ns: 1, ex_style: 0, style: None, color_ref: 0, layered_flags: 0, alpha: 255, dwm_border: None, dwm_corner: None };
         let registry = GuardLeaseRegistry { owner_pid: 1, owner_start_time_100ns: 1, saved_taskbar_state: None, windows: vec![entry(LeaseKind::Taskbar, 10)], appbars: Vec::new() };
         LeaseStore::new(&lease).save_atomic(&registry).expect("lease");
-        let mut gate = WindowGate { kind: GateKind::Toast, lease: lease.clone(), held: vec![entry(LeaseKind::Toast, 20)], hooks: Vec::new(), active: true };
+        let mut gate = WindowGate { kind: GateKind::Toast, lease: lease.clone(), held: vec![entry(LeaseKind::Toast, 20)], hooks: Vec::new(), watched: Vec::new(), active: true };
         assert!(gate.save());
         let read = LeaseStore::new(&lease).load().expect("read").expect("some");
         assert_eq!(read.windows.iter().map(|w| (w.kind, w.hwnd)).collect::<Vec<_>>(), [(LeaseKind::Taskbar, 10), (LeaseKind::Toast, 20)]);

@@ -166,7 +166,8 @@ pub fn draw_svg_glyph(
     size: f32,
 ) -> WinResult<bool> {
     let Some(svg) = lookup_svg_glyph(kind) else {
-        return Ok(false);
+        // The panels' named glyphs (power, restart, lock, battery...) for those the menu has no path of its own.
+        return otb_theme::draw_named_glyph(dc, cache, kind, ink, center, size, None);
     };
     let path = cache.get_or_build_for(dc.factory, dc.generation, svg)?;
     let geometry: ID2D1Geometry = path.cast()?;

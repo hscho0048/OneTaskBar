@@ -687,6 +687,8 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
         {
             if let Some(gate) = &mut toast_gate {
                 gate.set_active(latest.access == otb_winrt::notification_feed::NotificationAccess::Allowed);
+                // The popup host may have started (or been made again) since: found when a notification comes.
+                gate.ensure_watching();
             }
             let mut samsung: Vec<otb_launcher::buds_popup::BudsInfo> = Vec::new();
             let shown = popups.observe(&mut comp, &device, dock_side(&settings), &latest, |item| {

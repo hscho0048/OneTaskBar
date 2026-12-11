@@ -72,8 +72,6 @@ pub enum QuickRequest {
     Notices,
     /// The home key: One TaskBar's settings.
     Settings,
-    /// The power key: shut down, restart, sleep, lock.
-    Power,
     /// A toggle changed this `settings.json` key; the owner applies it.
     Preference(String),
     /// A quick settings page takes the panel's place (the player's output key, the Wi-Fi tile's shortcut).
@@ -179,6 +177,8 @@ pub struct Quick {
     dragging: Option<usize>,
     group: Rect,
     requests: Vec<QuickRequest>,
+    /// The power key's menu, to show (`PowerMenu`).
+    menu: Option<windows::Win32::Foundation::POINT>,
     close: bool,
     /// "배치 편집": editing the board, its group's contents, the list of hidden items; the drag under way.
     editing: bool,
@@ -233,6 +233,7 @@ impl Quick {
             dragging: None,
             group: Rect::from_ltrb(0.0, 0.0, 0.0, 0.0),
             requests: Vec::new(),
+            menu: None,
             close: false,
             editing: false,
             contents: false,
@@ -265,6 +266,11 @@ impl Quick {
     }
 
     /// Previews: a sample track in place of the system's session until the panel goes.
+    /// Previews: the power key's menu at `at` (nothing is chosen).
+    pub fn probe_power_menu(&mut self, at: windows::Win32::Foundation::POINT) {
+        self.menu = Some(at);
+    }
+
     pub fn probe_media(&mut self) {
         self.media = crate::media_card::sample();
         self.probe_media = true;
@@ -766,7 +772,78 @@ impl Quick {
     }
 }
 
+/// `QuickWindow.BuildPowerMenu`'s choices.
+const MENU_LOCK: i32 = 1;
+const MENU_SLEEP: i32 = 2;
+const MENU_SHUT_DOWN: i32 = 3;
+const MENU_RESTART: i32 = 4;
+const MENU_POWER_PAGE: i32 = 5;
+
+/// Shuts down (or restarts) Windows with the shutdown privilege turned on for this process.
+fn exit_windows(restart: bool) {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, LUID};
+    use windows::Win32::Security::{AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, SE_SHUTDOWN_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY};
+    use windows::Win32::System::Shutdown::{EWX_POWEROFF, EWX_REBOOT, EWX_SHUTDOWN, ExitWindowsEx, SHTDN_REASON_FLAG_PLANNED};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    // SAFETY: this process's token, its shutdown privilege, then the documented exit request.
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token).is_ok() {
+            let mut luid = LUID::default();
+            if LookupPrivilegeValueW(None, SE_SHUTDOWN_NAME, &mut luid).is_ok() {
+                let privileges = TOKEN_PRIVILEGES { PrivilegeCount: 1, Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: SE_PRIVILEGE_ENABLED }] };
+                let _ = AdjustTokenPrivileges(token, false, Some(&privileges), 0, None, None);
+            }
+            let _ = CloseHandle(token);
+        }
+        let how = if restart { EWX_REBOOT } else { EWX_SHUTDOWN | EWX_POWEROFF };
+        if let Err(e) = ExitWindowsEx(how, SHTDN_REASON_FLAG_PLANNED) {
+            tracing::warn!(%e, restart, "Windows did not take the shutdown");
+        }
+    }
+}
+
 impl PanelContent for Quick {
+    /// The power menu: shut down, restart, sleep, lock, then the power page.
+    fn take_menu(&mut self) -> Option<(Vec<otb_widgets::glass_menu::GlassMenuItem>, windows::Win32::Foundation::POINT)> {
+        use otb_widgets::glass_menu::GlassMenuItem;
+        let at = self.menu.take()?;
+        let item = |id, text: &str, glyph| GlassMenuItem { glyph: Some(glyph), ..GlassMenuItem::action(id, otb_i18n::t(text)) };
+        let items = vec![
+            item(MENU_SHUT_DOWN, "전원 끄기", "power"),
+            item(MENU_RESTART, "다시 시작", "rotation"),
+            item(MENU_SLEEP, "절전", "moon"),
+            item(MENU_LOCK, "잠금", "lock"),
+            GlassMenuItem::separator(),
+            item(MENU_POWER_PAGE, "배터리 및 전원", "battery"),
+        ];
+        Some((items, at))
+    }
+
+    fn menu_chosen(&mut self, id: i32) {
+        match id {
+            0 => return,
+            MENU_POWER_PAGE => {
+                self.requests.push(QuickRequest::Page(crate::detail::Page::Power));
+                return;
+            }
+            _ => {}
+        }
+        self.close = true;
+        match id {
+            MENU_LOCK => {
+                // SAFETY: the documented lock request.
+                let _ = unsafe { windows::Win32::System::Shutdown::LockWorkStation() };
+            }
+            MENU_SLEEP => {
+                // SAFETY: the documented sleep request.
+                let _ = unsafe { windows::Win32::System::Power::SetSuspendState(false, false, false) };
+            }
+            MENU_SHUT_DOWN | MENU_RESTART => exit_windows(id == MENU_RESTART),
+            _ => {}
+        }
+    }
+
     fn bind(&mut self, window: HWND) {
         self.window = window.0 as isize;
     }
@@ -1003,7 +1080,12 @@ impl PanelContent for Quick {
             EDIT => self.set_editing(!self.editing),
             CLOCK => self.requests.push(QuickRequest::Calendar),
             NOTICES => self.requests.push(QuickRequest::Notices),
-            POWER => self.requests.push(QuickRequest::Power),
+            POWER => {
+                let mut at = windows::Win32::Foundation::POINT::default();
+                // SAFETY: plain cursor read.
+                let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut at) };
+                self.menu = Some(at);
+            }
             HOME => {
                 self.requests.push(QuickRequest::Settings);
                 self.close = true;
