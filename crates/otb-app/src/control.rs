@@ -41,6 +41,8 @@ pub const SETTINGS_MESSAGE: u32 = WM_APP + 94;
 pub const PANEL_MESSAGE: u32 = WM_APP + 95;
 /// A panel was asked for by name.
 pub const OPEN_PANEL: u32 = 128;
+/// Win+S, taken from Windows by the keyboard hook: this app's search.
+pub const OPEN_SEARCH: u32 = 256;
 /// The panels `--open-panel` knows (each toggles: named again, it closes). "widgets" is the widget gallery.
 pub const PANELS: [&str; 11] = ["widgets", "quick", "notices", "start", "apps", "overview", "calendar", "search", "fullscreen", "settings", "icon-editor"];
 
@@ -167,6 +169,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
         NOTICE if matches!(wparam.0, otb_shell::start_key_hook::CMD_SWITCH_CYCLE | otb_shell::start_key_hook::CMD_SWITCH_NAVIGATE | otb_shell::start_key_hook::CMD_SWITCH_FINISH) => {
             SWITCH.with(|s| s.borrow_mut().push((wparam.0, lparam.0)));
             note(TASK_VIEW);
+            return LRESULT(0);
+        }
+        NOTICE if wparam.0 == otb_shell::start_key_hook::CMD_SEARCH => {
+            note(OPEN_SEARCH);
             return LRESULT(0);
         }
         NOTICE if wparam.0 == otb_shell::start_key_hook::CMD_TASK_VIEW => {

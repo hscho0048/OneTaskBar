@@ -60,6 +60,29 @@ type MinRects = Rc<RefCell<Vec<(isize, RECT)>>>;
 /// `HSHELL_GETMINRECT`: the shell asks where a window minimises to (`lParam` a `SHELLHOOKINFO`).
 const HSHELL_GETMINRECT: usize = 4;
 
+/// The icon square inside a slot of the apps pill (`paint.rs`: 30 DIPs, its middle 20 DIPs into the pill's
+/// thickness and at the slot's middle along the row), in the same pixels as `slot`.
+pub(crate) fn icon_square(slot: RECT, scale: f32, vertical: bool) -> RECT {
+    let half = (15.0 * scale).round() as i32;
+    let into = (20.0 * scale).round() as i32;
+    let (cx, cy) = if vertical { (slot.left + into, (slot.top + slot.bottom) / 2) } else { ((slot.left + slot.right) / 2, slot.top + into) };
+    RECT { left: cx - half, top: cy - half, right: cx + half, bottom: cy + half }
+}
+
+/// `rect` (physical pixels, as this per-monitor aware process sees the screen) in `window`'s own coordinates: the
+/// shell reads the answer in the minimising window's DPI context, so for a DPI-unaware window at 200 % a physical
+/// rectangle would land twice as far.
+fn for_window(window: HWND, rect: RECT) -> RECT {
+    use windows::Win32::UI::HiDpi::PhysicalToLogicalPointForPerMonitorDPI;
+    let (mut a, mut b) = (POINT { x: rect.left, y: rect.top }, POINT { x: rect.right, y: rect.bottom });
+    // SAFETY: converts two local points for a window handle (a stale one makes the call fail; then they stay).
+    unsafe {
+        let _ = PhysicalToLogicalPointForPerMonitorDPI(Some(window), &mut a);
+        let _ = PhysicalToLogicalPointForPerMonitorDPI(Some(window), &mut b);
+    }
+    RECT { left: a.x, top: a.y, right: b.x, bottom: b.y }
+}
+
 /// Answers `HSHELL_GETMINRECT` with the window's dock icon; false (left to the taskbar) when the window is not on the
 /// dock or the record cannot be written here.
 fn answer_min_rect(info: isize, rects: &MinRects) -> bool {
@@ -81,7 +104,7 @@ fn answer_min_rect(info: isize, rects: &MinRects) -> bool {
         let record = &mut *(info as *mut SHELLHOOKINFO);
         match rects.borrow().iter().find(|(w, _)| *w == record.hwnd.0 as isize) {
             Some((_, rect)) => {
-                record.rc = *rect;
+                record.rc = for_window(record.hwnd, *rect);
                 true
             }
             None => false,
@@ -797,9 +820,10 @@ impl Dock {
     fn refresh_min_rects(&self) {
         let mut table = Vec::new();
         let more = self.more_key();
+        let scale = self.surfaces.surface(Piece::Apps).scale();
         for (i, item) in self.items.iter().enumerate() {
             let target = if i < self.layout.visible { self.column(self.layout.item_x(i)) } else { more };
-            let Some(mut rect) = target else { continue };
+            let Some(mut rect) = target.map(|slot| icon_square(slot, scale, self.layout.vertical)) else { continue };
             if self.away {
                 let m = self.metrics.monitor;
                 match self.metrics.edge {
@@ -1399,7 +1423,7 @@ impl Dock {
                     click_item(item, &mut self.launching);
                 }
             }
-            DockAction::Click(ItemHit::Search) => system_chord(u32::from(b'S')),
+            // The search key goes to the owner: this app's search, or Windows' with `NativeSearch`.
             // The key toggles the panel at once (next frame, where the composition is at hand).
             DockAction::Click(ItemHit::More) => self.more_at = Some(Instant::now()),
             // Resting on the key opens the panel after 220 ms and keeps an open one; leaving lets it close.
@@ -1437,6 +1461,18 @@ impl Drop for Dock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The minimise target is the icon itself: 30 DIPs about the slot middle, 20 DIPs into the pill (as painted).
+    #[test]
+    fn the_target_is_the_icon_square_at_its_centre() {
+        // 200 %: a 56 px slot (28 DIPs) of the 88 px pill from y 1808.
+        let slot = RECT { left: 600, top: 1808, right: 656, bottom: 1896 };
+        let icon = icon_square(slot, 2.0, false);
+        assert_eq!(((icon.left + icon.right) / 2, (icon.top + icon.bottom) / 2), (628, 1848));
+        assert_eq!((icon.right - icon.left, icon.bottom - icon.top), (60, 60));
+        let side = icon_square(RECT { left: 24, top: 300, right: 112, bottom: 356 }, 2.0, true);
+        assert_eq!(((side.left + side.right) / 2, (side.top + side.bottom) / 2), (64, 328));
+    }
 
     /// `HSHELL_GETMINRECT`: a window on the dock gets its icon, others and a bad record are left to the taskbar.
     #[test]

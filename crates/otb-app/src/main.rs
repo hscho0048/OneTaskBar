@@ -390,7 +390,8 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                 // Notice input switches only; Windows keeps Win, search, the switcher and task view.
                 otb_shell::start_key_hook::with_state(|s| {
                     s.take_start = false;
-                    s.take_search = false;
+                    // Win+S opens this app's search in replace mode, unless the settings keep Windows' (NativeSearch).
+                    s.take_search = replace.is_some() && !settings.native_search;
                     // Alt+Tab shows the strip in replace mode, unless the settings keep Windows' own (NativeAltTab).
                     s.switcher_enabled = replace.is_some() && !settings.native_alt_tab;
                     // Win+Tab opens the overview in replace mode, unless the settings keep Windows' task view.
@@ -841,6 +842,9 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut at) };
             host.request_gallery(at);
         }
+        if events & control::OPEN_SEARCH != 0 {
+            intents_early.push(PanelIntent::Search(String::new()));
+        }
         if events & control::TASK_VIEW != 0 {
             for (command, value) in control::take_switch() {
                 use otb_shell::start_key_hook::{CMD_SWITCH_CYCLE, CMD_SWITCH_FINISH};
@@ -1137,6 +1141,9 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                 // task view, as C++.
                 DockAction::Click(otb_dock::layout::ItemHit::Desktops) if replacing && !settings.native_task_view => intents.push(PanelIntent::Overview),
                 DockAction::Click(otb_dock::layout::ItemHit::Desktops) => otb_shell::start_key_hook::system_chord(otb_shell::start_key::VK_TAB),
+                // The search key: this app's search panel, or Windows' search with NativeSearch.
+                DockAction::Click(otb_dock::layout::ItemHit::Search) if settings.native_search => otb_shell::start_key_hook::system_chord(u32::from(b'S')),
+                DockAction::Click(otb_dock::layout::ItemHit::Search) => intents.push(PanelIntent::Search(String::new())),
                 DockAction::StatusClick(otb_dock::layout::StatusHit::Quick) => intents.push(PanelIntent::Quick),
                 // The clock: the notification centre (`ToggleNotifications`). As in C++ (`main.cpp`): the dock's clock opens
                 // the notification centre, the top bar's clock the calendar (`top->openCalendar`).

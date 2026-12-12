@@ -160,6 +160,8 @@ pub struct DockSettings {
     pub native_task_view: bool,
     /// Windows' Alt+Tab instead of the strip.
     pub native_alt_tab: bool,
+    /// Windows' search for the search key and Win+S instead of this app's search (`NativeSearch`).
+    pub native_search: bool,
     /// New notifications pop up (`NotificationPopups`).
     pub notification_popups: bool,
     /// Galaxy Buds connecting pops up its card (`BudsConnectionPopups`).
@@ -276,6 +278,7 @@ impl DockSettings {
             system_start: flag("NativeStartButton", false),
             native_task_view: flag("NativeTaskView", false),
             native_alt_tab: flag("NativeAltTab", false),
+            native_search: flag("NativeSearch", false),
             notification_popups: flag("NotificationPopups", true),
             buds_popups: flag("BudsConnectionPopups", true),
             group_by_start_menu: flag("GroupAppsByStartMenu", false),
