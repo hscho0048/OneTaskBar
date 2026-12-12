@@ -286,7 +286,8 @@ impl MediaFlight {
     /// When it wants to be woken (the 250 ms pulse that follows the held window while it is in front, or at once to
     /// look at the window in front after a landing).
     pub fn next_wake(&self) -> Option<Duration> {
-        if self.reobserve {
+        // Events the hooks queued after this turn's look (a callback can run inside any later message pump).
+        if self.reobserve || EVENTS.with(|q| !q.borrow().is_empty()) {
             return Some(Duration::ZERO);
         }
         self.pulse.map(|at| at.saturating_duration_since(Instant::now()))
@@ -305,22 +306,16 @@ impl MediaFlight {
                 Event::Foreground(w) => self.observe(comp, hooks, HWND(w as *mut _)),
                 Event::Minimizing(w) => {
                     let window = HWND(w as *mut _);
+                    tracing::info!(target: "flight", "minimise seen");
+                    if self.flying {
+                        tracing::info!(target: "flight", "minimise not flown: a flight is under way");
+                        continue;
+                    }
                     if self.held != Some(window) || self.armed != Some(window) || !hooks.enabled() {
                         tracing::info!(target: "flight", held = self.held == Some(window), armed = self.armed == Some(window), "minimise not flown");
                         continue;
                     }
-                    // Where it was as it went (it may have moved since it came to the front).
-                    // SAFETY: a plain window query.
-                    if unsafe { IsIconic(window) }.as_bool() {
-                        self.measure_placed();
-                    } else {
-                        self.measure();
-                    }
-                    // SAFETY: a plain monitor query.
-                    let monitor = unsafe { MonitorFromRect(&self.seen.bounds, MONITOR_DEFAULTTONEAREST) };
-                    if let Some((capsule, recipient)) = hooks.target_for(window, monitor) {
-                        self.begin(comp, false, capsule, recipient);
-                    }
+                    self.fold(comp, hooks, window);
                 }
             }
         }
@@ -362,6 +357,21 @@ impl MediaFlight {
         if self.flying {
             return;
         }
+        // The held window went minimised without its minimise event reaching here (seen with the title bar's button):
+        // Windows' animation was off for it, so nothing has shown; it folds now, as the next window comes forward.
+        if let Some(held) = self.held
+            && held != window
+            && self.armed == Some(held)
+            && hooks.enabled()
+            // SAFETY: a plain window query.
+            && unsafe { IsIconic(held) }.as_bool()
+        {
+            tracing::info!(target: "flight", "minimise caught as the next window came forward");
+            if self.fold(comp, hooks, held) {
+                // The window now in front is looked at once this flight lands.
+                return;
+            }
+        }
         if !hooks.enabled() {
             self.let_go();
             return;
@@ -386,6 +396,26 @@ impl MediaFlight {
         }
         if self.hold(comp, window) {
             self.pulse = hooks.tracks(window).then(|| Instant::now() + Duration::from_millis(250));
+        }
+    }
+
+    /// The held `window` minimises: measured where it was, then folded into its target. False when it did not start.
+    fn fold(&mut self, comp: &WinComp, hooks: &dyn FlightHooks, window: HWND) -> bool {
+        // Where it was as it went (it may have moved since it came to the front).
+        // SAFETY: a plain window query.
+        if unsafe { IsIconic(window) }.as_bool() {
+            self.measure_placed();
+        } else {
+            self.measure();
+        }
+        // SAFETY: a plain monitor query.
+        let monitor = unsafe { MonitorFromRect(&self.seen.bounds, MONITOR_DEFAULTTONEAREST) };
+        match hooks.target_for(window, monitor) {
+            Some((capsule, recipient)) => self.begin(comp, false, capsule, recipient),
+            None => {
+                tracing::info!(target: "flight", "minimise not flown: no target for this window");
+                false
+            }
         }
     }
 
@@ -499,6 +529,7 @@ impl MediaFlight {
         }
         self.disarm();
         if transitions_were_off(window) == Some(true) {
+            tracing::info!(target: "flight", "not armed: the window keeps its own animation off");
             return false;
         }
         let mut pid = 0;
@@ -523,6 +554,7 @@ impl MediaFlight {
             return false;
         }
         if !transitions_off(window, true) {
+            tracing::info!(target: "flight", "not armed: Windows' animation could not be switched off");
             self.save_lease(None);
             return false;
         }
@@ -631,6 +663,7 @@ impl MediaFlight {
             let _ = plane.place(comp, host.left, host.top, host.right - host.left, host.bottom - host.top);
         }
         if !restoring && !self.capture(comp) {
+            tracing::info!(target: "flight", "start refused: the window's picture was not read");
             self.hide();
             return false;
         }
