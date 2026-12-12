@@ -5,6 +5,7 @@ pub mod power_mode;
 pub mod app_catalog;
 pub mod audio;
 pub mod brightness;
+pub mod ddc;
 pub mod buds_watcher;
 pub mod dnd;
 pub mod pinned_tray;

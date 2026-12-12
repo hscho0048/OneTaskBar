@@ -1,4 +1,5 @@
-//! Singleton WMI display brightness watcher & controller (`native/src/system/Brightness.cpp`).
+//! Singleton WMI display brightness watcher & controller (`native/src/system/Brightness.cpp`), with external monitors
+//! over DDC/CI as the setting asks (`crate::ddc`).
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -36,7 +37,14 @@ pub trait BrightnessBackend: Send + 'static {
     fn set_level(&mut self, level: u8);
 }
 
-pub struct WmiBrightnessBackend;
+/// The built-in panel through WMI and, as `MonitorBrightnessMode` asks, the external monitors through DDC/CI.
+#[derive(Default)]
+pub struct WmiBrightnessBackend {
+    /// The built-in panel answered at the last read.
+    built_in: bool,
+    /// The external level last read or set (DDC/CI is slow: read once, then followed).
+    external: Option<u8>,
+}
 
 impl WmiBrightnessBackend {
     fn connect() -> Option<IWbemServices> {
@@ -123,10 +131,29 @@ impl WmiBrightnessBackend {
 
 impl BrightnessBackend for WmiBrightnessBackend {
     fn read_state(&mut self) -> BrightnessState {
-        Self::read_current_readonly()
+        let panel = Self::read_current_readonly();
+        self.built_in = panel.available;
+        if panel.available || !crate::ddc::applies(crate::ddc::mode(), false) {
+            return panel;
+        }
+        if self.external.is_none() {
+            self.external = crate::ddc::read();
+        }
+        self.external.map_or_else(BrightnessState::default, |level| BrightnessState { available: true, level })
     }
 
     fn set_level(&mut self, level: u8) {
+        if crate::ddc::applies(crate::ddc::mode(), self.built_in) && crate::ddc::set(level) {
+            self.external = Some(level.min(100));
+        }
+        if self.built_in {
+            Self::set_panel(level);
+        }
+    }
+}
+
+impl WmiBrightnessBackend {
+    fn set_panel(level: u8) {
         let _ = COINIT_MULTITHREADED;
         let Some(services) = Self::connect() else {
             return;
@@ -261,7 +288,7 @@ pub struct BrightnessService<B: BrightnessBackend = WmiBrightnessBackend> {
 
 impl BrightnessService<WmiBrightnessBackend> {
     pub fn new_wmi() -> Self {
-        Self::with_backend(true, || WmiBrightnessBackend)
+        Self::with_backend(true, WmiBrightnessBackend::default)
     }
 }
 
