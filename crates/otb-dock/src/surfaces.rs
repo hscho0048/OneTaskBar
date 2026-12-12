@@ -25,6 +25,9 @@ pub struct DockMetrics {
     pub replace: bool,
     pub edge: Edge,
     pub spacing: f32,
+    /// The dock hides itself: it floats over the windows at its gap, never pushed out of the work area (it keeps no
+    /// band then, `band::own_band`).
+    pub auto_hide: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,7 +104,7 @@ impl DockSurfaces {
             // the bar's box so the in-use area is the bar).
             let height = size(crate::layout::DEX_BAR);
             let mut top = metrics.monitor.bottom - height;
-            if metrics.replace {
+            if metrics.replace && !metrics.auto_hide {
                 top = clear_of(top, height, metrics.work.bottom, metrics.monitor.bottom, true);
             }
             let bar = rect(metrics.monitor.left, top, metrics.monitor.right - metrics.monitor.left, height);
@@ -113,10 +116,10 @@ impl DockSurfaces {
             let gap = (12.0 * scale) as i32;
             let x = if metrics.edge == Edge::Left {
                 let x = metrics.monitor.left + gap;
-                if metrics.replace { clear_of(x, cross, metrics.work.left, metrics.monitor.left, false) } else { x.max(metrics.work.left + gap) }
+                if metrics.auto_hide && metrics.replace { x } else if metrics.replace { clear_of(x, cross, metrics.work.left, metrics.monitor.left, false) } else { x.max(metrics.work.left + gap) }
             } else {
                 let x = metrics.monitor.right - gap - cross;
-                if metrics.replace { clear_of(x, cross, metrics.work.right, metrics.monitor.right, true) } else { x.min(metrics.work.right - gap - cross) }
+                if metrics.auto_hide && metrics.replace { x } else if metrics.replace { clear_of(x, cross, metrics.work.right, metrics.monitor.right, true) } else { x.min(metrics.work.right - gap - cross) }
             };
             // Along the height from the work area's top unless replacing: a shown taskbar stays clear (C++ uses the
             // monitor; plan §9.1).
@@ -132,6 +135,8 @@ impl DockSurfaces {
         let height = (HEIGHT * scale + 0.5) as i32;
         let gap = (metrics.spacing * scale) as i32;
         let top = match (metrics.edge == Edge::Top, metrics.replace) {
+            (true, true) if metrics.auto_hide => metrics.monitor.top + gap,
+            (false, true) if metrics.auto_hide => metrics.monitor.bottom - gap - height,
             (true, true) => clear_of(metrics.monitor.top + gap, height, metrics.work.top, metrics.monitor.top, false),
             (true, false) => metrics.work.top + gap,
             (false, true) => clear_of(metrics.monitor.bottom - gap - height, height, metrics.work.bottom, metrics.monitor.bottom, true),
@@ -624,7 +629,7 @@ mod tests {
         let layout = DockLayout::compute(&inputs, |_, _| 0.0);
         let monitor = RECT { left: 100, top: 0, right: 1540, bottom: 960 };
         let work = RECT { left: 100, top: 0, right: 1540, bottom: 920 };
-        let m = DockMetrics { monitor, work, replace: false, edge: Edge::Bottom, spacing: 12.0 };
+        let m = DockMetrics { monitor, work, replace: false, edge: Edge::Bottom, spacing: 12.0, auto_hide: false };
         let boxes = DockSurfaces::boxes(&layout, &m, 1.0);
         let apps = boxes[1].1;
         assert_eq!((apps.bottom, apps.bottom - apps.top), (920 - 12, 44));
@@ -682,7 +687,7 @@ mod tests {
         let layout = DockLayout::compute(&inputs, |_, _| 0.0);
         let monitor = RECT { left: 0, top: 0, right: 1440, bottom: 960 };
         let taskbar = RECT { bottom: 912, ..monitor };
-        let m = DockMetrics { monitor, work: taskbar, replace: true, edge: Edge::Bottom, spacing: 12.0 };
+        let m = DockMetrics { monitor, work: taskbar, replace: true, edge: Edge::Bottom, spacing: 12.0, auto_hide: false };
         let outside = |boxes: [(Piece, RECT); 3], work: RECT| boxes.iter().all(|(_, b)| b.top >= work.bottom || b.bottom <= work.top || b.left >= work.right || b.right <= work.left);
         let before = DockSurfaces::boxes(&layout, &m, 1.0);
         assert!(outside(before, taskbar), "{before:?}");
@@ -706,5 +711,10 @@ mod tests {
         if dex.dex_left.is_some() {
             assert!(outside(DockSurfaces::boxes(&dex, &m, 1.0), taskbar));
         }
+        // Hiding itself (Windows' auto-hide on: the work area is the whole screen, no band) it keeps its 12 DIP gap.
+        let floating = DockSurfaces::boxes(&layout, &DockMetrics { work: monitor, auto_hide: true, ..m }, 1.0);
+        assert_eq!((floating[1].1.top, floating[1].1.bottom), (904, 948));
+        let floating2 = DockSurfaces::boxes(&layout, &DockMetrics { work: monitor, auto_hide: true, ..m }, 2.0);
+        assert_eq!(floating2[1].1.bottom, 960 - 24);
     }
 }
