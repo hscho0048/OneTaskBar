@@ -204,6 +204,9 @@ pub enum Action {
     OpenApp(String),
     /// "위젯 추가": the gallery, opened where the menu was.
     Gallery(POINT),
+    /// "다른 앱 고르기" for the widget with this id: the owner opens the app picker and answers with
+    /// [`WidgetHost::set_open_app`].
+    PickApp(String),
 }
 
 /// What plays, as the owner reads it.

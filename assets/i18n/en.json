@@ -1424,5 +1424,6 @@
   "먼저 '업데이트 확인'으로 설치할 수 있는 새 버전을 찾아 주세요": "First use 'Check for updates' to find a new version to install",
   "업데이트를 받는 중…": "Downloading the update…",
   "업데이트를 받았습니다. '업데이트 설치'를 한 번 더 누르면 One TaskBar가 닫히고 설치됩니다": "The update is downloaded. Press 'Install update' again to close One TaskBar and install it",
-  "업데이트를 받지 못했거나 파일이 맞지 않습니다": "The update could not be downloaded or the file did not match"
+  "업데이트를 받지 못했거나 파일이 맞지 않습니다": "The update could not be downloaded or the file did not match",
+  "찾는 앱이 없습니다": "No matching apps"
 }

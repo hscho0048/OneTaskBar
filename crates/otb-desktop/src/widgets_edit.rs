@@ -26,6 +26,7 @@ const OPEN_DEFAULT: i32 = 200;
 const OPEN_FILE: i32 = 202;
 const OPEN_NONE: i32 = 203;
 const OPEN_KEEP: i32 = 204;
+const OPEN_APP: i32 = 205;
 const COLOUR_AUTO: i32 = 300;
 
 fn span_label(span: &str) -> String {
@@ -198,6 +199,11 @@ impl DesktopWidgets {
         });
     }
 
+    /// The app picker's answer for widget `id` (`DesktopWidgets::ChooseApp`): a click opens that app.
+    pub fn set_open_app(&mut self, id: &str, app_id: &str) {
+        self.set_field(id, "Open", &format!("app:{app_id}"));
+    }
+
     /// The settings page's "위젯 추가 및 배치 편집": the gallery, opened at `at` (handled with the widgets' actions).
     pub fn request_gallery(&mut self, at: POINT) {
         self.actions.push(crate::widgets::Action::Gallery(at));
@@ -288,7 +294,7 @@ impl DesktopWidgets {
             if !open.is_empty() && open != "none" {
                 item.children.push(GlassMenuItem { glyph: Some("next"), ..GlassMenuItem::action(OPEN_KEEP, name(open)) });
             }
-            // ponytail: "다른 앱 고르기" waits for the app picker; a file or nothing can be chosen now.
+            item.children.push(GlassMenuItem::action(OPEN_APP, otb_i18n::t("다른 앱 고르기")));
             item.children.push(GlassMenuItem::action(OPEN_FILE, otb_i18n::t("파일 고르기")));
             item.children.push(GlassMenuItem { glyph: mark(open == "none"), ..GlassMenuItem::action(OPEN_NONE, otb_i18n::t("열지 않음")) });
             menu.push(item);
@@ -340,6 +346,7 @@ impl DesktopWidgets {
                 }
             }
             OPEN_NONE => self.set_field(&id, "Open", "none"),
+            OPEN_APP => self.actions.push(crate::widgets::Action::PickApp(id.clone())),
             c if c >= COLOUR_AUTO => {
                 let name = crate::catalog::COLOURS.get((c - COLOUR_AUTO - 1).max(0) as usize).filter(|_| c > COLOUR_AUTO).map_or("", |k| k.name);
                 self.set_field(&id, "Color", name);

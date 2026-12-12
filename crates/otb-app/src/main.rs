@@ -590,6 +590,9 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     let (mut widget_media, mut widget_wifi) = widget_feeds(&widgets);
     // The widget gallery (`WidgetGallery`), from a widget's "위젯 추가": made on first use, released after it hides.
     let mut gallery: Option<otb_launcher::Panel<otb_launcher::gallery::Gallery>> = None;
+    // "다른 앱 고르기" and the widget it answers for.
+    let mut app_picker: Option<otb_launcher::Panel<otb_launcher::app_picker::AppPicker>> = None;
+    let mut picking_for: Option<String> = None;
     // The full-screen media sheet (`FullscreenMedia`): made on first use, everything large let go as it hides.
     let mut fullscreen: Option<otb_launcher::Panel<otb_launcher::fullscreen::Fullscreen>> = None;
     // The settings window (`SettingsWindow`): an ordinary window, made on first use; what its pages ask is queued here.
@@ -1096,6 +1099,22 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                     otb_desktop::widgets::Action::OpenApp(app) => {
                         otb_desktop::catalog::launch(&format!("app:{app}"));
                     }
+                    otb_desktop::widgets::Action::PickApp(id) => {
+                        if app_picker.is_none() {
+                            app_picker = otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} 앱 고르기", 28.0, otb_launcher::PanelStyle::Launcher, otb_launcher::app_picker::AppPicker::default())
+                                .inspect_err(|e| tracing::warn!(%e, "app picker"))
+                                .ok();
+                        }
+                        if let Some(panel) = &mut app_picker {
+                            picking_for = Some(id);
+                            panel.set_look(settings.theme_style(otb_theme::WindowsLook::read()), settings.animations && system_animations());
+                            if !panel.visible()
+                                && let Err(e) = panel.toggle(&mut comp, &device, dock_side(&settings))
+                            {
+                                tracing::warn!(%e, "app picker not shown");
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1350,6 +1369,16 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                     otb_launcher::fullscreen::FullscreenRequest::Sound => intents_early.push(PanelIntent::Page(otb_launcher::detail::Page::Sound)),
                     otb_launcher::fullscreen::FullscreenRequest::Search => intents_early.push(PanelIntent::Search(String::new())),
                 }
+            }
+        }
+        if let Some(panel) = &mut app_picker {
+            panel.frame(&mut comp, &device);
+            animating |= panel.animating();
+            if let Some(app) = panel.content.take_chosen()
+                && let (Some(id), Some(host)) = (picking_for.take(), &mut widgets)
+            {
+                host.set_open_app(&id, &app);
+                host.pump();
             }
         }
         if let Some(panel) = &mut gallery {
@@ -1710,7 +1739,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             pacer.wait_frame();
             continue;
         }
-        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(start_panel.as_ref().and_then(|p| p.next_wake())).chain(search_panel.as_ref().and_then(|p| p.next_wake())).chain(drawer.as_ref().and_then(|p| p.next_wake())).chain(detail.as_ref().and_then(|p| p.next_wake())).chain(overview.as_ref().and_then(|p| p.next_wake())).chain(gallery.as_ref().and_then(|p| p.next_wake())).chain(fullscreen.as_ref().and_then(|p| p.next_wake())).chain(settings_window.as_ref().and_then(|p| p.next_wake())).chain(icon_editor.as_ref().and_then(|p| p.next_wake())).chain(flight.as_ref().and_then(|f| f.next_wake())).chain(switcher.as_ref().and_then(|p| p.next_wake())).chain(banners.as_ref().and_then(|b| b.next_wake())).chain(buds_popup.as_ref().and_then(|p| p.next_wake())).chain(hud.as_ref().and_then(|h| h.next_wake())).chain(now_bar.as_ref().and_then(|b| b.next_wake())).chain(chips.as_ref().and_then(|c| c.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
+        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(start_panel.as_ref().and_then(|p| p.next_wake())).chain(search_panel.as_ref().and_then(|p| p.next_wake())).chain(drawer.as_ref().and_then(|p| p.next_wake())).chain(detail.as_ref().and_then(|p| p.next_wake())).chain(overview.as_ref().and_then(|p| p.next_wake())).chain(gallery.as_ref().and_then(|p| p.next_wake())).chain(app_picker.as_ref().and_then(|p| p.next_wake())).chain(fullscreen.as_ref().and_then(|p| p.next_wake())).chain(settings_window.as_ref().and_then(|p| p.next_wake())).chain(icon_editor.as_ref().and_then(|p| p.next_wake())).chain(flight.as_ref().and_then(|f| f.next_wake())).chain(switcher.as_ref().and_then(|p| p.next_wake())).chain(banners.as_ref().and_then(|b| b.next_wake())).chain(buds_popup.as_ref().and_then(|p| p.next_wake())).chain(hud.as_ref().and_then(|h| h.next_wake())).chain(now_bar.as_ref().and_then(|b| b.next_wake())).chain(chips.as_ref().and_then(|c| c.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
         let mut wait = next.map_or(INFINITE, |w| w.min(Duration::from_secs(3600)).as_millis() as u32);
         if tray_pending.is_some() {
             // Waiting for the revealed taskbar's rescan.
@@ -1746,6 +1775,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     drop(detail);
     drop(overview);
     drop(gallery);
+    drop(app_picker);
     drop(fullscreen);
     drop(settings_window);
     drop(icon_editor);

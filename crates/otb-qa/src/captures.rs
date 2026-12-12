@@ -62,6 +62,7 @@ pub fn run(args: &[String]) -> i32 {
         g.prepare(1, 0, None);
         g
     });
+    saved += shoot(&device, &folder, "app-picker", 28.0, |_| otb_launcher::app_picker::AppPicker::default());
     saved += shoot(&device, &folder, "settings", 28.0, |dark| {
         let mut s = otb_settings::window::Settings::new(otb_settings::window::SettingsServices { host: Box::new(Quiet), ask: std::rc::Rc::new(Quiet), classic: false });
         s.set_dark(dark);

@@ -6,7 +6,8 @@
 //! whole screen every 500 ms); nothing large is kept while it is hidden.
 //!
 //! ponytail: no Fluid rising sheet or beads; the board is edited from a tile's right-click menu (sizes, earlier,
-//! later, remove, add) rather than C++'s long-press edit strip; a corner without an app waits for the app picker.
+//! later, remove, add) rather than C++'s long-press edit strip. A corner without an app, or a right click on one, opens
+//! the app list over the sheet (`FullscreenCorners::Pick`).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -44,6 +45,12 @@ const PILL_PLAY: i32 = 4;
 const PILL_NEXT: i32 = 5;
 const CORNER_LEFT: i32 = 6;
 const CORNER_RIGHT: i32 = 7;
+/// The corner's app list: the sheet under it, the sheet itself, its close key, "바로가기 비우기", its rows.
+const PICK_BACKDROP: i32 = 8;
+const PICK_SHEET: i32 = 9;
+const PICK_CLOSE: i32 = 10;
+const PICK_CLEAR: i32 = 11;
+const PICK_ROWS: i32 = 5000;
 const MEDIA_IDS: MediaIds = MediaIds { output: 20, shuffle: 21, previous: 22, play: 23, next: 24, seek: 25 };
 /// The board's entries.
 const ENTRY: i32 = 1000;
@@ -118,6 +125,9 @@ pub struct Fullscreen {
     saved: otb_desktop::fullscreen_board::Saved,
     entries: Vec<Entry>,
     corners: [String; 2],
+    /// The corner whose app is being picked.
+    picking: Option<usize>,
+    apps: crate::app_picker::AppList,
     icons: otb_dock::paint::DockIcons,
     pointer: Point,
     menu: Option<(Vec<GlassMenuItem>, POINT, usize)>,
@@ -147,6 +157,8 @@ impl Fullscreen {
             saved: otb_desktop::fullscreen_board::saved(&serde_json::Value::Null),
             entries: Vec::new(),
             corners: Default::default(),
+            picking: None,
+            apps: crate::app_picker::AppList::default(),
             icons: otb_dock::paint::DockIcons::with_capacity(8),
             pointer: Point::new(0.0, 0.0),
             menu: None,
@@ -343,6 +355,48 @@ impl Fullscreen {
         Ok(())
     }
 
+    fn pick(&mut self, corner: usize) {
+        self.picking = Some(corner);
+        self.apps.open();
+    }
+
+    fn stop_picking(&mut self) {
+        if self.picking.take().is_some() {
+            self.apps.close();
+        }
+    }
+
+    /// Saves `key` (empty: none) for the corner being picked (`FullscreenCorners::Choose`).
+    fn choose(&mut self, key: String) {
+        let Some(corner) = self.picking else { return };
+        let name = if corner == 0 { "FullscreenAppLeft" } else { "FullscreenAppRight" };
+        let saved = otb_storage::DataStore::from_env().edit_settings_map(|m| {
+            m.insert(name.into(), serde_json::Value::String(key.clone()));
+        });
+        if saved.is_ok() {
+            self.corners[corner] = key;
+        }
+        self.stop_picking();
+    }
+
+    /// The list over the sheet: 380 × 520 at most, in the middle.
+    fn draw_picker(&mut self, p: &mut Painter<'_, '_>, width: f32, height: f32) -> WinResult<()> {
+        let Some(corner) = self.picking else { return Ok(()) };
+        p.spot(PICK_BACKDROP, Rect::from_ltrb(0.0, 0.0, width, height));
+        let (wide, tall) = (380.0f32.min(width - 24.0), 520.0f32.min(height - 120.0));
+        let (x, y) = ((width - wide) / 2.0, (height - tall) / 2.0);
+        let sheet = Rect::from_ltrb(x, y, x + wide, y + tall);
+        p.fill(sheet, 28.0, Color::new(0.137, 0.165, 0.192, 0.97))?;
+        p.spot(PICK_SHEET, sheet);
+        let (ink, soft) = (white(1.0), white(0.65));
+        p.label(&otb_i18n::t(if corner == 0 { "왼쪽 바로가기" } else { "오른쪽 바로가기" }), 16.0, 600, TextAlign::Leading, Rect::from_ltrb(x + 18.0, y + 12.0, x + wide - 50.0, y + 48.0), ink)?;
+        let close = Rect::from_ltrb(x + wide - 48.0, y + 12.0, x + wide - 12.0, y + 48.0);
+        p.press(PICK_CLOSE, close, |p| p.named("close", Point::new(x + wide - 30.0, y + 30.0), 16.0, ink, None))?;
+        let clear = Rect::from_ltrb(x + 16.0, y + tall - 52.0, x + wide - 16.0, y + tall - 12.0);
+        p.press(PICK_CLEAR, clear, |p| p.label(&otb_i18n::t("바로가기 비우기"), 13.0, 400, TextAlign::Leading, clear, ink))?;
+        self.apps.draw(p, Rect::from_ltrb(x + 16.0, y + 56.0, x + wide - 16.0, y + tall - 62.0), PICK_ROWS, ink, soft, white(0.16))
+    }
+
     /// The board menu of entry `index` (its sizes, earlier / later, remove, and everything that can be added).
     fn board_menu(&mut self, index: usize) {
         let Some(entry) = self.entries.get(index) else { return };
@@ -392,6 +446,29 @@ impl PanelContent for Fullscreen {
     fn bind(&mut self, window: HWND) {
         self.window = window.0 as isize;
         self.icons.set_wake(window);
+        self.apps.bind(window);
+    }
+
+    fn text_field(&self) -> Option<std::rc::Rc<std::cell::RefCell<otb_widgets::TextField>>> {
+        Some(self.apps.field())
+    }
+
+    fn text_changed(&mut self) {
+        self.apps.changed();
+    }
+
+    fn wheel(&mut self, delta: i16, _at: Point) -> bool {
+        if self.picking.is_none() {
+            return false;
+        }
+        self.apps.wheel(delta);
+        true
+    }
+
+    fn back(&mut self) -> bool {
+        let picking = self.picking.is_some();
+        self.stop_picking();
+        picking
     }
 
     fn load(&mut self) {
@@ -420,16 +497,18 @@ impl PanelContent for Fullscreen {
         self.menu = None;
         self.card.release();
         (self.minute, self.wave) = (None, None);
+        self.stop_picking();
     }
 
     fn released(&mut self) {
         self.card.release();
+        self.apps.release();
         self.icons = otb_dock::paint::DockIcons::with_capacity(8);
         self.icons.set_wake(HWND(self.window as *mut _));
     }
 
     fn poll(&mut self) -> bool {
-        let mut changed = self.icons.take_arrived();
+        let mut changed = self.icons.take_arrived() | self.apps.poll();
         if let Some(s) = self.media_sub.as_ref().and_then(|s| s.receiver().try_iter().last())
             && !self.probe
         {
@@ -456,10 +535,11 @@ impl PanelContent for Fullscreen {
     }
 
     fn due(&self) -> Option<Instant> {
-        [self.minute, self.wave].into_iter().flatten().min()
+        [self.minute, self.wave, self.apps.due()].into_iter().flatten().min()
     }
 
     fn time_changed(&mut self) -> bool {
+        self.apps.tick();
         true
     }
 
@@ -583,6 +663,7 @@ impl PanelContent for Fullscreen {
         p.press(LOCK, around(lock), |p| p.named("lock", lock, 20.0, ink, None))?;
         if k < 0.001 {
             self.draw_corners(p, width, height, &scheme)?;
+            self.draw_picker(p, width, height)?;
         }
         Ok(())
     }
@@ -613,6 +694,19 @@ impl PanelContent for Fullscreen {
     }
 
     fn pressed(&mut self, id: i32) {
+        if self.picking.is_some() {
+            match id {
+                PICK_CLOSE | PICK_BACKDROP => self.stop_picking(),
+                PICK_CLEAR => self.choose(String::new()),
+                PICK_SHEET => {}
+                row => {
+                    if let Some(app) = self.apps.chosen(PICK_ROWS, row) {
+                        self.choose(app);
+                    }
+                }
+            }
+            return;
+        }
         match id {
             CLOSE => self.close = true,
             LOCK => crate::system_actions::run(crate::system_actions::PowerAction::Lock),
@@ -620,9 +714,12 @@ impl PanelContent for Fullscreen {
             PILL_PLAY => self.command(MediaCommand::PlayPause),
             PILL_NEXT => self.command(MediaCommand::Next),
             CORNER_LEFT | CORNER_RIGHT => {
-                let key = &self.corners[usize::from(id == CORNER_RIGHT)];
-                if let Some((open, _)) = Self::corner_app(key) {
-                    otb_desktop::catalog::launch(&open);
+                let corner = usize::from(id == CORNER_RIGHT);
+                match Self::corner_app(&self.corners[corner]) {
+                    Some((open, _)) => {
+                        otb_desktop::catalog::launch(&open);
+                    }
+                    None => self.pick(corner),
                 }
             }
             e if e >= ENTRY => {
@@ -658,6 +755,10 @@ impl PanelContent for Fullscreen {
     }
 
     fn context(&mut self, id: i32) {
+        if (id == CORNER_LEFT || id == CORNER_RIGHT) && self.picking.is_none() {
+            self.pick(usize::from(id == CORNER_RIGHT));
+            return;
+        }
         if id >= ENTRY && otb_storage::DataStore::from_env().writable() {
             self.board_menu((id - ENTRY) as usize);
         }

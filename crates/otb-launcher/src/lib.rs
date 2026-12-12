@@ -1,6 +1,7 @@
 //! Launcher panels, StartMenu, AppDrawer, Search, QuickPanel, DetailPanel, Notice, NowBar, Overview
 
 pub mod activity_chips;
+pub mod app_picker;
 pub mod banners;
 pub mod buds_popup;
 pub mod calendar;
