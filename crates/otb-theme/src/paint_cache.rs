@@ -8,7 +8,7 @@
 use otb_core::Color;
 use otb_gfx::DeviceGeneration;
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
-use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1SolidColorBrush};
+use windows::Win32::Graphics::Direct2D::{ID2D1DeviceContext, ID2D1LinearGradientBrush, ID2D1SolidColorBrush};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
     IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
@@ -104,6 +104,8 @@ pub fn to_d2d_color(c: Color) -> D2D1_COLOR_F {
 pub struct PaintCache {
     generation: DeviceGeneration,
     brushes: LruCache<BrushKey, ID2D1SolidColorBrush>,
+    /// One linear gradient brush per set of stops, re-aimed for each draw (`material::linear_gradient`).
+    gradients: LruCache<u64, ID2D1LinearGradientBrush>,
     layouts: LruCache<TextLayoutKey, IDWriteTextLayout>,
 }
 
@@ -119,7 +121,19 @@ impl PaintCache {
             generation: DeviceGeneration::default(),
             brushes: LruCache::new(brush_cap),
             layouts: LruCache::new(layout_cap),
+            gradients: LruCache::new(16),
         }
+    }
+
+    /// The cached gradient brush for the stops hashed as `key`, made by `make` the first time.
+    pub fn gradient(&mut self, generation: DeviceGeneration, key: u64, make: impl FnOnce() -> WinResult<ID2D1LinearGradientBrush>) -> WinResult<ID2D1LinearGradientBrush> {
+        self.bind_generation(generation);
+        if let Some(cached) = self.gradients.get(&key) {
+            return Ok(cached.clone());
+        }
+        let created = make()?;
+        self.gradients.insert(key, created.clone());
+        Ok(created)
     }
 
     #[inline]
@@ -141,12 +155,14 @@ impl PaintCache {
     pub fn bind_generation(&mut self, generation: DeviceGeneration) {
         if self.generation != generation {
             self.brushes.clear();
+            self.gradients.clear();
             self.generation = generation;
         }
     }
 
     pub fn clear(&mut self) {
         self.brushes.clear();
+        self.gradients.clear();
         self.layouts.clear();
         self.generation = DeviceGeneration::default();
     }

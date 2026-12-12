@@ -26,7 +26,7 @@ pub use windows_look::WindowsLook;
 pub use named_glyph::draw_named_glyph;
 pub use material::{
     DrawCtx, ThemeStyle, TransformGuard, card_edge_stops, card_film_stops, draw_card, draw_film,
-    build_linear_gradient_brush, draw_dock_plate, draw_glass_plate, draw_rim, fill_shape, glass_plate_fill, lens_rim_stops, light_dock_stops,
+    build_linear_gradient_brush, linear_gradient, draw_dock_plate, draw_glass_plate, draw_rim, fill_shape, glass_plate_fill, lens_rim_stops, light_dock_stops,
     muted_color, on_face_color, on_ink_color, stroke_g2_with_brush, stroke_shape, text_color,
     wash_color,
 };

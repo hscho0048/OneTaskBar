@@ -5,16 +5,11 @@ use otb_gfx::LayerGuard;
 use otb_theme::{
     CornerShape, DrawCtx, ThemeStyle, fill_shape, on_face_color, stroke_g2_with_brush, stroke_shape,
 };
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_GRADIENT_STOP, D2D_RECT_F};
-use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BRUSH_PROPERTIES, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_GAMMA_2_2, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, ID2D1Brush, ID2D1RenderTarget,
-};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Direct2D::{D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, ID2D1Brush};
 use windows::core::{Interface, Result as WinResult};
-use windows_numerics::{Matrix3x2, Vector2};
+use windows_numerics::Matrix3x2;
 
-use otb_theme::to_d2d_color;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PillSliderFill {
@@ -153,49 +148,15 @@ pub fn draw_glass_slider(
     if style.glass95() && optics {
         // Soft glass optics rim at 0.65 DIP (`PillSlider.cpp:62-80`), matching inset via `stroke_g2_with_brush` (§1.5-C #8, #10).
         let rim_stops = [
-            D2D1_GRADIENT_STOP {
-                position: 0.0,
-                color: to_d2d_color(Color::from_rgba8(255, 255, 255, 180)),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 0.18,
-                color: to_d2d_color(Color::from_rgba8(234, 245, 255, 92)),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 0.52,
-                color: to_d2d_color(Color::from_rgba8(215, 231, 250, 12)),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 1.0,
-                color: to_d2d_color(Color::from_rgba8(84, 108, 142, 58)),
-            },
+            (0.0, Color::from_rgba8(255, 255, 255, 180)),
+            (0.18, Color::from_rgba8(234, 245, 255, 92)),
+            (0.52, Color::from_rgba8(215, 231, 250, 12)),
+            (1.0, Color::from_rgba8(84, 108, 142, 58)),
         ];
         let bw = (rect.width() - 0.65).max(0.0);
         let bh = (rect.height() - 0.65).max(0.0);
-        // SAFETY: `rim_stops` stays alive during `CreateGradientStopCollection` and `CreateLinearGradientBrush`.
-        let rim_brush: ID2D1Brush = unsafe {
-            let rt: ID2D1RenderTarget = dc.ctx.cast()?;
-            let collection =
-                rt.CreateGradientStopCollection(&rim_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
-            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                startPoint: Vector2 { X: bw * 0.18, Y: 0.0 },
-                endPoint: Vector2 { X: bw * 0.78, Y: bh },
-            };
-            let brush_props = D2D1_BRUSH_PROPERTIES {
-                opacity: 1.0,
-                transform: Matrix3x2 {
-                    M11: 1.0,
-                    M12: 0.0,
-                    M21: 0.0,
-                    M22: 1.0,
-                    M31: 0.0,
-                    M32: 0.0,
-                },
-            };
-            dc.ctx
-                .CreateLinearGradientBrush(&props, Some(&brush_props), &collection)?
-                .cast()?
-        };
+        // The one cached brush for these stops, re-aimed (`otb_theme::linear_gradient`).
+        let rim_brush: ID2D1Brush = otb_theme::linear_gradient(dc, &rim_stops, (bw * 0.18, 0.0), (bw * 0.78, bh), 1.0)?.cast()?;
         stroke_g2_with_brush(dc, rect, CornerShape::Pill, 0.65, &rim_brush)?;
     }
     Ok(())

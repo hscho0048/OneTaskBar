@@ -209,6 +209,27 @@ fn build_linear_gradient(
     }
 }
 
+/// A linear gradient through `stops` from `from` to `to` at `opacity`: the one cached brush for these stops, re-aimed.
+/// A new gradient brush for every path it fills leaves about 3 MiB each in Direct2D's pool for good (measured with
+/// `otb-qa cache-probe`: twenty card films in one frame kept ~62 MiB after `ClearResources` and `Trim`; the same
+/// brush re-aimed keeps nothing). Changing a brush between draws is safe: Direct2D keeps each draw's own state.
+pub fn linear_gradient(dc: &mut DrawCtx<'_>, stops: &[(f32, Color)], from: (f32, f32), to: (f32, f32), opacity: f32) -> WinResult<ID2D1LinearGradientBrush> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for (position, c) in stops {
+        [position.to_bits(), c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits()].hash(&mut hasher);
+    }
+    let ctx = dc.ctx;
+    let brush = dc.paint_cache.gradient(dc.generation, hasher.finish(), || build_linear_gradient(ctx, stops, from, to, opacity))?;
+    // SAFETY: plain property sets on a brush made on this context's device.
+    unsafe {
+        brush.SetStartPoint(Vector2 { X: from.0, Y: from.1 });
+        brush.SetEndPoint(Vector2 { X: to.0, Y: to.1 });
+        brush.SetOpacity(opacity);
+    }
+    Ok(brush)
+}
+
 /// A linear gradient brush from `from` to `to` through `stops` (position 0..1, colour), at full opacity.
 pub fn build_linear_gradient_brush(
     ctx: &ID2D1DeviceContext,
@@ -338,7 +359,7 @@ fn fluid_field(dc: &mut DrawCtx<'_>, day: bool, rect: Rect, shape: CornerShape, 
     const NIGHT: [Pool; 3] = [(0.94, 0.1, 0.8, 0.46, 120, 184, 98, 60), (0.04, 0.04, 0.66, 0.34, 90, 68, 134, 148), (0.08, 0.94, 0.74, 0.42, 84, 164, 120, 96)];
     dc.geom_cache.bind_generation(dc.generation);
     let geom = dc.geom_cache.get_or_build(dc.factory, rect, shape)?;
-    let base = build_linear_gradient(dc.ctx, &slant, (0.0, 0.0), (w, h), alpha)?;
+    let base = linear_gradient(dc, &slant, (0.0, 0.0), (w, h), alpha)?;
     let _tx = TransformGuard::translate(dc.ctx, rect.left, rect.top);
     // SAFETY: `geom` is origin-aligned and `_tx` places it; the brushes belong to `ctx`.
     unsafe {
@@ -367,7 +388,7 @@ fn fluid_rim(dc: &mut DrawCtx<'_>, rect: Rect, shape: CornerShape, thickness: f3
     let angle = turn * std::f32::consts::TAU;
     let (dx, dy) = (angle.cos() * reach, angle.sin() * reach);
     let stops = [(0.0, rgba(255, 255, 255, 255)), (0.28, rgba(255, 255, 211, 150)), (0.62, rgba(255, 232, 190, 208)), (1.0, rgba(255, 174, 156, 232))];
-    let brush = build_linear_gradient(dc.ctx, &stops, (cx - dx, cy - dy), (cx + dx, cy + dy), opacity)?;
+    let brush = linear_gradient(dc, &stops, (cx - dx, cy - dy), (cx + dx, cy + dy), opacity)?;
     let brush: ID2D1Brush = brush.cast()?;
     stroke_g2_with_brush(dc, rect, shape, thickness, &brush)
 }
@@ -403,8 +424,8 @@ pub fn draw_glass_plate(
     let w = rect.width();
     let h = rect.height();
     let stops = lens_rim_stops();
-    let rim_brush = build_linear_gradient(
-        dc.ctx,
+    let rim_brush = linear_gradient(
+        dc,
         &stops,
         (w * 0.16, 0.0),
         (w * 0.746, h),
@@ -421,7 +442,7 @@ pub fn draw_dock_plate(dc: &mut DrawCtx<'_>, style: ThemeStyle, rect: Rect, shap
     if style.fluid || style.dock_dark {
         draw_glass_plate(dc, style, rect, shape, false)?;
     } else {
-        let face: ID2D1Brush = build_linear_gradient(dc.ctx, &light_dock_stops(), (0.0, 0.0), (0.0, rect.height()), 1.0)?.cast()?;
+        let face: ID2D1Brush = linear_gradient(dc, &light_dock_stops(), (0.0, 0.0), (0.0, rect.height()), 1.0)?.cast()?;
         dc.geom_cache.bind_generation(dc.generation);
         let geom = dc.geom_cache.get_or_build(dc.factory, rect, shape)?;
         let _tx = TransformGuard::translate(dc.ctx, rect.left, rect.top);
@@ -431,7 +452,7 @@ pub fn draw_dock_plate(dc: &mut DrawCtx<'_>, style: ThemeStyle, rect: Rect, shap
         if style.glass95() {
             // In the stroke's local space, as `draw_glass_plate`'s rim.
             let (w, h) = (rect.width(), rect.height());
-            let rim: ID2D1Brush = build_linear_gradient(dc.ctx, &lens_rim_stops(), (w * 0.16, 0.0), (w * 0.746, h), 1.0)?.cast()?;
+            let rim: ID2D1Brush = linear_gradient(dc, &lens_rim_stops(), (w * 0.16, 0.0), (w * 0.746, h), 1.0)?.cast()?;
             stroke_g2_with_brush(dc, rect, shape, 0.85, &rim)?;
         }
     }
@@ -512,7 +533,7 @@ pub fn draw_film(
     let w = rect.width();
     let h = rect.height();
     let stops = card_film_stops();
-    let brush = build_linear_gradient(dc.ctx, &stops, (w * 0.08, 0.0), (w * 0.40, h), opacity)?;
+    let brush = linear_gradient(dc, &stops, (w * 0.08, 0.0), (w * 0.40, h), opacity)?;
     let _tx = TransformGuard::translate(dc.ctx, rect.left, rect.top);
     // SAFETY: `geom` is origin-aligned, `_tx` translates to `rect.left/top`, and `brush` uses local coords.
     unsafe { dc.ctx.FillGeometry(&geom, &brush, None) };
@@ -542,7 +563,7 @@ pub fn draw_rim(
     let w = rect.width();
     let h = rect.height();
     let stops = card_edge_stops();
-    let brush = build_linear_gradient(dc.ctx, &stops, (w * 0.12, 0.0), (w * 0.84, h), opacity)?;
+    let brush = linear_gradient(dc, &stops, (w * 0.12, 0.0), (w * 0.84, h), opacity)?;
     let brush_iface: ID2D1Brush = brush.cast()?;
     stroke_g2_with_brush(dc, rect, shape, 0.65, &brush_iface)
 }
