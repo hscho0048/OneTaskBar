@@ -220,6 +220,12 @@ const MAX_BODY: usize = 1024 * 1024;
 /// Download); `None` unless the answer is 200 and within `MAX_BODY`. A failure is never logged with its path (it may
 /// hold the key).
 pub fn download(host: &str, path: &str) -> Option<Vec<u8>> {
+    download_with(host, path, MAX_BODY, &mut |_, _| {})
+}
+
+/// The same up to `limit` bytes, telling `progress` (received, Content-Length or 0) after each piece (the update's
+/// setup program).
+pub fn download_with(host: &str, path: &str, limit: usize, progress: &mut dyn FnMut(usize, usize)) -> Option<Vec<u8>> {
     use windows::Win32::Networking::WinHttp::*;
     use windows::core::{HSTRING, w};
     struct Handle(*mut core::ffi::c_void);
@@ -247,13 +253,15 @@ pub fn download(host: &str, path: &str) -> Option<Vec<u8>> {
         if code != 200 {
             return None;
         }
+        let (mut total, mut size) = (0u32, 4u32);
+        let _ = WinHttpQueryHeaders(request.0, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, None, Some((&raw mut total).cast()), &mut size, std::ptr::null_mut());
         let mut body = Vec::new();
         loop {
             let mut available = 0u32;
             if WinHttpQueryDataAvailable(request.0, &mut available).is_err() || available == 0 {
                 break;
             }
-            if body.len() + available as usize > MAX_BODY {
+            if body.len() + available as usize > limit {
                 return None;
             }
             let mut chunk = vec![0u8; available as usize];
@@ -262,6 +270,7 @@ pub fn download(host: &str, path: &str) -> Option<Vec<u8>> {
                 break;
             }
             body.extend_from_slice(&chunk[..read as usize]);
+            progress(body.len(), total as usize);
         }
         Some(body)
     }

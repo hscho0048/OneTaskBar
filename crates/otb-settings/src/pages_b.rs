@@ -33,7 +33,8 @@ impl Line {
     }
 }
 
-pub type Reply = Box<dyn FnOnce(String) + Send>;
+/// May be called more than once (a download's progress); the last line stays.
+pub type Reply = Box<dyn Fn(String) + Send>;
 
 /// What only a worker can answer for the pages.
 pub trait Ask {
@@ -41,6 +42,8 @@ pub trait Ask {
     fn place(&self, place: String, reply: Reply);
     /// "업데이트 확인": asks GitHub (on a worker); the line to show.
     fn update(&self, betas: bool, reply: Reply);
+    /// "업데이트 설치": the first press downloads and checks the setup the last check found, the next one starts it.
+    fn install(&self, _reply: Reply) {}
 }
 
 fn owner(w: &Writer) -> isize {
@@ -394,7 +397,10 @@ pub fn about(w: &Writer, ask: &Rc<dyn Ask>, answer: &Line, classic: bool) -> Sec
         },
         [12.0, 2.0, 12.0, 12.0],
     ));
-    // Installing upstream's release would replace this customized build: there is no install button (C++ hid it too).
+    let (asker, reply, wb) = (Rc::clone(ask), answer.clone(), w.clone());
+    let mut install = buttons(&["업데이트 설치"], move |_| asker.install(reply.reply(owner(&wb))), [12.0, 2.0, 12.0, 12.0]);
+    install.stretch = true;
+    rows.push(install);
     rows.push(heading("이전 버전 정리"));
     if classic {
         rows.push(note("이전 C# 버전이 아직 설치되어 있습니다. 삭제해도 설정, 고정한 앱, 위젯 배치는 남습니다.", [15.0, 6.0, 15.0, 4.0]));

@@ -1416,5 +1416,13 @@
   "우클릭 메뉴를 바꾸지 못했습니다": "Could not change the right-click menu",
   "바탕화면 우클릭 메뉴에 위젯 추가를 넣었습니다": "Added “Add widgets” to the desktop right-click menu",
   "바탕화면 우클릭 메뉴에서 뺐습니다": "Removed from the desktop right-click menu",
-  "프리셋을 적용하지 못했습니다": "Could not apply the preset"
+  "프리셋을 적용하지 못했습니다": "Could not apply the preset",
+  "'업데이트 설치'로 받을 수 있습니다": "get it with 'Install update'",
+  "설치 프로그램으로 설치한 One TaskBar에서만 업데이트를 설치할 수 있습니다": "Updates can be installed only in One TaskBar installed with the setup program",
+  "설치 프로그램을 시작했습니다. One TaskBar가 닫혔다가 다시 시작됩니다": "The setup program started. One TaskBar closes and starts again",
+  "설치 프로그램을 시작하지 못했습니다": "Could not start the setup program",
+  "먼저 '업데이트 확인'으로 설치할 수 있는 새 버전을 찾아 주세요": "First use 'Check for updates' to find a new version to install",
+  "업데이트를 받는 중…": "Downloading the update…",
+  "업데이트를 받았습니다. '업데이트 설치'를 한 번 더 누르면 One TaskBar가 닫히고 설치됩니다": "The update is downloaded. Press 'Install update' again to close One TaskBar and install it",
+  "업데이트를 받지 못했거나 파일이 맞지 않습니다": "The update could not be downloaded or the file did not match"
 }

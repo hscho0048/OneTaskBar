@@ -1507,7 +1507,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                     if settings_window.is_none() {
                         let services = otb_settings::window::SettingsServices {
                             host: Box::new(settings_host::AppHost { queue: Rc::clone(&settings_queue), states: Rc::clone(&settings_states) }),
-                            ask: Rc::new(settings_host::AppAsk),
+                            ask: Rc::new(settings_host::AppAsk::default()),
                             classic: otb_shell::maintenance::classic_present(),
                         };
                         settings_window = otb_launcher::Panel::new(&comp, "One TaskBar \u{c124}\u{c815}", 28.0, otb_launcher::PanelStyle::Launcher, otb_settings::window::Settings::new(services))

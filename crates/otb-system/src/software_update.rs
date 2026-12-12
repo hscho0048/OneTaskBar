@@ -111,6 +111,18 @@ impl UpdateOffer {
     }
 }
 
+/// The setup program a GitHub release offers (`assets[]` named `OneTaskBar-Setup.exe`): its download address, size and
+/// the SHA-256 GitHub computed (`digest`, "sha256:<hex>"); `None` unless it passes [`UpdateOffer::validate`].
+pub fn offer_from_release(release: &serde_json::Value) -> Option<UpdateOffer> {
+    let asset = release.get("assets")?.as_array()?.iter().find(|a| a.get("name").and_then(serde_json::Value::as_str) == Some("OneTaskBar-Setup.exe"))?;
+    let offer = UpdateOffer {
+        url: asset.get("browser_download_url")?.as_str()?.to_owned(),
+        sha256_hex: asset.get("digest")?.as_str()?.strip_prefix("sha256:")?.to_ascii_lowercase(),
+        size: asset.get("size")?.as_u64()?,
+    };
+    offer.validate().ok().map(|()| offer)
+}
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum UpdateVerifyError {
     #[error("untrusted download URL")]
@@ -288,5 +300,15 @@ mod tests {
             ..offer
         };
         assert_eq!(bad_url.validate(), Err(UpdateVerifyError::UntrustedUrl));
+
+        let release = serde_json::json!({"assets": [
+            {"name": "OneTaskBar-Portable-x64.zip", "browser_download_url": format!("{ALLOWED_DOWNLOAD_PREFIX}v1/x.zip"), "size": 5, "digest": format!("sha256:{}", "a".repeat(64))},
+            {"name": "OneTaskBar-Setup.exe", "browser_download_url": format!("{ALLOWED_DOWNLOAD_PREFIX}v1/OneTaskBar-Setup.exe"), "size": 7, "digest": format!("sha256:{}", "B".repeat(64))}
+        ]});
+        let found = offer_from_release(&release).expect("setup asset");
+        assert_eq!((found.size, found.sha256_hex.as_str()), (7, "b".repeat(64).as_str()));
+        let elsewhere = serde_json::json!({"assets": [{"name": "OneTaskBar-Setup.exe", "browser_download_url": "https://example.com/OneTaskBar-Setup.exe", "size": 7, "digest": format!("sha256:{}", "b".repeat(64))}]});
+        assert!(offer_from_release(&elsewhere).is_none(), "only GitHub's download address");
+        assert!(offer_from_release(&serde_json::json!({"assets": []})).is_none());
     }
 }

@@ -6,6 +6,8 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use otb_settings::pages_b::{Ask, Reply};
 
@@ -40,7 +42,13 @@ impl otb_settings::model::Host for AppHost {
     }
 }
 
-pub struct AppAsk;
+/// The update the last check found, and the digest of a setup already downloaded and checked.
+#[derive(Default)]
+pub struct AppAsk {
+    offer: Arc<Mutex<Option<otb_system::software_update::UpdateOffer>>>,
+    ready: Arc<Mutex<Option<String>>>,
+    busy: Arc<AtomicBool>,
+}
 
 impl Ask for AppAsk {
     /// `WeatherService.SetPlace`: Open-Meteo's place search, then the place and its coordinates written.
@@ -74,6 +82,7 @@ impl Ask for AppAsk {
 
     /// "업데이트 확인": GitHub's releases, compared with this build's version.
     fn update(&self, betas: bool, reply: Reply) {
+        let slot = Arc::clone(&self.offer);
         let spawned = std::thread::Builder::new().name("update-check".into()).spawn(move || {
             let body = otb_system::weather::download("api.github.com", "/repos/Bundelldebug/OneTaskBar/releases?per_page=10");
             let Some(list) = body.and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).and_then(|v| v.as_array().cloned()) else {
@@ -83,12 +92,24 @@ impl Ask for AppAsk {
             let newest = list
                 .iter()
                 .filter(|r| betas || !r.get("prerelease").and_then(serde_json::Value::as_bool).unwrap_or(false))
-                .filter_map(|r| r.get("tag_name").and_then(serde_json::Value::as_str))
-                .filter_map(otb_system::software_update::SemVerRelease::parse)
-                .reduce(|a, b| if b.is_newer_than(&a) { b } else { a });
+                .filter_map(|r| r.get("tag_name").and_then(serde_json::Value::as_str).and_then(otb_system::software_update::SemVerRelease::parse).map(|v| (v, r)))
+                .reduce(|a, b| if b.0.is_newer_than(&a.0) { b } else { a });
             let current = otb_system::software_update::SemVerRelease::parse(env!("CARGO_PKG_VERSION"));
-            match (newest, current) {
-                (Some(n), Some(c)) if n.is_newer_than(&c) => reply(format!("{} {}.{}.{}{}", otb_i18n::t("새 버전이 있습니다:"), n.version[0], n.version[1], n.version[2], if n.suffix.is_empty() { String::new() } else { format!("-{}", n.suffix) })),
+            let offer = newest.as_ref().filter(|(n, _)| current.as_ref().is_some_and(|c| n.is_newer_than(c))).and_then(|(_, r)| otb_system::software_update::offer_from_release(r));
+            let installable = offer.is_some();
+            if let Ok(mut slot) = slot.lock() {
+                *slot = offer;
+            }
+            match (newest.map(|(n, _)| n), current) {
+                (Some(n), Some(c)) if n.is_newer_than(&c) => reply(format!(
+                    "{} {}.{}.{}{}{}",
+                    otb_i18n::t("새 버전이 있습니다:"),
+                    n.version[0],
+                    n.version[1],
+                    n.version[2],
+                    if n.suffix.is_empty() { String::new() } else { format!("-{}", n.suffix) },
+                    if installable { format!(" · {}", otb_i18n::t("'업데이트 설치'로 받을 수 있습니다")) } else { String::new() }
+                )),
                 (Some(_), Some(_)) => reply(otb_i18n::t("최신 버전입니다")),
                 _ => reply(otb_i18n::t("릴리스 정보를 읽지 못했습니다")),
             }
@@ -96,6 +117,70 @@ impl Ask for AppAsk {
         if spawned.is_err() {
             tracing::warn!("no worker for the update check");
         }
+    }
+
+    /// First press: the setup the check found, downloaded (with its progress), its size and SHA-256 checked and kept in
+    /// `Updates\OneTaskBar-Setup.exe`. The press after that starts it (`--install-update`'s held-handle path): only then
+    /// does anything run.
+    fn install(&self, reply: Reply) {
+        if self.busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (offer, ready, busy) = (Arc::clone(&self.offer), Arc::clone(&self.ready), Arc::clone(&self.busy));
+        worker("update-install", move || {
+            install_update(&offer, &ready, &*reply);
+            busy.store(false, Ordering::Release);
+        });
+    }
+}
+
+fn install_update(offer: &Mutex<Option<otb_system::software_update::UpdateOffer>>, ready: &Mutex<Option<String>>, reply: &dyn Fn(String)) {
+    use otb_shell::maintenance::{self, Outcome};
+    let Some(file) = maintenance::setup_file() else {
+        reply(otb_i18n::t("설치 프로그램으로 설치한 One TaskBar에서만 업데이트를 설치할 수 있습니다"));
+        return;
+    };
+    let downloaded = ready.lock().ok().and_then(|r| r.clone());
+    if let Some(digest) = downloaded.filter(|_| file.is_file()) {
+        reply(otb_i18n::t(match maintenance::install_update(&digest) {
+            Outcome::Done => "설치 프로그램을 시작했습니다. One TaskBar가 닫혔다가 다시 시작됩니다",
+            _ => "설치 프로그램을 시작하지 못했습니다",
+        }));
+        return;
+    }
+    let Some(offer) = offer.lock().ok().and_then(|o| o.clone()) else {
+        reply(otb_i18n::t("먼저 '업데이트 확인'으로 설치할 수 있는 새 버전을 찾아 주세요"));
+        return;
+    };
+    let Some((host, path)) = offer.url.strip_prefix("https://").and_then(|rest| rest.split_once('/')) else { return };
+    let waiting = otb_i18n::t("업데이트를 받는 중…");
+    reply(waiting.clone());
+    let mut shown = 0usize;
+    let body = otb_system::weather::download_with(host, &format!("/{path}"), offer.size as usize, &mut |got, total| {
+        let percent = got * 100 / total.max(offer.size as usize).max(1);
+        if percent >= shown + 5 {
+            shown = percent;
+            reply(format!("{waiting} {percent}%"));
+        }
+    });
+    let saved = body.filter(|b| b.len() as u64 == offer.size).is_some_and(|b| {
+        file.parent().is_some_and(|f| std::fs::create_dir_all(f).is_ok()) && std::fs::write(&file, b).is_ok()
+    });
+    // The digest is read again through a held handle; nothing is started here.
+    struct Check;
+    impl otb_system::software_update::InstallerLauncher for Check {
+        fn launch_verified(&self, _: &std::path::Path, _: &std::fs::File) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    if saved && otb_system::software_update::verify_and_launch_held(&file, &offer, &Check).is_ok() {
+        if let Ok(mut r) = ready.lock() {
+            *r = Some(offer.sha256_hex.clone());
+        }
+        reply(otb_i18n::t("업데이트를 받았습니다. '업데이트 설치'를 한 번 더 누르면 One TaskBar가 닫히고 설치됩니다"));
+    } else {
+        let _ = std::fs::remove_file(&file);
+        reply(otb_i18n::t("업데이트를 받지 못했거나 파일이 맞지 않습니다"));
     }
 }
 
