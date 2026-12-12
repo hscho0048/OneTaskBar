@@ -24,11 +24,11 @@ Start with the relevant row in `docs/DEBUGGING.md`. Search exact symbols with `r
 
 Check a crate: `cargo clippy -p <crate> --all-targets -- -D warnings` and `cargo test -p <crate>`. Build: `./Build.ps1 -SkipTests`. Run isolated fixtures: `./tools/Test-UI.ps1 -Area All` (or `-List`). CI uses the same runner with `-Area All`. Read its `summary.json` first and only the failed probe's JSON. Report directories and fixture settings live under ignored `.qa-data/`.
 
-Starting with stable 9.5.0, all former beta features are available alongside UI 8.5/9.0. `ReleaseFeatures.GlassUI` is version-based; the release channel changes labels, not feature availability. Preserve persisted widget/toggle keys, pins, settings and the disabled-by-default options during changes. The Windows notification identity has a separate version floor in `Package.appxmanifest` so a switch from the older 9.5.x beta numbering never requires an identity downgrade or consent reset.
+All UI versions and former beta features are available in every channel; the release channel changes labels, not feature availability. Preserve persisted widget/toggle keys, pins, settings and the disabled-by-default options during changes. The Windows notification identity has a separate version floor in `Package.appxmanifest` so a switch from the older 9.5.x beta numbering never requires an identity downgrade or consent reset.
 
 Keep normal control flow on separate lines in touched/new code. Split by responsibility rather than adding another large mixed file. Reuse frozen brushes/artwork; unchanged refreshes should not allocate or restart animations. Release timers, backdrop hosts and image caches when their owners retire. Do not force GC or trim the working set to manufacture measurements.
 
-Right before publishing any release, run an optimization pass on the build to ship: measure idle CPU and memory with `tools/Measure-Runtime.ps1`, fix what the numbers or the release's new code show, re-measure, and only then package and upload. Report what was measured and any case that was not reached.
+Right before publishing any release, run an optimization pass on the build to ship: measure idle CPU and memory with `tools/Measure-Runtime.ps1 -Rust`, fix what the numbers or the release's new code show, re-measure, and only then package and upload. Report what was measured and any case that was not reached.
 
 Public GitHub writing: describe the user-visible change and necessary usage details in plain language. Release notes should be short; keep implementation logs, request history and repeated validation boilerplate in development documents. Retain material limitations, licensing and unsigned-build notices.
 
