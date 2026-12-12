@@ -63,6 +63,15 @@ pub fn is_explorer_pin(pin: &Pin) -> bool {
         || matches!(pin.name.as_str(), "파일 탐색기" | "File Explorer" | "Explorer" | "탐색기")
 }
 
+/// Whether `window` belongs to `item` (`merge_items`' rule): the same app id or program, every File Explorer window
+/// to a pinned File Explorer, or a running-only app's program and id.
+pub fn belongs(item: &DockItem, window: &AppWindow) -> bool {
+    let same_id = !item.pin.app_id.is_empty() && !window.app_id.is_empty() && lower(&item.pin.app_id) == lower(&window.app_id);
+    let same_exe = !item.pin.executable.is_empty() && lower(&item.pin.executable) == lower(&window.executable);
+    let explorer = item.pinned && is_explorer(&window.app_id, &window.executable) && is_explorer_pin(&item.pin);
+    same_id || same_exe || explorer || (!item.pinned && lower(&item.pin.executable) == lower(&window.executable) && item.pin.app_id == window.app_id)
+}
+
 /// Builds the row: pins in saved order, then running apps that are not pinned in their kept slots
 /// (newcomers by process start). `rank` is the saved dock order (`i32::MAX` for none);
 /// `runtime_order` keeps unpinned apps in the slot they first got.
