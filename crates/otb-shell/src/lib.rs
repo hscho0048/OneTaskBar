@@ -8,6 +8,7 @@ pub mod icon_theme;
 pub mod logon;
 pub mod menu_entry;
 pub mod outside;
+pub mod recent;
 pub mod maintenance;
 pub mod icons;
 pub mod package_logo;

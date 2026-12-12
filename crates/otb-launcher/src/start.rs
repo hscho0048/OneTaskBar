@@ -3,8 +3,13 @@
 //! folders that open in place), "모든 앱  ›", the recent items heading, and a footer (the user's folder, documents,
 //! the phone, settings, power). It opens with the Launcher motion.
 //!
-//! ponytail: the recent items themselves (shortcut targets of Windows' Recent folder), the Phone Link pane, the
-//! tile menu, dragging tiles and folder renaming come in the next slices.
+//! The recent items are the documents Windows recorded (`otb_shell::recent`, read on a worker at each opening), the
+//! newest eight in two columns with their icon and when they were opened.
+//!
+//! An open folder's name is typed in place (a press on it, or "폴더 이름 변경"; `folder_name.rs`).
+//!
+//! ponytail: the recent items' own page ("더 보기"), file thumbnails (the file's icon instead), the Phone Link pane and
+//! dragging tiles come later.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -42,9 +47,13 @@ const PER_PAGE: usize = 18;
 const SEARCH: i32 = 1;
 const ALL_APPS: i32 = 2;
 const FOLDER_BACK: i32 = 3;
+const FOLDER_NAME: i32 = 4;
 const USER: i32 = 10;
 const TOOLS: i32 = 11;
 const TILES: i32 = 100;
+const RECENT: i32 = 60;
+const RECENT_SHOWN: usize = 8;
+const RECENT_ROW: f32 = 59.0;
 
 /// What the Start menu asks of its owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,6 +131,10 @@ pub struct Start {
     tile_menu: Option<crate::tile_menu::TileMenu>,
     /// The power menu is showing.
     power_menu: bool,
+    /// The recent documents, and the worker's answer for the opening.
+    recent: Vec<otb_shell::recent::RecentItem>,
+    recent_found: std::sync::Arc<std::sync::Mutex<Option<Vec<otb_shell::recent::RecentItem>>>>,
+    naming: crate::folder_name::FolderName,
 }
 
 impl Start {
@@ -141,7 +154,50 @@ impl Start {
             ask: None,
             tile_menu: None,
             power_menu: false,
+            recent: Vec::new(),
+            recent_found: std::sync::Arc::default(),
+            naming: Default::default(),
         }
+    }
+
+    /// Keeps a name being typed (Enter, another press, leaving).
+    fn commit_name(&mut self) {
+        if self.naming.active() && self.naming.commit(&self.field, &self.store, "start-pins.json") {
+            self.reload_tiles();
+        }
+    }
+
+    /// Reads the recent documents on a worker and wakes the window with them.
+    fn read_recent(&mut self) {
+        let (slot, window, data) = (std::sync::Arc::clone(&self.recent_found), self.window, self.store.data_dir().to_path_buf());
+        let spawned = std::thread::Builder::new().name("start-recent".into()).spawn(move || {
+            let _com = otb_gfx::ComApartment::sta();
+            let found = otb_shell::recent::read(RECENT_SHOWN, &data);
+            if let Ok(mut slot) = slot.lock() {
+                *slot = Some(found);
+            }
+            // SAFETY: a stale window only makes the post fail.
+            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::PostMessageW(Some(HWND(window as *mut _)), windows::Win32::UI::WindowsAndMessaging::WM_NULL, Default::default(), Default::default()) };
+        });
+        if spawned.is_err() {
+            tracing::warn!("no worker for the recent items");
+        }
+    }
+
+    /// A recent document's row (`DrawRecent`): its icon at 30 in a 58 column, the name and "최근 열람 · M월 d일  H:mm".
+    fn draw_recent(&mut self, p: &mut Painter<'_, '_>, index: usize, button: Rect) -> WinResult<()> {
+        let Some(item) = self.recent.get(index).cloned() else { return Ok(()) };
+        let (ink, soft) = (p.ink(), p.muted());
+        let inner = Rect::from_ltrb(button.left + 9.0, button.top + 9.0, button.right - 9.0, button.bottom - 9.0);
+        let cy = (inner.top + inner.bottom) / 2.0;
+        let path = item.path.to_string_lossy().into_owned();
+        let source = path.clone();
+        if let Some(icon) = self.icons.bitmap_for(&p.dc, &path, move || source, (30.0 * p.scale()).round() as u32) {
+            p.bitmap(&icon, Rect::from_ltrb(inner.left, cy - 15.0, inner.left + 30.0, cy + 15.0));
+        }
+        let text_left = inner.left + 58.0;
+        p.label(&item.name, 12.0, 400, TextAlign::Leading, Rect::from_ltrb(text_left, cy - 17.0, inner.right, cy + 1.0), ink)?;
+        p.label(&opened_at(item.when), 10.0, 400, TextAlign::Leading, Rect::from_ltrb(text_left, cy + 1.0, inner.right, cy + 16.0), soft)
     }
 
     /// The pins as stored now (after a menu changed them); an open folder that is gone closes.
@@ -215,7 +271,11 @@ impl Start {
         p.named("search", Point::new(field.left + 27.0, (field.top + field.bottom) / 2.0), 18.0, ink, None)?;
         let words = Rect::from_ltrb(field.left + 46.0, field.top, field.right - 40.0, field.bottom);
         let muted = p.muted();
-        p.text_field(&mut self.field.borrow_mut(), words, 14.0, ink, &otb_i18n::t("앱, 설정 및 파일 검색"), muted)?;
+        if self.naming.active() {
+            crate::folder_name::FolderName::draw_placeholder(p, words, muted)?;
+        } else {
+            p.text_field(&mut self.field.borrow_mut(), words, 14.0, ink, &otb_i18n::t("앱, 설정 및 파일 검색"), muted)?;
+        }
         p.spot(SEARCH, field);
         Ok(())
     }
@@ -245,6 +305,9 @@ impl PanelContent for Start {
 
     /// What is typed goes to the search window (as soon as it is no longer being composed).
     fn text_changed(&mut self) {
+        if self.naming.active() {
+            return;
+        }
         let mut field = self.field.borrow_mut();
         if !field.composing() && !field.committed().is_empty() {
             let text = field.committed().to_owned();
@@ -264,9 +327,19 @@ impl PanelContent for Start {
         otb_widgets::text_field_host::set_focus(&mut self.field.borrow_mut(), window, true, now_ms());
         self.field.borrow_mut().clear(now_ms());
         self.blink_at = Some(Instant::now() + std::time::Duration::from_millis(u64::from(TextField::blink_milliseconds())));
+        self.read_recent();
+    }
+
+    fn key(&mut self, vk: u16) -> bool {
+        if self.naming.active() && vk == windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN.0 {
+            self.commit_name();
+            return true;
+        }
+        false
     }
 
     fn left(&mut self) {
+        self.commit_name();
         let window = HWND(self.window as *mut _);
         otb_widgets::text_field_host::set_focus(&mut self.field.borrow_mut(), window, false, now_ms());
         self.blink_at = None;
@@ -278,7 +351,12 @@ impl PanelContent for Start {
     }
 
     fn poll(&mut self) -> bool {
-        self.icons.take_arrived()
+        let found = self.recent_found.lock().ok().and_then(|mut slot| slot.take());
+        let fresh = found.is_some();
+        if let Some(found) = found {
+            self.recent = found;
+        }
+        self.icons.take_arrived() | fresh
     }
 
     fn preferred(&self) -> (f32, f32) {
@@ -312,7 +390,13 @@ impl PanelContent for Start {
             let back = Rect::from_ltrb(LEFT, y, LEFT + 40.0, y + 40.0);
             p.press(FOLDER_BACK, back, |p| p.named("back", Point::new(LEFT + 20.0, y + 20.0), 20.0, ink, None))?;
             let name = self.tiles.iter().find(|t| t.key == key).map(|t| self.name_of(t)).unwrap_or_default();
-            p.label(&name, 16.0, 600, TextAlign::Leading, Rect::from_ltrb(LEFT + 46.0, y, right, y + 40.0), ink)?;
+            let heading = Rect::from_ltrb(LEFT + 46.0, y, right, y + 40.0);
+            if self.naming.active() {
+                let soft = p.muted();
+                self.naming.draw(p, &self.field, heading, ink, soft)?;
+            } else {
+                p.press(FOLDER_NAME, heading, |p| p.label(&name, 16.0, 600, TextAlign::Leading, heading, ink))?;
+            }
             y += 40.0;
         } else {
             p.label(&otb_i18n::t("고정됨"), 16.0, 600, TextAlign::Leading, Rect::from_ltrb(LEFT + 8.0, y, right - 8.0, y + HEADING), ink)?;
@@ -350,7 +434,15 @@ impl PanelContent for Start {
             y += RECENT_HEADING_TOP;
             p.label(&otb_i18n::t("최근 항목"), 16.0, 600, TextAlign::Leading, Rect::from_ltrb(LEFT + 8.0, y, right - 8.0, y + HEADING), ink)?;
             y += HEADING + RECENT_HEADING_GAP;
-            p.paragraph(&otb_i18n::t("Windows에서 기록한 최근 항목이 여기에 표시됩니다."), 12.0, 400, TextAlign::Leading, Rect::from_ltrb(LEFT + 9.0, y + 12.0, right - 9.0, y + 40.0), soft)?;
+            if self.recent.is_empty() {
+                p.paragraph(&otb_i18n::t("Windows에서 기록한 최근 항목이 여기에 표시됩니다."), 12.0, 400, TextAlign::Leading, Rect::from_ltrb(LEFT + 9.0, y + 12.0, right - 9.0, y + 40.0), soft)?;
+            }
+            let half = (right - LEFT) / 2.0;
+            for i in 0..self.recent.len().min(RECENT_SHOWN) {
+                let (x, top) = (LEFT + (i % 2) as f32 * half, y + (i / 2) as f32 * RECENT_ROW);
+                let button = Rect::from_ltrb(x + 1.0, top + 1.0, x + half - 1.0, top + RECENT_ROW - 1.0);
+                p.press(RECENT + i as i32, button, |p| self.draw_recent(p, i, button))?;
+            }
         }
         let footer = p.height - BOTTOM_MARGIN - FOOTER_HEIGHT;
         let user = Rect::from_ltrb(LEFT, footer, LEFT + 44.0, footer + FOOTER_HEIGHT);
@@ -372,6 +464,10 @@ impl PanelContent for Start {
     }
 
     fn back(&mut self) -> bool {
+        if self.naming.active() {
+            self.naming.cancel(&self.field);
+            return true;
+        }
         if self.folder.take().is_some() {
             self.page = 0;
             return true;
@@ -380,7 +476,19 @@ impl PanelContent for Start {
     }
 
     fn pressed(&mut self, id: i32) {
+        if id != FOLDER_NAME {
+            self.commit_name();
+        }
         match id {
+            FOLDER_NAME => {
+                if let Some(key) = self.folder.clone()
+                    && !self.naming.active()
+                    && self.store.writable()
+                {
+                    let name = self.tiles.iter().find(|t| t.key == key).map(|t| self.name_of(t)).unwrap_or_default();
+                    self.naming.begin(&self.field, self.window, &key, &name);
+                }
+            }
             SEARCH => {
                 self.requests.push(StartRequest::Search(String::new()));
                 self.close = true;
@@ -407,6 +515,12 @@ impl PanelContent for Start {
                 self.close = true;
             }
             _ if id == TOOLS + 3 => self.ask = Some(Ask::Power(cursor())),
+            _ if (RECENT..RECENT + RECENT_SHOWN as i32).contains(&id) => {
+                if let Some(item) = self.recent.get((id - RECENT) as usize) {
+                    open(&item.path.to_string_lossy());
+                    self.close = true;
+                }
+            }
             TILES.. => {
                 let Some(node) = self.current().get((id - TILES) as usize).cloned() else { return };
                 if node.is_folder() {
@@ -469,14 +583,32 @@ impl PanelContent for Start {
         let Some(menu) = self.tile_menu.take() else { return };
         match menu.apply(&self.store, id) {
             crate::tile_menu::TileChange::None => {}
-            // ponytail: the folder opens; typing its name in place (`EditName`) comes with the folder name field.
+            // The folder opens with its name ready to type (`EditName`).
             crate::tile_menu::TileChange::Rename(folder) => {
                 self.reload_tiles();
-                (self.folder, self.page) = (Some(folder), 0);
+                (self.folder, self.page) = (Some(folder.clone()), 0);
+                let name = self.tiles.iter().find(|t| t.key == folder).map(|t| self.name_of(t)).unwrap_or_default();
+                self.naming.begin(&self.field, self.window, &folder, &name);
             }
             _ => self.reload_tiles(),
         }
     }
+}
+
+/// "최근 열람 · M월 d일  H:mm" in local time.
+fn opened_at(when: std::time::SystemTime) -> String {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    let ticks = when.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() / 100) as u64 + 116_444_736_000_000_000;
+    let file = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    // SAFETY: conversions between locals.
+    unsafe {
+        if FileTimeToSystemTime(&file, &mut utc).is_err() || SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_err() {
+            return otb_i18n::t("최근 열람");
+        }
+    }
+    format!("{} · {}  {}:{:02}", otb_i18n::t("최근 열람"), otb_shell::i18n::format_date(&local, "M월 d일"), local.wHour, local.wMinute)
 }
 
 #[cfg(test)]
@@ -499,3 +631,4 @@ mod tests {
         assert!(start.back() && start.folder.is_none(), "Escape goes back out of it first");
     }
 }
+

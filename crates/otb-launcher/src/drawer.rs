@@ -5,7 +5,9 @@
 //!
 //! A right click on a tile opens its menu (`DrawerWindow.AppMenu`, the shared tile menu with hiding and new folders).
 //!
-//! ponytail: dragging tiles, typing a folder's name in place and the arrival motion come later.
+//! An open folder's name is typed in place (a press on it, or "폴더 이름 변경"; `folder_name.rs`).
+//!
+//! ponytail: dragging tiles and the arrival motion come later.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -36,6 +38,7 @@ const SEARCH: i32 = 1;
 const CLOSE: i32 = 2;
 const FOLDER_BACK: i32 = 3;
 const HIDDEN_TOGGLE: i32 = 4;
+const FOLDER_NAME: i32 = 5;
 const TILES: i32 = 100;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +64,7 @@ pub struct Drawer {
     /// A tile's menu to show (the tile and the screen point), then the one showing.
     ask: Option<(usize, windows::Win32::Foundation::POINT)>,
     tile_menu: Option<crate::tile_menu::TileMenu>,
+    naming: crate::folder_name::FolderName,
 }
 
 /// Every app (not folder) in `nodes`, folders' included.
@@ -86,6 +90,14 @@ impl Drawer {
             blink_at: None,
             ask: None,
             tile_menu: None,
+            naming: Default::default(),
+        }
+    }
+
+    /// Keeps a name being typed (Enter, another press, leaving).
+    fn commit_name(&mut self) {
+        if self.naming.active() && self.naming.commit(&self.field, &self.store, "apps-layout.json") {
+            self.reload_tiles();
         }
     }
 
@@ -176,6 +188,9 @@ impl PanelContent for Drawer {
     }
 
     fn text_changed(&mut self) {
+        if self.naming.active() {
+            return;
+        }
         let mut field = self.field.borrow_mut();
         if !field.composing() && !field.committed().is_empty() {
             let text = field.committed().to_owned();
@@ -220,16 +235,19 @@ impl PanelContent for Drawer {
         let Some(menu) = self.tile_menu.take() else { return };
         match menu.apply(&self.store, id) {
             crate::tile_menu::TileChange::None => {}
-            // ponytail: the folder opens; typing its name in place comes with the folder name field.
+            // The folder opens with its name ready to type.
             crate::tile_menu::TileChange::Rename(folder) => {
                 self.reload_tiles();
-                self.folder = Some(folder);
+                self.folder = Some(folder.clone());
+                let name = self.tiles.iter().find(|t| t.key == folder).and_then(|t| t.name.clone()).unwrap_or_default();
+                self.naming.begin(&self.field, self.window, &folder, &name);
             }
             _ => self.reload_tiles(),
         }
     }
 
     fn left(&mut self) {
+        self.commit_name();
         otb_widgets::text_field_host::set_focus(&mut self.field.borrow_mut(), HWND(self.window as *mut _), false, now_ms());
         self.blink_at = None;
     }
@@ -290,7 +308,12 @@ impl PanelContent for Drawer {
         let line = if focused { Color::new(0x8D as f32 / 255.0, 0xB7 as f32 / 255.0, 1.0, 1.0) } else { Color::new(0x7F as f32 / 255.0, 0x8B as f32 / 255.0, 0x9B as f32 / 255.0, 0x50 as f32 / 255.0) };
         p.outline(Rect::from_ltrb(field.left + 0.5, field.top + 0.5, field.right - 0.5, field.bottom - 0.5), 21.5, 1.0, line)?;
         p.named("search", Point::new(field.left + 27.0, (field.top + field.bottom) / 2.0), 18.0, ink, None)?;
-        p.text_field(&mut self.field.borrow_mut(), Rect::from_ltrb(field.left + 46.0, field.top, field.right - 40.0, field.bottom), 14.0, ink, &otb_i18n::t("앱, 설정 및 파일 검색"), soft)?;
+        let words = Rect::from_ltrb(field.left + 46.0, field.top, field.right - 40.0, field.bottom);
+        if self.naming.active() {
+            crate::folder_name::FolderName::draw_placeholder(p, words, soft)?;
+        } else {
+            p.text_field(&mut self.field.borrow_mut(), words, 14.0, ink, &otb_i18n::t("앱, 설정 및 파일 검색"), soft)?;
+        }
         p.spot(SEARCH, field);
         let mut top = TOP + HEADER + HEADER_GAP;
         let bottom = search_top - 16.0;
@@ -298,7 +321,12 @@ impl PanelContent for Drawer {
             let back = Rect::from_ltrb(LEFT + 6.0, top, LEFT + 42.0, top + 42.0);
             p.press(FOLDER_BACK, back, |p| p.named("back", Point::new(back.left + 18.0, top + 21.0), 20.0, ink, None))?;
             let name = self.tiles.iter().find(|t| t.key == key).and_then(|t| t.name.clone()).unwrap_or_else(|| otb_i18n::t("폴더"));
-            p.label(&name, 16.0, 600, TextAlign::Leading, Rect::from_ltrb(LEFT + 51.0, top + 1.0, right - 6.0, top + 41.0), ink)?;
+            let heading = Rect::from_ltrb(LEFT + 51.0, top + 1.0, right - 6.0, top + 41.0);
+            if self.naming.active() {
+                self.naming.draw(p, &self.field, heading, ink, soft)?;
+            } else {
+                p.press(FOLDER_NAME, heading, |p| p.label(&name, 16.0, 600, TextAlign::Leading, heading, ink))?;
+            }
             top += 50.0;
         }
         let columns = COLUMNS.min(((p.width - 64.0) / 104.0).floor() as usize).max(1);
@@ -332,6 +360,10 @@ impl PanelContent for Drawer {
     }
 
     fn back(&mut self) -> bool {
+        if self.naming.active() {
+            self.naming.cancel(&self.field);
+            return true;
+        }
         if self.folder.take().is_some() {
             self.scroll = 0.0;
             return true;
@@ -339,8 +371,28 @@ impl PanelContent for Drawer {
         false
     }
 
+    fn key(&mut self, vk: u16) -> bool {
+        if self.naming.active() && vk == windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN.0 {
+            self.commit_name();
+            return true;
+        }
+        false
+    }
+
     fn pressed(&mut self, id: i32) {
+        if id != FOLDER_NAME {
+            self.commit_name();
+        }
         match id {
+            FOLDER_NAME => {
+                if let Some(key) = self.folder.clone()
+                    && !self.naming.active()
+                    && self.store.writable()
+                {
+                    let name = self.tiles.iter().find(|t| t.key == key).and_then(|t| t.name.clone()).unwrap_or_default();
+                    self.naming.begin(&self.field, self.window, &key, &name);
+                }
+            }
             SEARCH => {
                 self.requests.push(DrawerRequest::Search(String::new()));
                 self.close = true;

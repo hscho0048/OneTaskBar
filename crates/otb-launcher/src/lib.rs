@@ -8,6 +8,7 @@ pub mod calendar;
 pub mod catalog_refresh;
 pub mod detail;
 pub mod drawer;
+pub mod folder_name;
 pub mod fullscreen;
 pub mod gallery;
 pub mod hud;
