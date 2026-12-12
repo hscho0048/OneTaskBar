@@ -10,6 +10,10 @@
 //! ~44 MB for a 4K window kept until the window came back). While the window is minimised a half-size GPU copy (a
 //! quarter of the whole) is kept for the way back; it goes when the window opens or is let go.
 //!
+//! Opening the minimised window from this app (the dock, the switcher, the overview, a widget's player) goes through
+//! [`MediaFlight::prepare_restore`]: the owner hands [`MediaFlight::kept`] to `otb_dock::actions`, which queues such a
+//! window instead of restoring it.
+//!
 //! ponytail: the capsule does not bump as the window arrives (C++'s `receive` hook).
 
 use std::cell::RefCell;
@@ -247,6 +251,11 @@ impl MediaFlight {
 
     pub fn flying(&self) -> bool {
         self.flying
+    }
+
+    /// The window whose picture is kept for the way back (it is minimised, folded into the capsule).
+    pub fn kept(&self) -> Option<HWND> {
+        self.held.filter(|_| self.picture.is_some())
     }
 
     pub fn holds(&self, window: HWND) -> bool {

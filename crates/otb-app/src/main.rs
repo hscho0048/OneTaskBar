@@ -1096,9 +1096,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                             }
                         }
                     }
-                    otb_desktop::widgets::Action::OpenApp(app) => {
-                        otb_desktop::catalog::launch(&format!("app:{app}"));
-                    }
+                    otb_desktop::widgets::Action::OpenApp(app) => otb_dock::actions::open_app(&app),
                     otb_desktop::widgets::Action::PickApp(id) => {
                         if app_picker.is_none() {
                             app_picker = otb_launcher::Panel::new(&comp, "One TaskBar \u{b7} 앱 고르기", 28.0, otb_launcher::PanelStyle::Launcher, otb_launcher::app_picker::AppPicker::default())
@@ -1196,6 +1194,13 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
         }
         if let Some(flying) = &mut flight {
             let feed = FlightFeed { bar: now_bar.as_ref(), on: flight_on };
+            // Windows this app opened that the flight folded: out of the capsule again, or as usual.
+            for window in otb_dock::actions::take_flight_restores() {
+                let window = windows::Win32::Foundation::HWND(window as *mut _);
+                if !flying.prepare_restore(&comp, &feed, window) {
+                    otb_dock::actions::bring_forward(window);
+                }
+            }
             let app = now_bar.as_ref().map_or(String::new(), |b| b.playing_app().to_owned());
             if app != flight_app {
                 flight_app = app;
@@ -1212,6 +1217,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                 device.trim();
                 comp.trim();
             }
+            otb_dock::actions::set_flight_kept(flying.kept());
         }
         if let Some(panel) = &mut settings_window {
             panel.frame(&mut comp, &device);
@@ -1739,7 +1745,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             pacer.wait_frame();
             continue;
         }
-        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(start_panel.as_ref().and_then(|p| p.next_wake())).chain(search_panel.as_ref().and_then(|p| p.next_wake())).chain(drawer.as_ref().and_then(|p| p.next_wake())).chain(detail.as_ref().and_then(|p| p.next_wake())).chain(overview.as_ref().and_then(|p| p.next_wake())).chain(gallery.as_ref().and_then(|p| p.next_wake())).chain(app_picker.as_ref().and_then(|p| p.next_wake())).chain(fullscreen.as_ref().and_then(|p| p.next_wake())).chain(settings_window.as_ref().and_then(|p| p.next_wake())).chain(icon_editor.as_ref().and_then(|p| p.next_wake())).chain(flight.as_ref().and_then(|f| f.next_wake())).chain(switcher.as_ref().and_then(|p| p.next_wake())).chain(banners.as_ref().and_then(|b| b.next_wake())).chain(buds_popup.as_ref().and_then(|p| p.next_wake())).chain(hud.as_ref().and_then(|h| h.next_wake())).chain(now_bar.as_ref().and_then(|b| b.next_wake())).chain(chips.as_ref().and_then(|c| c.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).min();
+        let next = std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).filter_map(Dock::next_wake).chain(top_bar.as_ref().and_then(|b| b.next_wake())).chain(island.as_ref().and_then(|i| i.next_wake())).chain(calendar.as_ref().and_then(|c| c.next_wake())).chain(quick.as_ref().and_then(|q| q.next_wake())).chain(notice_panel.as_ref().and_then(|n| n.next_wake())).chain(start_panel.as_ref().and_then(|p| p.next_wake())).chain(search_panel.as_ref().and_then(|p| p.next_wake())).chain(drawer.as_ref().and_then(|p| p.next_wake())).chain(detail.as_ref().and_then(|p| p.next_wake())).chain(overview.as_ref().and_then(|p| p.next_wake())).chain(gallery.as_ref().and_then(|p| p.next_wake())).chain(app_picker.as_ref().and_then(|p| p.next_wake())).chain(fullscreen.as_ref().and_then(|p| p.next_wake())).chain(settings_window.as_ref().and_then(|p| p.next_wake())).chain(icon_editor.as_ref().and_then(|p| p.next_wake())).chain(flight.as_ref().and_then(|f| f.next_wake())).chain(switcher.as_ref().and_then(|p| p.next_wake())).chain(banners.as_ref().and_then(|b| b.next_wake())).chain(buds_popup.as_ref().and_then(|p| p.next_wake())).chain(hud.as_ref().and_then(|h| h.next_wake())).chain(now_bar.as_ref().and_then(|b| b.next_wake())).chain(chips.as_ref().and_then(|c| c.next_wake())).chain(hook_due.map(|at| at.saturating_duration_since(std::time::Instant::now()))).chain(otb_dock::actions::flight_restores_pending().then_some(std::time::Duration::ZERO)).min();
         let mut wait = next.map_or(INFINITE, |w| w.min(Duration::from_secs(3600)).as_millis() as u32);
         if tray_pending.is_some() {
             // Waiting for the revealed taskbar's rescan.

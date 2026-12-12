@@ -4,6 +4,7 @@
 //! Programs start through `ShellExecuteExW` with the stored path only (no command line is put together); a packaged
 //! app starts as `shell:AppsFolder\<AUMID>`. Starting runs on its own thread: the shell takes a few hundred ms.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,27 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::state::DockItem;
+
+thread_local! {
+    /// The window the media flight folded into the capsule (0 for none), told by the owner each turn.
+    static FLIGHT_KEPT: Cell<isize> = const { Cell::new(0) };
+    /// Windows to open through the flight (`restoringWindow`), for the owner's turn.
+    static FLIGHT_RESTORES: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The owner tells which window the flight keeps a picture of.
+pub fn set_flight_kept(window: Option<HWND>) {
+    FLIGHT_KEPT.with(|k| k.set(window.map_or(0, |w| w.0 as isize)));
+}
+
+/// The windows asked to open since the last look that the flight should open out of the capsule.
+pub fn take_flight_restores() -> Vec<isize> {
+    FLIGHT_RESTORES.with(|r| std::mem::take(&mut *r.borrow_mut()))
+}
+
+pub fn flight_restores_pending() -> bool {
+    FLIGHT_RESTORES.with(|r| !r.borrow().is_empty())
+}
 
 /// A second press while an app is still opening its first window must not start it twice.
 const LAUNCH_GUARD: Duration = Duration::from_secs(6);
@@ -81,6 +103,17 @@ pub fn launch(file: String, elevated: bool) {
 /// Brings `window` to the front, restoring it if minimised; joins the foreground thread's input when refused.
 // ponytail: no Task Manager restart path yet.
 pub fn activate_window(window: HWND) {
+    // The window the flight folded opens out of the capsule again: the owner does that on its turn.
+    // SAFETY: a plain window query.
+    if window.0 as isize == FLIGHT_KEPT.with(Cell::get) && window.0 as isize != 0 && unsafe { IsIconic(window) }.as_bool() {
+        FLIGHT_RESTORES.with(|r| r.borrow_mut().push(window.0 as isize));
+        return;
+    }
+    bring_forward(window);
+}
+
+/// [`activate_window`] without the flight's way back (the owner's fallback when the flight declines).
+pub fn bring_forward(window: HWND) {
     // An administrator window comes forward only through the elevated helper, when that support is on.
     if otb_shell::admin::activate(window.0 as isize) {
         return;
@@ -102,6 +135,24 @@ pub fn activate_window(window: HWND) {
         if attached {
             let _ = AttachThreadInput(ours, theirs, false);
         }
+    }
+}
+
+/// `MediaCard::OpenApp`: the playing app's window comes forward (out of the capsule when the flight folded it), else
+/// the app starts.
+pub fn open_app(app_id: &str) {
+    let wanted = app_id.to_lowercase();
+    if wanted.is_empty() {
+        return;
+    }
+    let found = crate::app_windows::list_app_windows(false).into_iter().find(|w| {
+        let exe = std::path::Path::new(&w.executable).file_name().map(|f| f.to_string_lossy().to_lowercase()).unwrap_or_default();
+        w.app_id.to_lowercase() == wanted || exe == wanted
+    });
+    match found {
+        Some(w) => activate_window(HWND(w.handle as *mut _)),
+        None if wanted.contains('\\') || wanted.ends_with(".exe") => launch(app_id.to_owned(), false),
+        None => launch(format!("shell:AppsFolder\\{app_id}"), false),
     }
 }
 
