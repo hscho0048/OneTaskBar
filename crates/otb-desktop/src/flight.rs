@@ -209,6 +209,9 @@ pub struct MediaFlight {
     pulse: Option<Instant>,
     /// A flight landed since the owner last asked (it trims the device then).
     landed: bool,
+    /// The last folded window, its half-size picture and frame, for the way back: kept apart from the held window,
+    /// which moves on to the next window in front (Windows brings one forward as a window minimises).
+    kept: Option<(HWND, ID2D1Bitmap, RECT)>,
     /// The window in front is looked at again once a flight lands: one opened by a restore came to the front while it
     /// flew (unheard then), and Windows' animation came back for it on landing. Without this every second minimise
     /// went by unflown.
@@ -250,6 +253,7 @@ impl MediaFlight {
             waiting: 0,
             pulse: None,
             landed: false,
+            kept: None,
             reobserve: false,
             slowest: 0.0,
             frames: 0,
@@ -270,9 +274,9 @@ impl MediaFlight {
         self.flying
     }
 
-    /// The window whose picture is kept for the way back (it is minimised, folded into the capsule).
+    /// The window whose picture is kept for the way back (it is minimised, folded into the capsule or its icon).
     pub fn kept(&self) -> Option<HWND> {
-        self.held.filter(|_| self.picture.is_some())
+        self.kept.as_ref().map(|(w, ..)| *w)
     }
 
     pub fn holds(&self, window: HWND) -> bool {
@@ -302,6 +306,7 @@ impl MediaFlight {
                 Event::Minimizing(w) => {
                     let window = HWND(w as *mut _);
                     if self.held != Some(window) || self.armed != Some(window) || !hooks.enabled() {
+                        tracing::info!(target: "flight", held = self.held == Some(window), armed = self.armed == Some(window), "minimise not flown");
                         continue;
                     }
                     // Where it was as it went (it may have moved since it came to the front).
@@ -367,6 +372,11 @@ impl MediaFlight {
             && (gone || !hooks.media(held))
         {
             self.let_go();
+        }
+        // The kept window back in front some other way: its picture is not needed any more.
+        // SAFETY: a plain window query.
+        if self.kept.as_ref().is_some_and(|(w, ..)| *w == window) && !unsafe { IsIconic(window) }.as_bool() {
+            self.kept = None;
         }
         // SAFETY: as above.
         if window.0.is_null() || unsafe { IsIconic(window) }.as_bool() || !hooks.media(window) {
@@ -517,6 +527,7 @@ impl MediaFlight {
             return false;
         }
         self.armed = Some(window);
+        tracing::info!(target: "flight", "arm");
         true
     }
 
@@ -553,14 +564,34 @@ impl MediaFlight {
         if self.flying && self.restore && self.held == Some(window) {
             return true;
         }
-        // SAFETY: a plain window query.
-        if self.held != Some(window) || self.picture.is_none() || !unsafe { IsIconic(window) }.as_bool() || !hooks.enabled() {
+        let Some((_, picture, bounds)) = self.kept.clone().filter(|(w, ..)| *w == window) else {
+            tracing::info!(target: "flight", "restore-prepare: no picture kept for this window");
+            return false;
+        };
+        // SAFETY: plain window queries.
+        if !unsafe { IsWindow(Some(window)) }.as_bool() {
+            self.kept = None;
             return false;
         }
-        // The animation off again for the way back (it was put back as the window folded).
+        // SAFETY: as above.
+        if !unsafe { IsIconic(window) }.as_bool() || !hooks.enabled() {
+            return false;
+        }
+        // The flight takes the kept window up again (the one held meanwhile is let go), with its picture.
+        if self.held != Some(window) {
+            self.let_go();
+            let Ok(plane) = Surface::new(comp, "One TaskBar \u{b7} 미디어 전환", true, false) else { return false };
+            self.plane = Some(plane);
+            self.held = Some(window);
+        }
+        (self.picture, self.seen.bounds) = (Some(picture), bounds);
+        self.kept = None;
+        // Windows' animation off before the window is restored (`open` restores it as the flight ends).
         if !self.arm(window) {
+            tracing::info!(target: "flight", "restore-prepare: transitions not switched off");
             return false;
         }
+        tracing::info!(target: "flight", "restore-prepare");
         // SAFETY: a plain monitor query.
         let monitor = unsafe { MonitorFromRect(&self.seen.bounds, MONITOR_DEFAULTTONEAREST) };
         match hooks.target_for(window, monitor) {
@@ -576,9 +607,12 @@ impl MediaFlight {
         if self.flying {
             self.land();
         }
-        if self.plane.is_none() || self.thumbnail == 0 || (restoring && self.picture.is_none()) {
+        // A restore draws its kept picture only: no live thumbnail is needed.
+        if self.plane.is_none() || (!restoring && self.thumbnail == 0) || (restoring && self.picture.is_none()) {
+            tracing::info!(target: "flight", restoring, "start refused");
             return false;
         }
+        tracing::info!(target: "flight", restoring, ?capsule, "start");
         self.pulse = None;
         self.restore = restoring;
         self.window_bounds = self.seen.bounds;
@@ -794,7 +828,13 @@ impl MediaFlight {
         self.disarm();
         self.landed = true;
         self.reobserve = true;
-        tracing::info!(target: "flight", "{}, slowest frame {:.1} ms, {} frames", if self.restore { "opened" } else { "folded" }, self.slowest, self.frames);
+        // A fold's picture (halved on its last frame) waits for the way back apart from the held window.
+        if !self.restore
+            && let (Some(window), Some(picture)) = (self.held, self.picture.take())
+        {
+            self.kept = Some((window, picture, self.window_bounds));
+        }
+        tracing::info!(target: "flight", "land: {}, slowest frame {:.1} ms, {} frames", if self.restore { "opened" } else { "folded" }, self.slowest, self.frames);
     }
 }
 

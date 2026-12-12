@@ -847,6 +847,7 @@ impl Dock {
 
     /// An auto-hidden dock comes out (a window flies into one of its icons); it slides away again as after a visit.
     pub fn reveal(&mut self) {
+        tracing::info!(target: "flight", auto_hide = self.auto_hide, away = self.away, "dock reveal");
         if self.auto_hide && self.away {
             self.reveal_pending = true;
         }
@@ -856,9 +857,11 @@ impl Dock {
         self.column(self.layout.more_x)
     }
 
-    /// A cell of the apps pill on screen (pixels) from its DIP position along the row (`Dock::AppColumn`).
+    /// A cell of the apps pill on screen (pixels) from its DIP position along the row (`Dock::AppColumn`): from the
+    /// pill's laid-out place, so a dock slid away (its window off at the edge) still answers where it shows.
     fn column(&self, along: f32) -> Option<RECT> {
-        let mut key = self.window_rect(Piece::Apps)?;
+        let laid = self.boxes.as_ref().and_then(|b| b.iter().find(|(p, _)| *p == Piece::Apps).map(|(_, r)| *r));
+        let mut key = laid.or_else(|| self.window_rect(Piece::Apps))?;
         let scale = self.surfaces.surface(Piece::Apps).scale();
         let (at, length) = ((along * scale) as i32, (self.layout.pitch * scale) as i32);
         if self.layout.vertical {

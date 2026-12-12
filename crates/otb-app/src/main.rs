@@ -44,7 +44,25 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PWSTR};
 
 fn main() {
-    let _ = tracing_subscriber::fmt().with_writer(std::io::stderr).try_init();
+    // An installed copy has no console: what it logs goes to native.log in its data folder. Appended (a second start,
+    // as --settings or --stop, must not cut the running copy's log), begun again past 4 MiB.
+    let log = DataStore::from_env().data_dir().join("native.log");
+    if std::fs::metadata(&log).is_ok_and(|m| m.len() > 4 * 1024 * 1024) {
+        let _ = std::fs::remove_file(&log);
+    }
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(&log).ok();
+    match file {
+        Some(file) if std::io::IsTerminal::is_terminal(&std::io::stderr()) => {
+            drop(file);
+            let _ = tracing_subscriber::fmt().with_writer(std::io::stderr).try_init();
+        }
+        Some(file) => {
+            let _ = tracing_subscriber::fmt().with_ansi(false).with_writer(std::sync::Mutex::new(file)).try_init();
+        }
+        None => {
+            let _ = tracing_subscriber::fmt().with_writer(std::io::stderr).try_init();
+        }
+    }
     std::process::exit(run());
 }
 
