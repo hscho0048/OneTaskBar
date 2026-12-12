@@ -212,9 +212,8 @@ impl Default for DockSettings {
 }
 
 impl DockSettings {
-    /// The dock's material style. The dock stays the pale frosted glass in dark mode too; it turns dark only when
-    /// chosen on its own (`SeparateDockTheme` with `DockTheme` 2, or 0 following a dark Windows). C++ followed the
-    /// app's mode (plan §9.1, the user's choice).
+    /// The dock's material style. The dock follows the app's theme, as the panels (the same frosted glass: a pale dock
+    /// on a dark desktop stood out grey); a theme of its own (`SeparateDockTheme` with `DockTheme`) still wins.
     pub fn theme_style(&self, windows: WindowsLook) -> ThemeStyle {
         let follow = |mode: i32| mode == 2 || (mode != 1 && windows.apps_dark);
         ThemeStyle {
@@ -223,7 +222,7 @@ impl DockSettings {
             dark: follow(self.ui_theme),
             // Light panels are white frosted glass: dark words on them (the ink's light-glass branch).
             day: !follow(self.ui_theme),
-            dock_dark: self.dock_theme.is_some_and(follow),
+            dock_dark: follow(self.dock_theme.unwrap_or(self.ui_theme)),
             dock_outline: self.dock_outline,
             ..ThemeStyle::default()
         }
@@ -385,13 +384,17 @@ mod tests {
     }
 
     #[test]
-    fn the_dock_stays_pale_in_dark_mode_and_its_ink_reads_on_the_fill() {
+    fn the_dock_follows_the_app_theme_and_its_ink_reads_on_the_fill() {
         let dark = WindowsLook { apps_dark: true, system_dark: true, transparency: true };
-        let pale = DockSettings::default().theme_style(dark);
-        assert!(pale.dark && !pale.dock_dark, "dark app, pale dock");
+        let follows = DockSettings::default().theme_style(dark);
+        assert!(follows.dark && follows.dock_dark, "dark app, dark dock");
+        assert!(!DockSettings::dark_ink(follows, dark), "light words on the dark dock");
+        let pale = DockSettings::from_json(&json!({"SeparateDockTheme": true, "DockTheme": 1})).theme_style(dark);
+        assert!(pale.dark && !pale.dock_dark, "a pale dock chosen on its own");
+        assert!(!DockSettings::default().theme_style(WindowsLook::default()).dock_dark, "light app, pale dock");
         let chosen = DockSettings::from_json(&json!({"SeparateDockTheme": true, "DockTheme": 0, "DockOutline": true})).theme_style(dark);
         assert!(chosen.dock_dark && chosen.dock_outline, "a dock theme of its own follows Windows");
-        assert!(!DockSettings::from_json(&json!({"DockTheme": 2})).theme_style(dark).dock_dark, "DockTheme alone is ignored");
+        assert!(DockSettings::from_json(&json!({"DockTheme": 1})).theme_style(dark).dock_dark, "DockTheme alone is ignored: the app's");
         // Blurred desktop: words dark on the pale dock. Transparency off on a dark shell: the plate sits on black.
         assert!(DockSettings::dark_ink(pale, dark));
         assert!(!DockSettings::dark_ink(pale, WindowsLook { transparency: false, ..dark }));

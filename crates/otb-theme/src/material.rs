@@ -114,7 +114,7 @@ pub fn on_ink_color(style: ThemeStyle, alpha: f32) -> Color {
 }
 
 /// How much the frosted tint covers what lies behind (`--glass-frosted-alpha`).
-pub const FROSTED_ALPHA: f32 = 0.55;
+pub const FROSTED_ALPHA: f32 = 0.40;
 
 /// The frosted glass tint (the note-taking app's frosted mode, `--glass-frosted-bg`): white by day, deep teal at night.
 #[inline]

@@ -54,9 +54,45 @@ fn slot(piece: Piece) -> usize {
     }
 }
 
+/// Where each app window shown on the dock minimises to: its app's icon on screen (pixels).
+type MinRects = Rc<RefCell<Vec<(isize, RECT)>>>;
+
+/// `HSHELL_GETMINRECT`: the shell asks where a window minimises to (`lParam` a `SHELLHOOKINFO`).
+const HSHELL_GETMINRECT: usize = 4;
+
+/// Answers `HSHELL_GETMINRECT` with the window's dock icon; false (left to the taskbar) when the window is not on the
+/// dock or the record cannot be written here.
+fn answer_min_rect(info: isize, rects: &MinRects) -> bool {
+    use windows::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualQuery};
+    use windows::Win32::UI::WindowsAndMessaging::SHELLHOOKINFO;
+    if info == 0 {
+        return false;
+    }
+    // The record must be writable memory of this process (a registered message carries no marshalling guarantee).
+    let mut region = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: a query about an address; nothing is read from it.
+    let queried = unsafe { VirtualQuery(Some(info as *const _), &mut region, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    let end = region.BaseAddress as usize + region.RegionSize;
+    if queried == 0 || region.State != MEM_COMMIT || (region.Protect != PAGE_READWRITE && region.Protect != PAGE_EXECUTE_READWRITE) || (info as usize) + size_of::<SHELLHOOKINFO>() > end {
+        return false;
+    }
+    // SAFETY: committed, writable memory of this process large enough for the record (checked above).
+    unsafe {
+        let record = &mut *(info as *mut SHELLHOOKINFO);
+        match rects.borrow().iter().find(|(w, _)| *w == record.hwnd.0 as isize) {
+            Some((_, rect)) => {
+                record.rc = *rect;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 /// Routes a piece's pointer messages into `queue` (and asks for its leave notice).
-fn route(surfaces: &mut DockSurfaces, piece: Piece, queue: &Queue, shell_hook: u32) {
+fn route(surfaces: &mut DockSurfaces, piece: Piece, queue: &Queue, shell_hook: u32, min_rects: &MinRects) {
     let queue = Rc::clone(queue);
+    let min_rects = Rc::clone(min_rects);
     let hwnd = surfaces.surface(piece).hwnd();
     let mut tracking = false;
     surfaces.set_message_handler(
@@ -65,6 +101,10 @@ fn route(surfaces: &mut DockSurfaces, piece: Piece, queue: &Queue, shell_hook: u
             let (x, y) = ((l.0 & 0xFFFF) as i16 as i32, ((l.0 >> 16) & 0xFFFF) as i16 as i32);
             // Window created / destroyed / activated / retitled / flashing (`RegisterShellHookWindow`).
             if msg == shell_hook && shell_hook != 0 {
+                // Answered now: a window minimising flies into its dock icon.
+                if _w.0 == HSHELL_GETMINRECT {
+                    return Some(LRESULT(isize::from(answer_min_rect(l.0, &min_rects))));
+                }
                 queue.borrow_mut().push((piece, msg, _w.0 as i32, 0));
                 return Some(LRESULT(0));
             }
@@ -174,6 +214,7 @@ pub struct Dock {
     windows_dirty: bool,
     shell_hook: u32,
     window_cache: AppWindowCache,
+    min_rects: MinRects,
     /// The pieces' places when present (from the last show), for the slide in and out.
     boxes: Option<[(Piece, RECT); 3]>,
     /// The dock's own auto-hide (with the Windows taskbar set to hide).
@@ -218,10 +259,11 @@ impl Dock {
     pub fn new(comp: &WinComp, style: ThemeStyle, monitor: HMONITOR, metrics: DockMetrics, inputs: DockInputs, motion: MotionStyle) -> WinResult<Self> {
         let mut surfaces = DockSurfaces::new(comp, style)?;
         let queue: Queue = Rc::default();
+        let min_rects: MinRects = Rc::default();
         // SAFETY: registers (or looks up) the shell hook message name.
         let shell_hook = unsafe { RegisterWindowMessageW(w!("SHELLHOOK")) };
         for piece in PIECES {
-            route(&mut surfaces, piece, &queue, shell_hook);
+            route(&mut surfaces, piece, &queue, shell_hook, &min_rects);
         }
         let hwnds = PIECES.map(|p| surfaces.surface(p).hwnd());
         // SAFETY: the apps window gets the shell's window notices; deregistered in `Drop`.
@@ -268,6 +310,7 @@ impl Dock {
             runtime_order: Vec::new(),
             windows_dirty: false,
             shell_hook,
+            min_rects,
             window_cache: AppWindowCache::default(),
             boxes: None,
             auto_hide: false,
@@ -419,6 +462,7 @@ impl Dock {
         self.surfaces.set_keep_hidden(false);
         self.boxes = Some(boxes);
         self.reserve_band();
+        self.refresh_min_rects();
         if !self.away && self.auto_hide {
             self.hide_at = Some(Instant::now() + Duration::from_millis(crate::auto_hide::HIDE_DELAY_MS));
         }
@@ -436,6 +480,7 @@ impl Dock {
             edge.hide();
         }
         self.away = false;
+        self.refresh_min_rects();
         self.hide_at = None;
         self.presence = Tween::default();
         self.surfaces.hide();
@@ -499,6 +544,7 @@ impl Dock {
             }
         }
         self.dirty[1] = true;
+        self.refresh_min_rects();
         Ok(())
     }
 
@@ -586,6 +632,7 @@ impl Dock {
         if away {
             // Back where it was: placed, not shown, nothing running, only the strip.
             self.away = true;
+            self.refresh_min_rects();
         }
         self.show(comp, device)?;
         if away {
@@ -694,6 +741,7 @@ impl Dock {
         }
         self.hide_at = None;
         self.away = true;
+        self.refresh_min_rects();
         self.close_popups();
         self.presence.start(0.0, 0.16, 1.0, true);
     }
@@ -704,6 +752,7 @@ impl Dock {
             return;
         }
         self.away = false;
+        self.refresh_min_rects();
         if let Some(edge) = &self.edge {
             edge.hide();
         }
@@ -743,6 +792,28 @@ impl Dock {
     }
 
     /// The "more" key on screen (pixels), where the hidden apps panel stands beside (`Dock::MoreKey`).
+    /// Each app window's minimise target: its app's icon (the "more" key for a hidden app). While the dock is away,
+    /// the same place flattened onto the screen edge it comes back from.
+    fn refresh_min_rects(&self) {
+        let mut table = Vec::new();
+        let more = self.more_key();
+        for (i, item) in self.items.iter().enumerate() {
+            let target = if i < self.layout.visible { self.column(self.layout.item_x(i)) } else { more };
+            let Some(mut rect) = target else { continue };
+            if self.away {
+                let m = self.metrics.monitor;
+                match self.metrics.edge {
+                    crate::layout::Edge::Bottom => rect = RECT { top: m.bottom - 2, bottom: m.bottom, ..rect },
+                    crate::layout::Edge::Top => rect = RECT { top: m.top, bottom: m.top + 2, ..rect },
+                    crate::layout::Edge::Left => rect = RECT { left: m.left, right: m.left + 2, ..rect },
+                    crate::layout::Edge::Right => rect = RECT { left: m.right - 2, right: m.right, ..rect },
+                }
+            }
+            table.extend(item.windows.iter().map(|&w| (w as isize, rect)));
+        }
+        *self.min_rects.borrow_mut() = table;
+    }
+
     fn more_key(&self) -> Option<RECT> {
         self.column(self.layout.more_x)
     }
@@ -1366,6 +1437,22 @@ impl Drop for Dock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `HSHELL_GETMINRECT`: a window on the dock gets its icon, others and a bad record are left to the taskbar.
+    #[test]
+    fn a_minimising_window_is_given_its_dock_icon() {
+        use windows::Win32::UI::WindowsAndMessaging::SHELLHOOKINFO;
+        let icon = RECT { left: 600, top: 904, right: 650, bottom: 948 };
+        let rects: MinRects = Rc::new(RefCell::new(vec![(0x1234, icon)]));
+        let mut info = Box::new(SHELLHOOKINFO { hwnd: HWND(0x1234 as *mut _), rc: RECT::default() });
+        assert!(answer_min_rect(&raw mut *info as isize, &rects));
+        assert_eq!(info.rc, icon);
+        let mut other = Box::new(SHELLHOOKINFO { hwnd: HWND(0x9999 as *mut _), rc: RECT::default() });
+        assert!(!answer_min_rect(&raw mut *other as isize, &rects));
+        assert_eq!(other.rc, RECT::default());
+        assert!(!answer_min_rect(0, &rects));
+        assert!(!answer_min_rect(16, &rects), "an unmapped address is never written");
+    }
     use crate::layout::{ClockMode, PowerSlot};
     use crate::state::Pin;
     use otb_gfx::ComApartment;
