@@ -11,8 +11,9 @@
 //!   from 12 % in 135 ms; its rows follow one after another (`RevealRow`).
 //!
 //! Appear and Rise leave the same way: the content shrinks to .985, sinks 12 DIP and fades in 145 ms. The window
-//! wakes the owner only while something moves. ponytail: the Fluid UI's unfold, the liquid lights and the edge
-//! refraction come with the Fluid style; `OpenReplacing` with the quick settings pages.
+//! wakes the owner only while something moves. With the Fluid look the plate is its field (the slant and three
+//! pools of light) with the iridescent rim (`otb_theme::material`). ponytail: the Fluid UI's unfold, the rim's slow turn
+//! and the edge refraction; `OpenReplacing` with the quick settings pages.
 
 use std::cell::RefCell;
 use std::collections::HashMap;

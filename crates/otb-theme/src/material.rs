@@ -318,6 +318,60 @@ pub fn stroke_shape(
     stroke_g2_with_brush(dc, rect, shape, stroke_width, &brush_iface)
 }
 
+fn rgba(a: u8, r: u8, g: u8, b: u8) -> Color {
+    Color::from_rgba8(r, g, b, a)
+}
+
+/// The Fluid field (`fluid_look::Field`): the slant of slate teal, plum and ember (peach by day) over the plate, with
+/// three soft pools of light, filling `shape` over `rect` at `alpha`.
+fn fluid_field(dc: &mut DrawCtx<'_>, day: bool, rect: Rect, shape: CornerShape, alpha: f32) -> WinResult<()> {
+    use windows::Win32::Graphics::Direct2D::D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES;
+    let (w, h) = (rect.width().max(1.0), rect.height().max(1.0));
+    let slant: [(f32, Color); 4] = if day {
+        [(0.0, rgba(255, 233, 170, 136)), (0.38, rgba(255, 236, 188, 168)), (0.68, rgba(255, 236, 184, 164)), (1.0, rgba(255, 238, 206, 192))]
+    } else {
+        [(0.0, rgba(255, 36, 68, 82)), (0.38, rgba(255, 36, 38, 52)), (0.68, rgba(255, 62, 42, 58)), (1.0, rgba(255, 100, 54, 40))]
+    };
+    // Ember up on the right, teal up on the left, peach low on the left: (x, y, across, down, a, r, g, b).
+    type Pool = (f32, f32, f32, f32, u8, u8, u8, u8);
+    const DAY: [Pool; 3] = [(0.98, 0.08, 0.92, 0.56, 140, 244, 241, 232), (0.02, 0.22, 0.74, 0.46, 120, 226, 128, 76), (0.12, 0.92, 0.82, 0.44, 100, 230, 140, 104)];
+    const NIGHT: [Pool; 3] = [(0.94, 0.1, 0.8, 0.46, 120, 184, 98, 60), (0.04, 0.04, 0.66, 0.34, 90, 68, 134, 148), (0.08, 0.94, 0.74, 0.42, 84, 164, 120, 96)];
+    dc.geom_cache.bind_generation(dc.generation);
+    let geom = dc.geom_cache.get_or_build(dc.factory, rect, shape)?;
+    let base = build_linear_gradient(dc.ctx, &slant, (0.0, 0.0), (w, h), alpha)?;
+    let _tx = TransformGuard::translate(dc.ctx, rect.left, rect.top);
+    // SAFETY: `geom` is origin-aligned and `_tx` places it; the brushes belong to `ctx`.
+    unsafe {
+        dc.ctx.FillGeometry(&geom, &base, None);
+        let rt: ID2D1RenderTarget = dc.ctx.cast()?;
+        for (x, y, across, down, a, r, g, b) in if day { DAY } else { NIGHT } {
+            let stops = [
+                D2D1_GRADIENT_STOP { position: 0.0, color: to_d2d_color(rgba(a, r, g, b)) },
+                D2D1_GRADIENT_STOP { position: 0.55, color: to_d2d_color(rgba(a / 2, r, g, b)) },
+                D2D1_GRADIENT_STOP { position: 1.0, color: to_d2d_color(rgba(0, r, g, b)) },
+            ];
+            let collection = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+            let props = D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES { center: Vector2 { X: w * x, Y: h * y }, gradientOriginOffset: Vector2 { X: 0.0, Y: 0.0 }, radiusX: w * across, radiusY: h * down };
+            let brush_props = D2D1_BRUSH_PROPERTIES { opacity: alpha, transform: Matrix3x2::identity() };
+            let pool = dc.ctx.CreateRadialGradientBrush(&props, Some(&brush_props), &collection)?;
+            dc.ctx.FillGeometry(&geom, &pool, None);
+        }
+    }
+    Ok(())
+}
+
+/// The Fluid rim (`fluid_look::Rim`): white, peach and lavender along a line through the middle turned by `turn`.
+fn fluid_rim(dc: &mut DrawCtx<'_>, rect: Rect, shape: CornerShape, thickness: f32, turn: f32, opacity: f32) -> WinResult<()> {
+    let (cx, cy) = (rect.left + rect.width() / 2.0, rect.top + rect.height() / 2.0);
+    let reach = rect.width().max(rect.height()) / 2.0;
+    let angle = turn * std::f32::consts::TAU;
+    let (dx, dy) = (angle.cos() * reach, angle.sin() * reach);
+    let stops = [(0.0, rgba(255, 255, 255, 255)), (0.28, rgba(255, 255, 211, 150)), (0.62, rgba(255, 232, 190, 208)), (1.0, rgba(255, 174, 156, 232))];
+    let brush = build_linear_gradient(dc.ctx, &stops, (cx - dx, cy - dy), (cx + dx, cy + dy), opacity)?;
+    let brush: ID2D1Brush = brush.cast()?;
+    stroke_g2_with_brush(dc, rect, shape, thickness, &brush)
+}
+
 /// Draws a panel glass plate with G2 corners and lens rim (`Material.cpp:81-115`).
 pub fn draw_glass_plate(
     dc: &mut DrawCtx<'_>,
@@ -326,22 +380,12 @@ pub fn draw_glass_plate(
     shape: CornerShape,
     edge: bool,
 ) -> WinResult<()> {
-    let fill = if style.fluid {
-        Color::from_rgba8(
-            36,
-            38,
-            52,
-            (fluid_look::field_alpha(style.day, 0) * 255.0).round() as u8,
-        )
-    } else {
-        glass_plate_fill(style, edge)
-    };
-    fill_shape(dc, rect, shape, fill)?;
-
     if style.fluid {
-        let line_color = Color::new(1.0, 1.0, 1.0, if style.day { 0.75 } else { 0.10 });
-        return stroke_shape(dc, rect, shape, line_color, 0.8);
+        // The field over the live blur, and the light catching its edge (the rim stands still: C++ turned it slowly).
+        fluid_field(dc, style.day, rect, shape, fluid_look::field_alpha(style.day, 0))?;
+        return fluid_rim(dc, rect, shape, 0.9, 0.125, if style.day { 0.85 } else { 0.45 });
     }
+    fill_shape(dc, rect, shape, glass_plate_fill(style, edge))?;
 
     if !style.glass95() {
         if edge {

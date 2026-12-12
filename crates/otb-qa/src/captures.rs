@@ -75,6 +75,14 @@ pub fn run(args: &[String]) -> i32 {
         i.set_dark(dark);
         i
     });
+    // The Fluid look's plate (field and rim), by day and by night.
+    for (day, tone) in [(true, "day"), (false, "night")] {
+        let look = ThemeStyle { version: 100, fluid: true, day, dark: !day, ..ThemeStyle::default() };
+        match render_offscreen(&device, &mut otb_launcher::Calendar::default(), look, 30.0, 2.0, &folder.join(format!("calendar-fluid-{tone}-2x.png"))) {
+            Ok(()) => saved += 1,
+            Err(e) => eprintln!("calendar fluid {tone}: {e}"),
+        }
+    }
     println!("captures: {saved} pictures in {}", folder.display());
     i32::from(saved == 0)
 }
