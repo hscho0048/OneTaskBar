@@ -66,6 +66,8 @@ pub fn run(args: &[String]) -> i32 {
     saved += shoot(&device, &folder, "settings", 28.0, |dark| {
         let mut s = otb_settings::window::Settings::new(otb_settings::window::SettingsServices { host: Box::new(Quiet), ask: std::rc::Rc::new(Quiet), classic: false });
         s.set_dark(dark);
+        // The finished page, not its cards on their way in.
+        s.set_motion(false);
         s
     });
     saved += shoot(&device, &folder, "icon-editor", 28.0, |dark| {

@@ -3,7 +3,11 @@
 //! box at the bottom; on the right the chosen page's cards, scrolled by the wheel; a drop-down list over everything while
 //! it is open. Sliders write once, when let go; text boxes on Enter (the watts box also when it is left).
 //!
-//! ponytail: no page slide or card arrival motion, no UI version preview pictures.
+//! Under the UI version a small code-drawn miniature of quick settings in that version (C# `UIVersionPreview`) and
+//! its description. A page shown (opened, or another one chosen) brings its cards in one after another, each rising
+//! and fading in, with the app's animations on.
+//!
+//! ponytail: the miniature's Fluid lights are flat colours (C# drew a gradient and two radial lamps).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -32,6 +36,69 @@ const ENTRY: f32 = 44.0;
 const VERSIONS: [i32; 4] = [85, 90, 95, 100];
 const VERSION_NAMES: [&str; 4] = ["8.5", "9.0", "9.5", "플루이드 베타"];
 const ENTRY_COLOURS: [u32; 4] = [0x3478FD, 0x24A148, 0xF08A3C, 0x8A5CE6];
+const VERSION_WORDS: [&str; 4] = [
+    "묶음 중심의 기본 빠른 설정입니다. 밝기·음량과 보조 버튼이 같은 줄에 표시됩니다.",
+    "항목별 이동·크기 조절과 독립된 보조 버튼을 지원합니다. 미디어에 웨이브 재생바가 표시됩니다.",
+    "9.0의 배치를 유지하면서 실시간 배경 블러와 유리 가장자리 굴절·반사를 적용합니다.",
+    "베타 · 9.5 다음 인터페이스입니다. 모든 패널의 유리 아래에 따뜻한 빛이 고이고 테두리가 빛을 받으며, 다이나믹 아일랜드가 스프링처럼 늘어났다 돌아옵니다. 리퀴드 글래스가 항상 켜집니다.",
+];
+const PREVIEW_SCALE: f32 = 0.72;
+/// A page's cards come in over this long, each a little after the one before.
+const ARRIVAL: f32 = 0.32;
+const ARRIVAL_STAGGER: f32 = 0.045;
+
+/// The miniature of quick settings in UI `version` (`UIVersionPreview.OnRender`), 130 x 132 DIPs at `origin`, scaled.
+fn version_preview(p: &mut Painter<'_, '_>, origin: Point, version: i32) -> WinResult<()> {
+    use otb_core::Color;
+    let (glass, modern, fluid) = (version >= 95, version >= 90, version >= 100);
+    let k = PREVIEW_SCALE;
+    let at = |x: f32, y: f32, w: f32, h: f32| Rect::from_ltrb(origin.x + x * k, origin.y + y * k, origin.x + (x + w) * k, origin.y + (y + h) * k);
+    let argb = |v: u32| Color::new(((v >> 16) & 255) as f32 / 255.0, ((v >> 8) & 255) as f32 / 255.0, (v & 255) as f32 / 255.0, (v >> 24) as f32 / 255.0);
+    p.fill(at(0.0, 0.0, 130.0, 132.0), 16.0 * k, argb(if glass { 0xFF45_6A7A } else { 0xFF45_4B50 }))?;
+    if glass {
+        p.fill(at(4.0, 4.0, 122.0, 124.0), 13.0 * k, argb(if fluid { 0xFF6A_5CA8 } else { 0xFF3A_8AA0 }))?;
+    }
+    let card = argb(if fluid { 0x66F4_EEF8 } else if glass { 0x589B_A6B1 } else { 0x747E_878C });
+    let rim = (glass || fluid).then(|| argb(if fluid { 0xB0FF_FFFF } else { 0x78FF_FFFF }));
+    let white = argb(0xFFFF_FFFF);
+    let round = if fluid { 15.0 } else { 12.0 } * k;
+    let plate = |p: &mut Painter<'_, '_>, r: Rect, corner: f32| -> WinResult<()> {
+        p.fill(r, corner, card)?;
+        match rim {
+            Some(c) => p.outline(r, corner, 0.8, c),
+            None => Ok(()),
+        }
+    };
+    for x in [9.0, 69.0] {
+        plate(p, at(x, 11.0, 52.0, 24.0), round)?;
+        p.circle(Point::new(origin.x + (x + 12.0) * k, origin.y + 23.0 * k), 8.0 * k, white)?;
+        p.fill(at(x + 25.0, 20.0, 18.0, 3.0), 1.5 * k, argb(0xDAFF_FFFF))?;
+    }
+    plate(p, at(9.0, 41.0, 112.0, 25.0), 12.0 * k)?;
+    for i in 0..4 {
+        p.circle(Point::new(origin.x + (25.0 + i as f32 * 27.0) * k, origin.y + 53.5 * k), 7.5 * k, argb(0x70FF_FFFF))?;
+    }
+    for i in 0..2 {
+        let top = 72.0 + i as f32 * 21.0;
+        plate(p, at(9.0, top, if modern { 88.0 } else { 112.0 }, 16.0), 8.0 * k)?;
+        p.fill(at(9.0, top, if i == 0 { 58.0 } else { 31.0 }, 16.0), 8.0 * k, white)?;
+        let (cx, r) = if modern { (113.0, 8.0) } else { (110.0, 5.0) };
+        p.circle(Point::new(origin.x + cx * k, origin.y + (top + 8.0) * k), r * k, argb(0x90FF_FFFF))?;
+    }
+    plate(p, at(9.0, 114.0, 112.0, 9.0), 4.5 * k)?;
+    if fluid {
+        let tag = at(80.0, 2.0, 46.0, 13.0);
+        p.fill(tag, 6.5 * k, argb(0xFFFF_8A3D))?;
+        p.label("BETA", 8.5 * k.max(0.9), 600, TextAlign::Center, tag, white)?;
+    }
+    Ok(())
+}
+
+/// How far a card `index` of a page shown `seconds` ago has come in (0 just shown, 1 in place).
+fn arrived(seconds: f32, index: usize) -> f32 {
+    let t = ((seconds - ARRIVAL_STAGGER * index as f32) / ARRIVAL).clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
 
 const CLOSE: i32 = 1;
 const EXIT: i32 = 2;
@@ -72,9 +139,23 @@ pub struct Settings {
     window: isize,
     close: bool,
     dark: bool,
+    /// When the page on show came up (its cards come in), and whether the app's animations are on.
+    shown_at: Option<std::time::Instant>,
+    motion: bool,
 }
 
 impl Settings {
+    /// The app's animations (`Animations` and Windows' own): off, pages show at once.
+    pub fn set_motion(&mut self, on: bool) {
+        self.motion = on;
+    }
+
+    /// Seconds since the page came up, while its cards are still coming in.
+    fn arrival(&self) -> Option<f32> {
+        let seconds = self.shown_at?.elapsed().as_secs_f32();
+        (self.motion && seconds < ARRIVAL + ARRIVAL_STAGGER * 12.0).then_some(seconds)
+    }
+
     pub fn new(services: SettingsServices) -> Self {
         let ctx = Context::new(services.host);
         Self {
@@ -99,6 +180,8 @@ impl Settings {
             window: 0,
             close: false,
             dark: false,
+            shown_at: None,
+            motion: true,
         }
     }
 
@@ -177,6 +260,7 @@ impl Settings {
         if index != self.page {
             self.page = index;
             self.page_scroll = 0.0;
+            self.shown_at = Some(std::time::Instant::now());
             self.view.borrow_mut().combo = None;
         }
     }
@@ -195,10 +279,16 @@ impl Settings {
             let mut y = BODY - list_scroll;
             p.label(&otb_i18n::t("UI 버전"), 13.0, 400, TextAlign::Leading, Rect::from_ltrb(43.0, y, right, y + 19.0), pal.muted)?;
             y += 26.0;
-            p.fill(Rect::from_ltrb(LEFT, y, right, y + 68.0), 24.0, pal.card)?;
+            let preview_h = 132.0 * PREVIEW_SCALE + 14.0;
+            p.fill(Rect::from_ltrb(LEFT, y, right, y + 68.0 + preview_h), 24.0, pal.card)?;
             let version = ctx.prefs.borrow().int("UIVersion", 85);
-            let chosen = if version >= 100 { 3 } else if version >= 95 { 2 } else if version >= 90 { 1 } else { 0 };
-            let mut painter = BlockPainter { p, palette: pal, state: Rc::clone(&self.view), spots: &mut self.spots, draw: true, editor: None };
+            let chosen: i32 = if version >= 100 { 3 } else if version >= 95 { 2 } else if version >= 90 { 1 } else { 0 };
+            let at = chosen as usize;
+            version_preview(p, Point::new(LEFT + 18.0, y + 62.0), VERSIONS[at])?;
+            let words_left = LEFT + 18.0 + 130.0 * PREVIEW_SCALE + 14.0;
+            p.label(&otb_i18n::t("미리보기"), 11.0, 400, TextAlign::Leading, Rect::from_ltrb(words_left, y + 62.0, right - 14.0, y + 78.0), pal.muted)?;
+            p.paragraph(&otb_i18n::t(VERSION_WORDS[at]), 11.0, 400, TextAlign::Leading, Rect::from_ltrb(words_left, y + 80.0, right - 14.0, y + 62.0 + 132.0 * PREVIEW_SCALE), pal.text)?;
+            let mut painter = BlockPainter { p, palette: pal, state: Rc::clone(&self.view), spots: &mut self.spots, draw: true, editor: None, arrival: None };
             let w = Writer(Rc::clone(&ctx));
             painter.combo_box(
                 Rect::from_ltrb(47.0, y + 12.0, right - 18.0, y + 56.0),
@@ -213,7 +303,7 @@ impl Settings {
                     }
                 }),
             )?;
-            y += 80.0;
+            y += 80.0 + preview_h;
             if matches.is_empty() {
                 painter.p.label(&otb_i18n::t("검색 결과가 없습니다"), 14.0, 400, TextAlign::Center, Rect::from_ltrb(LEFT, y + 16.0, right, y + 48.0), pal.muted)?;
                 y += 64.0;
@@ -292,10 +382,12 @@ impl Settings {
         let mut bottom = 0.0;
         let editor = Rc::clone(&self.editor);
         let state = Rc::clone(&self.view);
+        let arrival = self.arrival();
         let spots = &mut self.spots;
         p.clipped(view, |p| {
-            p.label(&name, 28.0, 700, TextAlign::Leading, Rect::from_ltrb(PAGE_LEFT + 8.0, y, right, y + 36.0), pal.text)?;
-            let mut painter = BlockPainter { p, palette: pal, state, spots, draw: true, editor: Some(&editor) };
+            let k = arrival.map_or(1.0, |t| arrived(t, 0));
+            p.moved(0.0, 12.0 * (1.0 - k), k, |p| p.label(&name, 28.0, 700, TextAlign::Leading, Rect::from_ltrb(PAGE_LEFT + 8.0, y, right, y + 36.0), pal.text))?;
+            let mut painter = BlockPainter { p, palette: pal, state, spots, draw: true, editor: Some(&editor), arrival };
             bottom = painter.cards(&blocks, PAGE_LEFT, right, y + 48.0, view)?;
             Ok(())
         })?;
@@ -329,7 +421,7 @@ impl Settings {
         let state = Rc::clone(&self.view);
         let spots = &mut self.spots;
         p.clipped(inside, |p| {
-            let mut painter = BlockPainter { p, palette: pal, state: Rc::clone(&state), spots, draw: true, editor: None };
+            let mut painter = BlockPainter { p, palette: pal, state: Rc::clone(&state), spots, draw: true, editor: None, arrival: None };
             for (i, label) in combo.options.iter().enumerate() {
                 let y = inside.top + i as f32 * 42.0 - scroll;
                 if y + 42.0 < inside.top || y > inside.bottom {
@@ -437,6 +529,7 @@ impl PanelContent for Settings {
         self.sections = crate::pages_b::build_sections(&w, &self.ask, &self.place_line, &self.answer, self.classic);
         *self.view.borrow_mut() = ViewState::default();
         (self.close, self.page_scroll, self.list_scroll, self.query) = (false, 0.0, 0.0, String::new());
+        self.shown_at = Some(std::time::Instant::now());
         if self.page >= self.sections.len() || !self.shown(self.page) {
             self.page = 0;
         }
@@ -453,9 +546,12 @@ impl PanelContent for Settings {
         self.spots = Spots::default();
     }
 
-    /// The charge preview plays frame by frame until it ends; otherwise nothing moves by itself.
+    /// The charge preview plays frame by frame until it ends, and a page's cards come in; otherwise nothing moves.
     fn step(&mut self, _dt: f64) -> bool {
-        self.view.borrow().charging()
+        if self.arrival().is_none() {
+            self.shown_at = None;
+        }
+        self.view.borrow().charging() || self.shown_at.is_some()
     }
 
     fn poll(&mut self) -> bool {

@@ -95,7 +95,11 @@ fn run() -> i32 {
     // `--open-panel widgets` (the desktop's right-click entry) and `--settings` ask the running app (`main.cpp:320-335`);
     // with none running, `--settings` starts it with its settings window open.
     // `--open-panel <name>` names any panel in `control::PANELS` (they toggle), for the measurements as well.
-    let panel = otb_shell::outside::word(&args, "--open-panel").and_then(|name| control::PANELS.iter().position(|p| *p == name));
+    // `--icon-editor` is the icon editor's own name for it; with none running it starts the app with the editor open.
+    let icon_editor_arg = args.iter().any(|a| a == "--icon-editor");
+    let panel = otb_shell::outside::word(&args, "--open-panel")
+        .and_then(|name| control::PANELS.iter().position(|p| *p == name))
+        .or_else(|| icon_editor_arg.then(|| control::PANELS.iter().position(|p| *p == "icon-editor")).flatten());
     let open_settings = args.iter().any(|a| a == "--settings");
     if panel.is_some() || open_settings {
         // SAFETY: a lookup and a post to a window of the same name family.
@@ -111,7 +115,7 @@ fn run() -> i32 {
                 return 0;
             }
         }
-        if panel.is_some() {
+        if panel.is_some() && !icon_editor_arg {
             return 0;
         }
     }
@@ -493,6 +497,9 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     let mut intents_early: Vec<PanelIntent> = Vec::new();
     if std::env::args().any(|a| a == "--settings") {
         intents_early.push(PanelIntent::Settings);
+    }
+    if std::env::args().any(|a| a == "--icon-editor") {
+        intents_early.push(PanelIntent::IconEditor);
     }
     let mut buds_infos: Vec<(otb_launcher::buds_popup::BudsInfo, bool)> = Vec::new();
     // The quick settings pages (`DetailPanel`): the sound page from the players' output keys.
@@ -1561,6 +1568,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                         let look = otb_theme::WindowsLook::read();
                         panel.content.set_dark(style.dark || look.apps_dark);
                         panel.set_look(style, motion);
+                        panel.content.set_motion(motion);
                         if !panel.visible()
                             && let Err(e) = panel.toggle(&mut comp, &device, dock_side(&settings))
                         {

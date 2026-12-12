@@ -173,6 +173,8 @@ pub struct BlockPainter<'s, 'p, 'a, 'b> {
     pub draw: bool,
     /// The editor's words for the focused field, drawn in its place.
     pub editor: Option<&'s std::cell::RefCell<otb_widgets::TextField>>,
+    /// Seconds since the page came up while its cards come in (each a little after the one before), else `None`.
+    pub arrival: Option<f32>,
 }
 
 impl BlockPainter<'_, '_, '_, '_> {
@@ -292,7 +294,7 @@ impl BlockPainter<'_, '_, '_, '_> {
                 let drags = self.spots.drags.len();
                 let mut out = Ok(y);
                 self.p.faded(0.45, |p| {
-                    let mut inner = BlockPainter { p, palette: self.palette, state: Rc::clone(&self.state), spots: self.spots, draw: true, editor: self.editor };
+                    let mut inner = BlockPainter { p, palette: self.palette, state: Rc::clone(&self.state), spots: self.spots, draw: true, editor: self.editor, arrival: None };
                     out = inner.one(block, left, right, y, first);
                     Ok(())
                 })?;
@@ -313,6 +315,7 @@ impl BlockPainter<'_, '_, '_, '_> {
     /// Top-level headings divide a page into cards; nested expanders stay a column.
     pub fn cards(&mut self, blocks: &[Block], left: f32, right: f32, mut y: f32, view: Rect) -> WinResult<f32> {
         let mut begin = 0;
+        let mut card = 0usize;
         while begin < blocks.len() {
             let mut end = begin + 1;
             while end < blocks.len() && blocks[end].kind != Kind::Heading {
@@ -326,9 +329,25 @@ impl BlockPainter<'_, '_, '_, '_> {
                 self.draw = draw;
                 if draw && bottom > view.top && y < view.bottom {
                     let (pal, rect) = (self.palette, Rect::from_ltrb(left, y, right, bottom));
-                    self.p.fill(rect, 24.0, pal.card)?;
-                    self.column(group, left + 4.0, right - 4.0, y + 4.0)?;
+                    match self.arrival {
+                        // Rising 18 DIPs and fading in.
+                        Some(seconds) => {
+                            let t = ((seconds - 0.045 * (card + 1) as f32) / 0.32).clamp(0.0, 1.0);
+                            let k = 1.0 - (1.0 - t).powi(3);
+                            let BlockPainter { p, palette, state, spots, editor, .. } = self;
+                            p.moved(0.0, 18.0 * (1.0 - k), k, |p| {
+                                let mut inner = BlockPainter { p, palette: *palette, state: Rc::clone(state), spots, draw: true, editor: *editor, arrival: None };
+                                inner.p.fill(rect, 24.0, pal.card)?;
+                                inner.column(group, left + 4.0, right - 4.0, y + 4.0).map(|_| ())
+                            })?;
+                        }
+                        None => {
+                            self.p.fill(rect, 24.0, pal.card)?;
+                            self.column(group, left + 4.0, right - 4.0, y + 4.0)?;
+                        }
+                    }
                 }
+                card += 1;
                 y = bottom + 16.0;
             }
             begin = end;
