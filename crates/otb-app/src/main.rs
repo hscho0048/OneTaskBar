@@ -335,9 +335,9 @@ fn system_animations() -> bool {
 
 /// A dock on another monitor: the same pins, style and services; no pinned tray (`trayAction` goes to the main
 /// one), and with `SecondaryDockOpenWindowsOnly` only the apps open on its screen.
-fn secondary_dock(comp: &mut WinComp, device: &GraphicsDevice, settings: &DockSettings, display: &otb_dock::displays::Display, replace: bool, store: &DataStore) -> windows::core::Result<Dock> {
+fn secondary_dock(comp: &mut WinComp, device: &GraphicsDevice, settings: &DockSettings, display: &otb_dock::displays::Display, lease: Option<&std::path::Path>, store: &DataStore) -> windows::core::Result<Dock> {
     let monitor = HMONITOR(display.monitor as *mut _);
-    let (metrics, inputs) = dock_place(settings, monitor, replace);
+    let (metrics, inputs) = dock_place(settings, monitor, lease.is_some());
     let look = otb_theme::WindowsLook::read();
     let style = settings.theme_style(look);
     let motion = MotionStyle { hover_grow: settings.hover_grow, ..MotionStyle::default() };
@@ -346,6 +346,7 @@ fn secondary_dock(comp: &mut WinComp, device: &GraphicsDevice, settings: &DockSe
     dock.set_seconds(settings.seconds);
     dock.set_services(DockServices { audio: Some(Arc::new(AudioService::new_win32())), wifi: Some(Arc::new(WifiService::new_win32())) });
     dock.set_screen_only(settings.secondary_open_windows_only);
+    dock.set_band_lease(lease.map(std::path::Path::to_path_buf));
     let loaded = load_dock_pins(store);
     dock.set_pins(loaded.pins, &loaded.order);
     dock.show(comp, device)?;
@@ -412,15 +413,18 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     }
     let loaded = load_dock_pins(&store);
     dock.set_pins(loaded.pins.clone(), &loaded.order);
+    // Replace mode: maximised windows keep clear of the dock and its gaps (its own band, `band.rs`).
+    dock.set_band_lease(replace.clone());
     dock.show(&mut comp, &device)?;
     // A dock on each other monitor the selection asks for; remade only when that set changes.
     let replacing = replace.is_some();
+    let band_lease = replace.clone();
     // (the monitors asked for, the docks made on them with their monitor)
     let make_others = |comp: &mut WinComp| -> (Vec<otb_dock::displays::Display>, Vec<(usize, Dock)>) {
         let displays = secondary_displays(&settings, monitor);
         let docks = displays
             .iter()
-            .filter_map(|d| secondary_dock(comp, &device, &settings, d, replacing, &store).inspect_err(|e| tracing::warn!(%e, device = %d.device, "secondary dock")).ok().map(|dock| (d.monitor, dock)))
+            .filter_map(|d| secondary_dock(comp, &device, &settings, d, band_lease.as_deref(), &store).inspect_err(|e| tracing::warn!(%e, device = %d.device, "secondary dock")).ok().map(|dock| (d.monitor, dock)))
             .collect();
         (displays, docks)
     };

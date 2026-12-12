@@ -178,6 +178,9 @@ pub struct Dock {
     boxes: Option<[(Piece, RECT); 3]>,
     /// The dock's own auto-hide (with the Windows taskbar set to hide).
     auto_hide: bool,
+    /// Replace mode: the guard's lease the dock's own band is recorded in, and that band (`band.rs`).
+    band_lease: Option<std::path::PathBuf>,
+    band: Option<crate::band::DockBand>,
     /// Slid away (auto-hide): pieces hidden, the reveal strip shown; feeds and clock keep running.
     away: bool,
     presence: Tween,
@@ -268,6 +271,8 @@ impl Dock {
             window_cache: AppWindowCache::default(),
             boxes: None,
             auto_hide: false,
+            band_lease: None,
+            band: None,
             away: false,
             presence: Tween::default(),
             hide_at: None,
@@ -413,6 +418,7 @@ impl Dock {
         let boxes = self.surfaces.show(comp, device, self.monitor, &self.metrics, &self.layout, &scene)?;
         self.surfaces.set_keep_hidden(false);
         self.boxes = Some(boxes);
+        self.reserve_band();
         if !self.away && self.auto_hide {
             self.hide_at = Some(Instant::now() + Duration::from_millis(crate::auto_hide::HIDE_DELAY_MS));
         }
@@ -597,12 +603,47 @@ impl Dock {
         Ok(())
     }
 
+    /// Replace mode: the dock keeps maximised windows clear of itself and its gaps with a band of its own, recorded in
+    /// the guard's `lease` (`Dock::Reserve`). `None` gives the band back.
+    pub fn set_band_lease(&mut self, lease: Option<std::path::PathBuf>) {
+        self.band_lease = lease;
+        if self.band_lease.is_none() {
+            self.band = None;
+        }
+    }
+
+    /// Reserves (or moves, or gives back) the band the dock needs beyond what is clear on its edge already.
+    fn reserve_band(&mut self) {
+        let Some(lease) = self.band_lease.clone().filter(|_| self.metrics.replace) else { return };
+        let scale = self.surfaces.surface(Piece::Apps).scale();
+        let needed = DockSurfaces::needed_band(&self.layout, &self.metrics, scale);
+        let edge = if self.layout.dex_left.is_some() { crate::layout::Edge::Bottom } else { self.metrics.edge };
+        let own = self.band.as_ref().filter(|b| b.edge == edge && b.monitor == self.metrics.monitor).map_or(0, |b| b.band);
+        let clear = crate::band::clear_on(edge, &self.metrics.monitor, &self.metrics.work);
+        let want = crate::band::own_band(needed, clear, own, self.auto_hide);
+        match &mut self.band {
+            _ if want == 0 => self.band = None,
+            Some(band) if band.edge == edge && band.monitor == self.metrics.monitor => {
+                if band.band != want {
+                    band.set(edge, self.metrics.monitor, want);
+                }
+            }
+            _ => {
+                // Another edge or monitor: the old band goes first.
+                self.band = None;
+                self.band = crate::band::DockBand::reserve(self.hwnd(Piece::Apps), &lease, edge, self.metrics.monitor, want);
+            }
+        }
+    }
+
     /// The dock's own auto-hide (`Dock::SetAutoHide`): on with the Windows taskbar set to hide.
     pub fn set_auto_hide(&mut self, comp: &WinComp, on: bool) {
         if on == self.auto_hide {
             return;
         }
         self.auto_hide = on;
+        // Hiding itself, the dock slides over the windows (no band); back, it keeps them clear again.
+        self.reserve_band();
         tracing::info!(on, "dock auto-hide");
         if on {
             if self.edge.is_none() {

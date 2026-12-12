@@ -100,7 +100,11 @@ impl DockSurfaces {
             // `Dock::LayoutDex`: the whole monitor width on its bottom edge; start and status stay hidden (they share
             // the bar's box so the in-use area is the bar).
             let height = size(crate::layout::DEX_BAR);
-            let bar = rect(metrics.monitor.left, metrics.monitor.bottom - height, metrics.monitor.right - metrics.monitor.left, height);
+            let mut top = metrics.monitor.bottom - height;
+            if metrics.replace {
+                top = clear_of(top, height, metrics.work.bottom, metrics.monitor.bottom, true);
+            }
+            let bar = rect(metrics.monitor.left, top, metrics.monitor.right - metrics.monitor.left, height);
             return [(Piece::Start, bar), (Piece::Apps, bar), (Piece::Status, bar)];
         }
         if metrics.edge.vertical() {
@@ -109,10 +113,10 @@ impl DockSurfaces {
             let gap = (12.0 * scale) as i32;
             let x = if metrics.edge == Edge::Left {
                 let x = metrics.monitor.left + gap;
-                if metrics.replace { x } else { x.max(metrics.work.left + gap) }
+                if metrics.replace { clear_of(x, cross, metrics.work.left, metrics.monitor.left, false) } else { x.max(metrics.work.left + gap) }
             } else {
                 let x = metrics.monitor.right - gap - cross;
-                if metrics.replace { x } else { x.min(metrics.work.right - gap - cross) }
+                if metrics.replace { clear_of(x, cross, metrics.work.right, metrics.monitor.right, true) } else { x.min(metrics.work.right - gap - cross) }
             };
             // Along the height from the work area's top unless replacing: a shown taskbar stays clear (C++ uses the
             // monitor; plan §9.1).
@@ -127,10 +131,11 @@ impl DockSurfaces {
         let px = |dip: f32| metrics.monitor.left + (dip * scale + 0.5) as i32;
         let height = (HEIGHT * scale + 0.5) as i32;
         let gap = (metrics.spacing * scale) as i32;
-        let top = if metrics.edge == Edge::Top {
-            (if metrics.replace { metrics.monitor.top } else { metrics.work.top }) + gap
-        } else {
-            (if metrics.replace { metrics.monitor.bottom } else { metrics.work.bottom }) - gap - height
+        let top = match (metrics.edge == Edge::Top, metrics.replace) {
+            (true, true) => clear_of(metrics.monitor.top + gap, height, metrics.work.top, metrics.monitor.top, false),
+            (true, false) => metrics.work.top + gap,
+            (false, true) => clear_of(metrics.monitor.bottom - gap - height, height, metrics.work.bottom, metrics.monitor.bottom, true),
+            (false, false) => metrics.work.bottom - gap - height,
         };
         let start_size = (START_SIZE * scale + 0.5) as i32;
         let start_top = top + (2.0 * scale + 0.5) as i32;
@@ -139,6 +144,16 @@ impl DockSurfaces {
             (Piece::Apps, rect(px(layout.apps_x), top, (layout.apps_width * scale + 0.5) as i32, height)),
             (Piece::Status, rect(px(layout.status_x), top, (layout.status_width * scale + 0.5) as i32, height)),
         ]
+    }
+
+    /// The band a replacing dock needs on its edge, gap included on both sides (`Dock::Reserve`), in pixels at `scale`.
+    pub fn needed_band(layout: &DockLayout, metrics: &DockMetrics, scale: f32) -> i32 {
+        let size = |dip: f32| (dip * scale + 0.5) as i32;
+        if layout.dex_left.is_some() {
+            return size(crate::layout::DEX_BAR);
+        }
+        let gap = if metrics.edge.vertical() { 12.0 } else { metrics.spacing };
+        size(HEIGHT) + 2 * (gap * scale) as i32
     }
 
     /// Places, shapes, draws and shows the three pieces; returns their window rectangles in pixels.
@@ -571,6 +586,13 @@ impl DockSurfaces {
     }
 }
 
+/// A replacing dock's start `at` (left or top, `length` across) kept out of the work area: on the far side of its edge
+/// `work` (the bottom or right edge when `far`), and on the monitor (`screen` is the monitor's same edge). Until the
+/// dock's own band is reserved the gap gives way, so no window ever lies under the dock (plan §9.9).
+fn clear_of(at: i32, length: i32, work: i32, screen: i32, far: bool) -> i32 {
+    if far { at.max(work).min(screen - length) } else { at.min(work - length).max(screen) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -609,8 +631,9 @@ mod tests {
         let start = boxes[0].1;
         assert_eq!((start.top, start.right - start.left), (apps.top + 2, 40));
         assert_eq!(start.left, 100 + layout.start_x.round() as i32);
-        // Replace mode floats from the monitor edge; 2x DPI doubles every pixel size.
-        let m2 = DockMetrics { replace: true, ..m };
+        // Replace mode floats from the monitor edge once its band (dock + both gaps) is clear; 2x DPI doubles every
+        // pixel size.
+        let m2 = DockMetrics { replace: true, work: RECT { bottom: 960 - 112, ..work }, ..m };
         let boxes2 = DockSurfaces::boxes(&layout, &m2, 2.0);
         assert_eq!(boxes2[1].1.bottom, 960 - 24);
         assert_eq!(boxes2[1].1.bottom - boxes2[1].1.top, 88);
@@ -626,7 +649,62 @@ mod tests {
         assert_eq!((left[0].1.left, left[2].1.top), (160 + 14, side.status_x.round() as i32));
         let below = DockSurfaces::boxes(&side, &DockMetrics { edge: Edge::Left, work: RECT { top: 40, ..work_left }, ..m }, 1.0);
         assert_eq!(below[1].1.top, 40 + side.apps_x.round() as i32, "down from the work area's top");
-        let right = DockSurfaces::boxes(&side, &DockMetrics { edge: Edge::Right, replace: true, ..m }, 2.0);
+        let right = DockSurfaces::boxes(&side, &DockMetrics { edge: Edge::Right, replace: true, work: RECT { right: 1540 - 112, ..work }, ..m }, 2.0);
         assert_eq!((right[1].1.right, right[1].1.right - right[1].1.left), (1540 - 24, 88));
+    }
+
+    /// Replace mode never puts the dock over the work area (the field report: 100 %, the hidden taskbar keeping 48 px,
+    /// the dock 12 + 44 hid the bottom 8 px of maximised windows). Until its own band is reserved the gap gives way;
+    /// with it, the dock floats 12 from the edge as C++. Every edge and Dex alike.
+    #[test]
+    fn a_replacing_dock_stays_out_of_the_work_area() {
+        let inputs = DockInputs {
+            screen_width: 1440.0,
+            edge: Edge::Bottom,
+            dex: false,
+            edge_gap: 12.0,
+            start_gap: 12.0,
+            search_button: true,
+            desktops_button: true,
+            apps_left: false,
+            unpinned: vec![false; 4],
+            forced_capacity: None,
+            media_space: 0.0,
+            media_inside: 0.0,
+            duo_status: false,
+            power: PowerSlot::Battery,
+            clock_mode: ClockMode::Both,
+            clock_widest: 90.0,
+            input_width: 0.0,
+            desktop_strip: false,
+            extras: 0,
+        };
+        let layout = DockLayout::compute(&inputs, |_, _| 0.0);
+        let monitor = RECT { left: 0, top: 0, right: 1440, bottom: 960 };
+        let taskbar = RECT { bottom: 912, ..monitor };
+        let m = DockMetrics { monitor, work: taskbar, replace: true, edge: Edge::Bottom, spacing: 12.0 };
+        let outside = |boxes: [(Piece, RECT); 3], work: RECT| boxes.iter().all(|(_, b)| b.top >= work.bottom || b.bottom <= work.top || b.left >= work.right || b.right <= work.left);
+        let before = DockSurfaces::boxes(&layout, &m, 1.0);
+        assert!(outside(before, taskbar), "{before:?}");
+        assert_eq!(before[1].1.bottom, 956);
+        // The band: 68 needed, 48 kept by the taskbar → 20 more; then 12 from the edge.
+        let needed = DockSurfaces::needed_band(&layout, &m, 1.0);
+        assert_eq!(crate::band::own_band(needed, 48, 0, false), 20);
+        let reserved = RECT { bottom: 960 - 68, ..monitor };
+        let after = DockSurfaces::boxes(&layout, &DockMetrics { work: reserved, ..m }, 1.0);
+        assert!(outside(after, reserved));
+        assert_eq!((after[1].1.top, after[1].1.bottom), (904, 948));
+        // Top, both sides and Dex with their bands reserved.
+        let top = RECT { top: 68, ..monitor };
+        assert!(outside(DockSurfaces::boxes(&layout, &DockMetrics { edge: Edge::Top, work: top, ..m }, 1.0), top));
+        let side = DockLayout::compute(&DockInputs { screen_width: 960.0, edge: Edge::Left, ..inputs.clone() }, |_, _| 0.0);
+        for (edge, work) in [(Edge::Left, RECT { left: 68, ..taskbar }), (Edge::Right, RECT { right: 1440 - 68, ..taskbar })] {
+            let boxes = DockSurfaces::boxes(&side, &DockMetrics { edge, work, ..m }, 1.0);
+            assert!(outside(boxes, work), "{edge:?} {boxes:?}");
+        }
+        let dex = DockLayout::compute(&DockInputs { dex: true, ..inputs }, |_, _| 0.0);
+        if dex.dex_left.is_some() {
+            assert!(outside(DockSurfaces::boxes(&dex, &m, 1.0), taskbar));
+        }
     }
 }
