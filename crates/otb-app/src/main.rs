@@ -44,25 +44,26 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PWSTR};
 
 fn main() {
-    // An installed copy has no console: what it logs goes to native.log in its data folder. Appended (a second start,
-    // as --settings or --stop, must not cut the running copy's log), begun again past 4 MiB.
+    // Info and above go to native.log in the data folder, always: an installed copy is started with its console
+    // hidden, so stderr is a console nobody sees (the log stayed empty when it went there instead). Appended (a second
+    // start, as --settings or --stop, must not cut the running copy's log), begun again past 4 MiB. A console on
+    // screen (a run from a terminal) gets the same lines.
+    use tracing_subscriber::prelude::*;
     let log = DataStore::from_env().data_dir().join("native.log");
     if std::fs::metadata(&log).is_ok_and(|m| m.len() > 4 * 1024 * 1024) {
         let _ = std::fs::remove_file(&log);
     }
     let file = std::fs::OpenOptions::new().create(true).append(true).open(&log).ok();
-    match file {
-        Some(file) if std::io::IsTerminal::is_terminal(&std::io::stderr()) => {
-            drop(file);
-            let _ = tracing_subscriber::fmt().with_writer(std::io::stderr).try_init();
-        }
-        Some(file) => {
-            let _ = tracing_subscriber::fmt().with_ansi(false).with_writer(std::sync::Mutex::new(file)).try_init();
-        }
-        None => {
-            let _ = tracing_subscriber::fmt().with_writer(std::io::stderr).try_init();
-        }
-    }
+    // SAFETY: plain console window queries.
+    let console_shown = unsafe {
+        let console = windows::Win32::System::Console::GetConsoleWindow();
+        !console.is_invalid() && windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(console).as_bool()
+    };
+    let _ = tracing_subscriber::registry()
+        .with(tracing_subscriber::filter::LevelFilter::INFO)
+        .with(file.map(|f| tracing_subscriber::fmt::layer().with_ansi(false).with_writer(std::sync::Mutex::new(f))))
+        .with(console_shown.then(|| tracing_subscriber::fmt::layer().with_writer(std::io::stderr)))
+        .try_init();
     std::process::exit(run());
 }
 
@@ -695,7 +696,9 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     let settings_states: Rc<RefCell<std::collections::HashMap<&'static str, bool>>> = Rc::default();
     // The playing app's window folding into the Now Bar's capsule (`MediaFlight`): only with the guard's lease (which
     // gives Windows' minimise animation back after a crash) and the option on.
-    let flight_on = settings.animations && system_animations() && settings.theme_style(otb_theme::WindowsLook::read()).glass95();
+    // Every UI version (the Now Bar shows from 8.5 on; AGENTS.md: features do not depend on the version). C++ asked
+    // for Glass 9.5 (plan §9.1).
+    let flight_on = settings.animations && system_animations();
     // The genie: every window on a dock folds into its app's icon (replace mode only: it needs the lease too).
     let (media_flight, genie_flight) = DataStore::from_env().load_settings().map_or((false, false), |s| (s.media_window_animation, s.minimize_genie));
     let genie_on = genie_flight && settings.animations && system_animations();
