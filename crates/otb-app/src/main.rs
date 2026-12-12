@@ -298,29 +298,63 @@ enum PanelIntent {
     IconEditor,
 }
 
-/// What the media window flight asks of the app: something plays (the Now Bar's track), the option and motion are on;
-/// a window is the playing app's when its AppUserModelID or executable is the session's; the capsule is the Now Bar's.
+/// What the window flight asks of the app. The media flight: something plays (the Now Bar's track), the option and
+/// motion are on; a window is the playing app's when its AppUserModelID or executable is the session's; the capsule is
+/// the Now Bar's. The genie (`MinimizeGenie`, replace mode, animations on): any other window on a dock folds into its
+/// app's icon there.
 struct FlightFeed<'a> {
     bar: Option<&'a otb_launcher::now_bar::NowBar>,
     on: bool,
+    genie: bool,
+    docks: Vec<&'a Dock>,
 }
 
-impl otb_desktop::flight::FlightHooks for FlightFeed<'_> {
-    fn enabled(&self) -> bool {
-        self.on && self.bar.is_some_and(|b| !b.playing_app().is_empty())
+impl FlightFeed<'_> {
+    fn playing(&self, window: windows::Win32::Foundation::HWND) -> bool {
+        self.on && self.bar.is_some_and(|b| !b.playing_app().is_empty()) && self.media_window(window)
     }
 
-    fn media(&self, window: windows::Win32::Foundation::HWND) -> bool {
+    fn icon(&self, window: windows::Win32::Foundation::HWND) -> Option<(windows::Win32::Foundation::RECT, windows::Win32::Foundation::HWND)> {
+        if !self.genie {
+            return None;
+        }
+        self.docks.iter().find_map(|d| d.minimise_target(window).map(|r| (r, d.hwnd(otb_dock::surfaces::Piece::Apps))))
+    }
+
+    fn media_window(&self, window: windows::Win32::Foundation::HWND) -> bool {
         let Some(app) = self.bar.map(|b| b.playing_app().to_lowercase()).filter(|a| !a.is_empty()) else { return false };
         otb_dock::app_windows::list_app_windows(false).iter().any(|w| {
             let exe = std::path::Path::new(&w.executable).file_name().map(|f| f.to_string_lossy().to_lowercase()).unwrap_or_default();
             w.handle == window.0 as usize && (w.app_id.to_lowercase() == app || exe == app)
         })
     }
+}
+
+impl otb_desktop::flight::FlightHooks for FlightFeed<'_> {
+    fn enabled(&self) -> bool {
+        self.genie || (self.on && self.bar.is_some_and(|b| !b.playing_app().is_empty()))
+    }
+
+    /// Only the playing app's window is followed while in front; the genie's are measured when needed.
+    fn tracks(&self, window: windows::Win32::Foundation::HWND) -> bool {
+        self.playing(window)
+    }
+
+    /// A window flies when it is the playing app's (to the capsule) or, with the genie, on a dock (to its icon).
+    fn media(&self, window: windows::Win32::Foundation::HWND) -> bool {
+        self.playing(window) || self.icon(window).is_some()
+    }
 
     fn target(&self, monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> Option<(windows::Win32::Foundation::RECT, windows::Win32::Foundation::HWND)> {
         let bar = self.bar?;
         bar.flight_target(monitor).map(|r| (r, bar.hwnd()))
+    }
+
+    fn target_for(&self, window: windows::Win32::Foundation::HWND, monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> Option<(windows::Win32::Foundation::RECT, windows::Win32::Foundation::HWND)> {
+        if self.playing(window) {
+            return self.target(monitor);
+        }
+        self.icon(window)
     }
 }
 
@@ -615,9 +649,12 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     // The playing app's window folding into the Now Bar's capsule (`MediaFlight`): only with the guard's lease (which
     // gives Windows' minimise animation back after a crash) and the option on.
     let flight_on = settings.animations && system_animations() && settings.theme_style(otb_theme::WindowsLook::read()).glass95();
+    // The genie: every window on a dock folds into its app's icon (replace mode only: it needs the lease too).
+    let (media_flight, genie_flight) = DataStore::from_env().load_settings().map_or((false, false), |s| (s.media_window_animation, s.minimize_genie));
+    let genie_on = genie_flight && settings.animations && system_animations();
     let mut flight = lease_path
         .clone()
-        .filter(|_| DataStore::from_env().load_settings().is_ok_and(|s| s.media_window_animation) && now_bar.is_some())
+        .filter(|_| (media_flight && now_bar.is_some()) || genie_on)
         .map(|lease| otb_desktop::flight::MediaFlight::new(Some(lease)));
     let mut flight_last = std::time::Instant::now();
     let mut flight_app = String::new();
@@ -1211,7 +1248,12 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             animating |= panel.animating();
         }
         if let Some(flying) = &mut flight {
-            let feed = FlightFeed { bar: now_bar.as_ref(), on: flight_on };
+            let feed = FlightFeed {
+                bar: now_bar.as_ref().filter(|_| media_flight),
+                on: flight_on,
+                genie: genie_on,
+                docks: std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).collect(),
+            };
             // Windows this app opened that the flight folded: out of the capsule again, or as usual.
             for window in otb_dock::actions::take_flight_restores() {
                 let window = windows::Win32::Foundation::HWND(window as *mut _);

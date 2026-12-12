@@ -364,6 +364,9 @@ pub struct Settings {
     pub media_window_animation: bool,
     #[serde(rename = "MediaFlightToIsland", default = "default_true", deserialize_with = "de_bool_true")]
     pub media_flight_to_island: bool,
+    /// Replace mode: a window minimising folds into its app's dock icon and opens out of it again (the genie).
+    #[serde(rename = "MinimizeGenie", default = "default_true", deserialize_with = "de_bool_true")]
+    pub minimize_genie: bool,
 
     #[serde(rename = "DockPowerWatts", default, deserialize_with = "de_bool_false")]
     pub dock_power_watts: bool,

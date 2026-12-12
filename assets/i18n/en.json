@@ -1427,5 +1427,7 @@
   "업데이트를 받지 못했거나 파일이 맞지 않습니다": "The update could not be downloaded or the file did not match",
   "찾는 앱이 없습니다": "No matching apps",
   "선택한 위젯 제거": "Remove selected widgets",
-  "폴더 이름": "Folder name"
+  "폴더 이름": "Folder name",
+  "창 최소화 지니 효과": "Genie effect when minimising",
+  "Windows 작업표시줄을 대체하는 동안 창을 최소화하면 독의 앱 아이콘으로 빨려 들어가고, 독이나 Alt+Tab으로 다시 열면 거기서 나옵니다. Windows의 애니메이션 효과가 꺼져 있으면 쓰지 않습니다": "While replacing the Windows taskbar, a minimised window is drawn into its app's dock icon and comes back out of it when reopened from the dock or Alt+Tab. Not used while Windows' animation effects are off"
 }

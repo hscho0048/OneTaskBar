@@ -464,6 +464,7 @@ pub fn motion(w: &Writer) -> Section {
         [17.0, 2.0, 17.0, 10.0],
     ));
     rows.push(pref(w, "앱 실행 효과의 배경 흐림", "앱을 켤 때 펼쳐지는 유리 판 뒤를 흐리게 합니다. 끄면 흐림 없이 색 판만 보입니다", "LaunchBloomBlur", true));
+    rows.push(pref(w, "창 최소화 지니 효과", "Windows 작업표시줄을 대체하는 동안 창을 최소화하면 독의 앱 아이콘으로 빨려 들어가고, 독이나 Alt+Tab으로 다시 열면 거기서 나옵니다. Windows의 애니메이션 효과가 꺼져 있으면 쓰지 않습니다", "MinimizeGenie", true));
     rows.push(heading("Now Bar와 미디어"));
     rows.push(pref(w, "미디어 앱 전환 애니메이션", "재생 앱을 최소화하거나 복원할 때 미디어 캡슐로 연결합니다", "MediaWindowAnimation", true));
     rows.push(choice(w, "미디어 앱 전환 애니메이션 목적지", "다이나믹 아일랜드가 켜져 있을 때 창이 들어가고 나오는 자리를 고릅니다. 꺼져 있으면 나우바로 갑니다", "MediaFlightToIsland", true, "나우바", "다이나믹 아일랜드"));

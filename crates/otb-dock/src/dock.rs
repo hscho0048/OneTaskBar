@@ -838,6 +838,11 @@ impl Dock {
         *self.min_rects.borrow_mut() = table;
     }
 
+    /// Where `window` minimises to on this dock (its app's icon, screen pixels), when it is on the dock.
+    pub fn minimise_target(&self, window: HWND) -> Option<RECT> {
+        self.min_rects.borrow().iter().find(|(w, _)| *w == window.0 as isize).map(|(_, r)| *r)
+    }
+
     fn more_key(&self) -> Option<RECT> {
         self.column(self.layout.more_x)
     }

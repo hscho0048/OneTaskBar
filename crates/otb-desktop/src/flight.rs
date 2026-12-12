@@ -1,3 +1,6 @@
+//! Replace mode's genie uses the same flight for every app window on the dock: [`FlightHooks::target_for`] gives such a
+//! window its dock icon instead of the capsule, so the window folds into its icon and opens out of it again.
+//!
 //! The playing app's window folding into the media capsule (`MediaFlight.cpp`, C# MediaWindowMotion), drawn with the
 //! window's own picture: while it is in front a DWM thumbnail of it is kept on a hidden plane; minimising it takes one
 //! picture of that thumbnail and bends it, with a smooth outline, into the capsule; restoring it from this app opens it
@@ -116,6 +119,15 @@ pub trait FlightHooks {
     fn media(&self, window: HWND) -> bool;
     /// The capsule on that monitor in screen pixels, and its window (the plane goes just under it).
     fn target(&self, monitor: HMONITOR) -> Option<(RECT, HWND)>;
+    /// Whether the held `window` is followed every 250 ms while it is in front (the playing app's). Others are measured
+    /// when they come to the front and again from their placement as they minimise: nothing wakes meanwhile.
+    fn tracks(&self, _window: HWND) -> bool {
+        true
+    }
+    /// Where `window` folds to on `monitor`: the capsule unless the hooks know a place of its own (its dock icon).
+    fn target_for(&self, _window: HWND, monitor: HMONITOR) -> Option<(RECT, HWND)> {
+        self.target(monitor)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -278,9 +290,16 @@ impl MediaFlight {
                     if self.held != Some(window) || self.armed != Some(window) || !hooks.enabled() {
                         continue;
                     }
+                    // Where it was as it went (it may have moved since it came to the front).
+                    // SAFETY: a plain window query.
+                    if unsafe { IsIconic(window) }.as_bool() {
+                        self.measure_placed();
+                    } else {
+                        self.measure();
+                    }
                     // SAFETY: a plain monitor query.
                     let monitor = unsafe { MonitorFromRect(&self.seen.bounds, MONITOR_DEFAULTTONEAREST) };
-                    if let Some((capsule, recipient)) = hooks.target(monitor) {
+                    if let Some((capsule, recipient)) = hooks.target_for(window, monitor) {
                         self.begin(comp, false, capsule, recipient);
                     }
                 }
@@ -338,7 +357,7 @@ impl MediaFlight {
             return;
         }
         if self.hold(comp, window) {
-            self.pulse = Some(Instant::now() + Duration::from_millis(250));
+            self.pulse = hooks.tracks(window).then(|| Instant::now() + Duration::from_millis(250));
         }
     }
 
@@ -365,6 +384,38 @@ impl MediaFlight {
         let whole = (size.cx - (outer.right - outer.left)).abs() <= 2 && (size.cy - (outer.bottom - outer.top)).abs() <= 2;
         let (left, top) = if whole { (seen.left - outer.left, seen.top - outer.top) } else { (0, 0) };
         self.seen = Seen { bounds: seen, source: RECT { left, top, right: left + (size.cx - left).min(seen.right - seen.left), bottom: top + (size.cy - top).min(seen.bottom - seen.top) } };
+    }
+
+    /// The held window's frame from its placement, once it is minimised: the restored rectangle (workspace
+    /// coordinates, made screen ones), or the work area for one that was maximised.
+    fn measure_placed(&mut self) {
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+        let Some(held) = self.held else { return };
+        let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // SAFETY: plain window, monitor and thumbnail queries into locals.
+        let size = unsafe {
+            if self.thumbnail == 0 || GetWindowPlacement(held, &mut placement).is_err() {
+                return;
+            }
+            let monitor = MonitorFromRect(&placement.rcNormalPosition, MONITOR_DEFAULTTONEAREST);
+            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return;
+            }
+            windows::Win32::Graphics::Dwm::DwmQueryThumbnailSourceSize(self.thumbnail)
+        };
+        let Ok(size) = size else { return };
+        let (dx, dy) = (info.rcWork.left - info.rcMonitor.left, info.rcWork.top - info.rcMonitor.top);
+        let normal = placement.rcNormalPosition;
+        let bounds = if placement.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0 {
+            info.rcWork
+        } else {
+            RECT { left: normal.left + dx, top: normal.top + dy, right: normal.right + dx, bottom: normal.bottom + dy }
+        };
+        if size.cx <= 0 || size.cy <= 0 || bounds.right <= bounds.left || bounds.bottom <= bounds.top {
+            return;
+        }
+        self.seen = Seen { bounds, source: RECT { left: 0, top: 0, right: size.cx.min(bounds.right - bounds.left), bottom: size.cy.min(bounds.bottom - bounds.top) } };
     }
 
     fn hold(&mut self, comp: &WinComp, window: HWND) -> bool {
@@ -494,7 +545,7 @@ impl MediaFlight {
         }
         // SAFETY: a plain monitor query.
         let monitor = unsafe { MonitorFromRect(&self.seen.bounds, MONITOR_DEFAULTTONEAREST) };
-        match hooks.target(monitor) {
+        match hooks.target_for(window, monitor) {
             Some((capsule, recipient)) => self.begin(comp, true, capsule, recipient),
             None => {
                 self.disarm();
