@@ -772,7 +772,8 @@ impl Surface {
         } else if let Some((b, s)) = liquid_blur_saturation {
             (b, s, true)
         } else {
-            (0.0, 1.0, false)
+            // Every other glass: the frosted look's colour lift over the system's blurred backdrop.
+            (0.0, crate::backdrop::FROSTED_SATURATION, true)
         };
         let key = if self.custom_blur >= 0.0 { 100_000 } else { 0 }
             + if vivid {

@@ -144,6 +144,11 @@ impl BackdropEffectCache {
     }
 }
 
+/// The frosted glass's backdrop (`backdrop-filter: blur(12px) saturate(1.18) contrast(1.03)`, the note-taking app's
+/// frosted mode): the system's host backdrop gives the frost, this lifts its colour and contrast a little.
+pub const FROSTED_SATURATION: f32 = 1.18;
+pub const FROSTED_CONTRAST: f32 = 1.03;
+
 fn build_vivid_factory(
     compositor: &Compositor,
     blur: f32,
@@ -170,30 +175,34 @@ fn build_vivid_factory(
         param_source
     };
 
-    // BackdropEffect.cpp:164-168 — Rec.709 saturation matrix (owns [f32; 20] by value, no stack pointer escape).
-    let r = 0.213 * (1.0 - saturation);
-    let g = 0.715 * (1.0 - saturation);
-    let b = 0.072 * (1.0 - saturation);
+    // BackdropEffect.cpp:164-168 — Rec.709 saturation matrix (owns [f32; 20] by value, no stack pointer escape), then
+    // the frosted glass's slight contrast (`contrast(1.03)`: k·c + (1 − k)/2 on each colour).
+    let k = FROSTED_CONTRAST;
+    let r = 0.213 * (1.0 - saturation) * k;
+    let g = 0.715 * (1.0 - saturation) * k;
+    let b = 0.072 * (1.0 - saturation) * k;
+    let s = saturation * k;
+    let lift = (1.0 - k) / 2.0;
     let matrix: [f32; 20] = [
-        r + saturation,
+        r + s,
         r,
         r,
         0.0,
         g,
-        g + saturation,
+        g + s,
         g,
         0.0,
         b,
         b,
-        b + saturation,
+        b + s,
         0.0,
         0.0,
         0.0,
         0.0,
         1.0,
-        0.0,
-        0.0,
-        0.0,
+        lift,
+        lift,
+        lift,
         0.0,
     ];
 

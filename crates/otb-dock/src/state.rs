@@ -221,6 +221,8 @@ impl DockSettings {
             version: self.ui_version,
             fluid: self.ui_version >= 100,
             dark: follow(self.ui_theme),
+            // Light panels are white frosted glass: dark words on them (the ink's light-glass branch).
+            day: !follow(self.ui_theme),
             dock_dark: self.dock_theme.is_some_and(follow),
             dock_outline: self.dock_outline,
             ..ThemeStyle::default()

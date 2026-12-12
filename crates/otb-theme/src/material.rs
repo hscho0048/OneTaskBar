@@ -113,21 +113,31 @@ pub fn on_ink_color(style: ThemeStyle, alpha: f32) -> Color {
     }
 }
 
-/// Glass plate base fill (`Material.cpp:94-110`).
+/// How much the frosted tint covers what lies behind (`--glass-frosted-alpha`).
+pub const FROSTED_ALPHA: f32 = 0.55;
+
+/// The frosted glass tint (the note-taking app's frosted mode, `--glass-frosted-bg`): white by day, deep teal at night.
 #[inline]
-pub fn glass_plate_fill(style: ThemeStyle, edge: bool) -> Color {
-    let deep = style.dark && edge;
-    if !style.glass95() {
-        if deep {
-            Color::from_rgba8(13, 16, 20, 224)
-        } else {
-            Color::from_rgba8(0, 0, 0, 77)
-        }
-    } else if deep {
-        Color::from_rgba8(13, 16, 20, 224)
-    } else {
-        Color::from_rgba8(18, 23, 32, 77)
-    }
+pub fn frosted_tint(dark: bool) -> Color {
+    let alpha = (FROSTED_ALPHA * 255.0).round() as u8;
+    if dark { Color::from_rgba8(29, 44, 43, alpha) } else { Color::from_rgba8(255, 255, 255, alpha) }
+}
+
+/// Glass plate base fill: the frosted tint for every panel, the dock and the settings window alike (C++ laid a
+/// near-opaque black under dark panels, `Material.cpp:94-110`, while the dock stayed grey glass). `edge` no longer
+/// changes it.
+#[inline]
+pub fn glass_plate_fill(style: ThemeStyle, _edge: bool) -> Color {
+    frosted_tint(style.dark)
+}
+
+/// The frosted glass's top highlight (`inset 0 1px 0 rgba(255,255,255,.34)`, .06 at night): white along the top edge,
+/// fading out within the corners.
+fn frosted_highlight(dc: &mut DrawCtx<'_>, rect: Rect, shape: CornerShape, dark: bool) -> WinResult<()> {
+    let top = Color::new(1.0, 1.0, 1.0, if dark { 0.06 } else { 0.34 });
+    let fade = (12.0 / rect.height().max(1.0)).min(1.0);
+    let brush: ID2D1Brush = linear_gradient(dc, &[(0.0, top), (fade, top.with_alpha(0.0)), (1.0, top.with_alpha(0.0))], (0.0, 0.0), (0.0, rect.height()), 1.0)?.cast()?;
+    stroke_g2_with_brush(dc, rect, shape, 1.0, &brush)
 }
 
 /// Lens rim stops for UI 9.5 glass plates (`Material.cpp:69-74`).
@@ -407,6 +417,7 @@ pub fn draw_glass_plate(
         return fluid_rim(dc, rect, shape, 0.9, 0.125, if style.day { 0.85 } else { 0.45 });
     }
     fill_shape(dc, rect, shape, glass_plate_fill(style, edge))?;
+    frosted_highlight(dc, rect, shape, style.dark)?;
 
     if !style.glass95() {
         if edge {
@@ -439,16 +450,12 @@ pub fn draw_glass_plate(
 /// without the panel edge; a light dock a pale vertical tint (30 %) with the 9.5 lens rim; then the optional 1 px
 /// outline (`DockOutline`). The user's own dock background (`dock_look`) comes with the dock look settings.
 pub fn draw_dock_plate(dc: &mut DrawCtx<'_>, style: ThemeStyle, rect: Rect, shape: CornerShape) -> WinResult<()> {
-    if style.fluid || style.dock_dark {
+    if style.fluid {
         draw_glass_plate(dc, style, rect, shape, false)?;
     } else {
-        let face: ID2D1Brush = linear_gradient(dc, &light_dock_stops(), (0.0, 0.0), (0.0, rect.height()), 1.0)?.cast()?;
-        dc.geom_cache.bind_generation(dc.generation);
-        let geom = dc.geom_cache.get_or_build(dc.factory, rect, shape)?;
-        let _tx = TransformGuard::translate(dc.ctx, rect.left, rect.top);
-        // SAFETY: `geom` is origin-aligned and `_tx` places it; the gradient runs in the same local space.
-        unsafe { dc.ctx.FillGeometry(&geom, &face, None) };
-        drop(_tx);
+        // The same frosted glass as the panels, its tint following the dock's own theme.
+        fill_shape(dc, rect, shape, frosted_tint(style.dock_dark))?;
+        frosted_highlight(dc, rect, shape, style.dock_dark)?;
         if style.glass95() {
             // In the stroke's local space, as `draw_glass_plate`'s rim.
             let (w, h) = (rect.width(), rect.height());
