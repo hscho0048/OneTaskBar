@@ -12,6 +12,8 @@ if (Test-Path -LiteralPath $preferences) {
     $settings = Get-Content -LiteralPath $preferences -Raw | ConvertFrom-Json
     if ($settings.AdminWindowSupport) { throw 'First turn off administrator-window support in One TaskBar settings, then retry.' }
 }
+# Removing the elevated helper's task and its Program Files copy needs an administrator: the settings switch does it.
+if (Get-ScheduledTask -TaskName 'OneTaskBar.Native.Admin' -ErrorAction SilentlyContinue) { throw 'First turn off administrator-window support in One TaskBar settings, then retry.' }
 # The desktop's right-click entry, when it starts this copy.
 $menu = 'HKCU:\Software\Classes\DesktopBackground\Shell\OneTaskBar.Widgets'
 $command = (Get-ItemProperty -LiteralPath ($menu + '\command') -ErrorAction SilentlyContinue).'(default)'

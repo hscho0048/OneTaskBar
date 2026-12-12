@@ -171,6 +171,19 @@ pub fn desktop_menu(on: bool, reply: Reply) {
     });
 }
 
+/// "관리자 권한 창 지원": Windows asks once (`admin::Set`), on a worker; switched on, the helper starts.
+pub fn admin(on: bool, control: isize, reply: Reply) {
+    worker("admin", move || {
+        // SAFETY: COM for the Task Scheduler on this worker.
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
+        let line = otb_shell::admin::set(on);
+        if on {
+            otb_shell::admin::connect(control);
+        }
+        reply(otb_i18n::t(line));
+    });
+}
+
 /// `ApplyWallpaper`: the saved preset's desktop and lock-screen pictures, set on a worker. The line to show now.
 pub fn apply_wallpaper(reply: Reply) -> &'static str {
     let settings = otb_storage::DataStore::from_env().load_value("settings.json").ok().flatten().unwrap_or_default();

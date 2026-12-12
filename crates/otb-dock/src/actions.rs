@@ -79,8 +79,12 @@ pub fn launch(file: String, elevated: bool) {
 }
 
 /// Brings `window` to the front, restoring it if minimised; joins the foreground thread's input when refused.
-// ponytail: no Task Manager restart or administrator-helper path (`admin::Activate`) yet.
+// ponytail: no Task Manager restart path yet.
 pub fn activate_window(window: HWND) {
+    // An administrator window comes forward only through the elevated helper, when that support is on.
+    if otb_shell::admin::activate(window.0 as isize) {
+        return;
+    }
     // SAFETY: plain window calls; the input attachment is undone before returning.
     unsafe {
         if IsIconic(window).as_bool() {
@@ -145,8 +149,10 @@ pub fn click_item(item: &DockItem, launching: &mut HashMap<String, Instant>) {
         ItemClick::Launch { file, elevated } => launch(file, elevated),
         ItemClick::AlreadyLaunching => {}
         ItemClick::Minimize(window) => {
-            // SAFETY: a stale handle only makes the call fail.
-            let _ = unsafe { ShowWindowAsync(HWND(window as *mut _), SW_MINIMIZE) };
+            if !otb_shell::admin::minimize(window as isize) {
+                // SAFETY: a stale handle only makes the call fail.
+                let _ = unsafe { ShowWindowAsync(HWND(window as *mut _), SW_MINIMIZE) };
+            }
         }
         ItemClick::Activate(window) => activate_window(HWND(window as *mut _)),
     }

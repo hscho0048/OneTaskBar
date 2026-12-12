@@ -314,7 +314,7 @@ pub fn hardware(w: &Writer) -> Section {
         "관리자 권한으로 실행한 게임에서도 Alt+Tab 창 전환이 되고, 최소화된 관리자 권한 창을 독에서 눌러 다시 켤 수 있습니다. 켜거나 끌 때 Windows 확인이 한 번 나옵니다. One TaskBar 본체는 일반 권한으로 실행되므로 알림 연결도 그대로 쓸 수 있습니다",
         move || wg.state("admin"),
         move |v| ws.act("admin", v.into()),
-    ).missing());
+    ));
     rows.push(heading("전력 표시"));
     let mut power = Block {
         title: "배터리 없는 PC 전력 표시".into(),

@@ -1,6 +1,7 @@
 //! Shell windows, icon LRU, quick-xml package logo, Start/Switcher chord state, search walker,
 //! Win32 locale/date formatting, and authenticated Admin Named Pipe IPC.
 
+pub mod admin;
 pub mod admin_pipe;
 pub mod i18n;
 pub mod icon_theme;

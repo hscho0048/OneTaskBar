@@ -174,6 +174,8 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
             note(TASK_VIEW);
             return LRESULT(0);
         }
+        // The administrator helper heard a key over an administrator window: run it as the hook would.
+        otb_shell::admin::REMOTE_KEY => return LRESULT(otb_shell::start_key_hook::remote_key(wparam.0 as u32, lparam.0)),
         NOTICE if wparam.0 == otb_shell::start_key_hook::CMD_INPUT_CHANGED => {
             note(INPUT_CHANGED);
             return LRESULT(0);

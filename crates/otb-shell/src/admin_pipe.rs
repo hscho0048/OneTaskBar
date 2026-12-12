@@ -66,6 +66,8 @@ pub enum AdminRequest {
     Activate { hwnd: u64 },
     Minimize { hwnd: u64 },
     Close { hwnd: u64 },
+    /// The app's control window, where the helper sends Alt+Tab over an administrator window.
+    Attach { hwnd: u64 },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

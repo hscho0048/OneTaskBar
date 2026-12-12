@@ -1,5 +1,6 @@
 ﻿param([switch]$SkipTests, [ValidatePattern('^[A-Z][0-9][A-Z][0-9]$')][string]$BuildCode = 'A1A4')
-# Builds the app (crates/, Rust) into dist\: OneTaskBarNative.exe, its guard OneTaskBarGuard.exe, the identity manifest
+# Builds the app (crates/, Rust) into dist\: OneTaskBarNative.exe, its guard OneTaskBarGuard.exe, the administrator
+# helper OneTaskBarHelper.exe (copied to Program Files only when that support is switched on), the identity manifest
 # and logos the notification link uses, the packaging scripts and the notices. Without -SkipTests: clippy and the
 # workspace tests first. The setup program and the portable zip come from packaging\Build-Package.ps1.
 $ErrorActionPreference = 'Stop'
@@ -18,9 +19,9 @@ if (-not $SkipTests) {
     Invoke-Cargo test --workspace --locked --manifest-path $manifest
 }
 $env:OTB_BUILD_CODE = $BuildCode
-Invoke-Cargo build --release --locked -p otb-app -p otb-guard-bin --manifest-path $manifest
+Invoke-Cargo build --release --locked -p otb-app -p otb-guard-bin -p otb-helper --manifest-path $manifest
 New-Item -ItemType Directory -Path (Join-Path $out 'assets') -Force | Out-Null
-foreach ($name in 'OneTaskBarNative.exe', 'OneTaskBarGuard.exe') {
+foreach ($name in 'OneTaskBarNative.exe', 'OneTaskBarGuard.exe', 'OneTaskBarHelper.exe') {
     Copy-Item -LiteralPath (Join-Path $root "target\release\$name") -Destination (Join-Path $out $name) -Force
 }
 $files = [ordered]@{

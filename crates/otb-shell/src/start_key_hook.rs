@@ -243,20 +243,32 @@ fn emit(reaction: &KeyReaction) {
 }
 
 fn handle(vk: u32, down: bool) -> bool {
+    handle_with(vk, down, modifiers()).0
+}
+
+/// A key the administrator helper heard over an administrator window (`admin::kRemoteKey`), run as if this hook
+/// had heard it: bit 0 of the answer swallows it there, bit 1 says the switcher is up.
+pub fn remote_key(vk: u32, bits: isize) -> isize {
+    use crate::admin::key;
+    let mods = ModifierState { alt: bits & key::ALT != 0, shift: bits & key::SHIFT != 0, ctrl: bits & key::CONTROL != 0, win: bits & key::WIN != 0 };
+    let (swallow, switching) = handle_with(vk, bits & key::DOWN != 0, mods);
+    isize::from(swallow) | (isize::from(switching) << 1)
+}
+
+fn handle_with(vk: u32, down: bool, mods: ModifierState) -> (bool, bool) {
     if matches!(vk, VK_VOLUME_MUTE..=VK_VOLUME_UP) {
         // SAFETY: plain tick read.
         VOLUME_KEY_AT.store(unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }, Ordering::Relaxed);
     }
-    let mods = modifiers();
     let switched = is_input_switch(vk, down, mods);
     // A setter holding the state for a moment lets this key pass untouched rather than wait in the hook.
     let taken = ACTIVE.try_lock().and_then(|mut slot| {
         let hooked = slot.as_mut()?;
         let reaction = hooked.state.on_key(vk, down, mods);
-        Some((reaction, hooked.target, hooked.notice))
+        Some((reaction, hooked.target, hooked.notice, hooked.state.switching()))
     });
-    let Some((reaction, target, notice)) = taken else {
-        return false;
+    let Some((reaction, target, notice, switching)) = taken else {
+        return (false, false);
     };
     // Only a post: the owner schedules the read (the IME has not handled this key yet).
     if switched {
@@ -266,7 +278,7 @@ fn handle(vk: u32, down: bool) -> bool {
     for command in reaction.commands {
         dispatch(target, notice, command);
     }
-    reaction.swallow
+    (reaction.swallow, switching)
 }
 
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {

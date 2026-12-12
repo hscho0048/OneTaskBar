@@ -105,12 +105,21 @@ const ONCE: &str = "OneTaskBar.Native.Once";
 
 /// A task with no trigger, started only on demand (`Demand`): least privilege, this user.
 pub fn demand_definition(user: &str, executable: &str, arguments: &str) -> String {
+    on_demand(user, executable, arguments, "LeastPrivilege")
+}
+
+/// The same with the user's full rights (`LogonTask::RegisterElevated`): the administrator helper's task.
+pub fn elevated_definition(user: &str, executable: &str, arguments: &str) -> String {
+    on_demand(user, executable, arguments, "HighestAvailable")
+}
+
+fn on_demand(user: &str, executable: &str, arguments: &str, level: &str) -> String {
     let folder = executable.rsplit_once('\\').map_or("", |(f, _)| f);
     format!(
         concat!(
             r#"<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">"#,
             "<RegistrationInfo><Source>OneTaskBar.Native.v1|{user}</Source></RegistrationInfo>",
-            r#"<Principals><Principal id="CurrentUser"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>"#,
+            r#"<Principals><Principal id="CurrentUser"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>{level}</RunLevel></Principal></Principals>"#,
             "<Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
             "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled>",
             "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>5</Priority></Settings>",
@@ -120,7 +129,53 @@ pub fn demand_definition(user: &str, executable: &str, arguments: &str) -> Strin
         command = xml(executable),
         arguments = xml(arguments),
         folder = xml(folder),
+        level = level,
     )
+}
+
+/// Whether the task `name` is registered.
+pub fn exists(name: &str) -> bool {
+    // SAFETY: a plain lookup.
+    root().is_ok_and(|root| unsafe { root.GetTask(&BSTR::from(name)) }.is_ok())
+}
+
+/// Starts the task `name` now.
+pub fn start(name: &str) -> bool {
+    let none = VARIANT::default();
+    // SAFETY: starts a registered task of ours.
+    root().is_ok_and(|root| unsafe { root.GetTask(&BSTR::from(name)).and_then(|task| task.Run(&none)) }.is_ok())
+}
+
+/// Registers `definition` as `name` (create or update).
+pub fn put(name: &str, definition: &str) -> bool {
+    let none = VARIANT::default();
+    // SAFETY: a registration in the root folder.
+    root().is_ok_and(|root| unsafe {
+        root.RegisterTask(&BSTR::from(name), &BSTR::from(definition), TASK_CREATE_OR_UPDATE.0, &none, &none, TASK_LOGON_INTERACTIVE_TOKEN, &none)
+    }.is_ok())
+}
+
+/// Stops the running instances of `name` and removes it; true when it is gone.
+pub fn remove(name: &str) -> bool {
+    let Ok(root) = root() else { return false };
+    // SAFETY: stops and deletes only the named task, when it is there.
+    unsafe {
+        match root.GetTask(&BSTR::from(name)) {
+            Ok(task) => {
+                let _ = task.Stop(0);
+                root.DeleteTask(&BSTR::from(name), 0).is_ok()
+            }
+            Err(_) => true,
+        }
+    }
+}
+
+/// Stops the running instances of `name` without removing it.
+pub fn stop(name: &str) {
+    if let Ok(root) = root() {
+        // SAFETY: stops only the named task.
+        let _ = unsafe { root.GetTask(&BSTR::from(name)).and_then(|task| task.Stop(0)) };
+    }
 }
 
 /// Registers the on-demand task for this executable with `arguments` and starts it once (`RunOnce`): Task Scheduler
@@ -157,6 +212,8 @@ mod tests {
         assert!(text.contains(r"<WorkingDirectory>C:\A&amp;B</WorkingDirectory>"));
         assert!(text.contains("<Arguments>--replace</Arguments>") && text.contains("<Delay>PT0S</Delay>"));
         assert!(!definition("S", r"C:\x.exe", false).contains("<Arguments>"));
+        assert!(elevated_definition("S", r"C:\x.exe", "--a").contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(demand_definition("S", r"C:\x.exe", "--a").contains("<RunLevel>LeastPrivilege</RunLevel>"));
     }
 
     /// Task Scheduler checks the definition; nothing is registered (TASK_VALIDATE_ONLY).

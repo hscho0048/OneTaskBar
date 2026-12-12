@@ -25,7 +25,7 @@ $channel = if ($Beta) { 'beta' } else { 'stable' }
 $workspace = Select-String -LiteralPath (Join-Path $root 'Cargo.toml') -Pattern '^version = "(\d+\.\d+\.\d+)"' | Select-Object -First 1
 if (-not $workspace -or $workspace.Matches[0].Groups[1].Value -ne $Version) { throw ('Cargo.toml has another version than ' + $Version) }
 $env:OTB_BUILD_CODE = $BuildCode
-Invoke-Cargo build --release --locked -p otb-app -p otb-guard-bin --manifest-path (Join-Path $root 'Cargo.toml')
+Invoke-Cargo build --release --locked -p otb-app -p otb-guard-bin -p otb-helper --manifest-path (Join-Path $root 'Cargo.toml')
 $built = Join-Path $root 'target\release'
 $exe = Join-Path $built 'OneTaskBarNative.exe'
 $product = $Version + ' ' + $BuildCode + $(if ($Beta) { ' Beta' } else { '' })
@@ -33,6 +33,7 @@ $product = $Version + ' ' + $BuildCode + $(if ($Beta) { ' Beta' } else { '' })
 $sources = [ordered]@{
     'OneTaskBarNative.exe'    = $exe
     'OneTaskBarGuard.exe'     = Join-Path $built 'OneTaskBarGuard.exe'
+    'OneTaskBarHelper.exe'    = Join-Path $built 'OneTaskBarHelper.exe'
     'Install.ps1'             = Join-Path $PSScriptRoot 'Install.ps1'
     'Uninstall.ps1'           = Join-Path $PSScriptRoot 'Uninstall.ps1'
     'Uninstall.cmd'           = Join-Path $PSScriptRoot 'Uninstall.cmd'

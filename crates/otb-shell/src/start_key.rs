@@ -79,6 +79,13 @@ pub struct StartKeyState {
     consumed: [bool; 256],
 }
 
+impl StartKeyState {
+    /// The Alt+Tab switcher is up (its keys are taken).
+    pub fn switching(&self) -> bool {
+        self.switching
+    }
+}
+
 impl Default for StartKeyState {
     fn default() -> Self {
         Self {

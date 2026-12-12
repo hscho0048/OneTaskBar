@@ -81,6 +81,17 @@ fn run() -> i32 {
         otb_shell::outside::finish(&args, if done { otb_shell::outside::Outcome::Done } else { otb_shell::outside::Outcome::Failed });
         return i32::from(!done);
     }
+    // Administrator-window support (`admin::RunElevate` / `RunRegister`): the copy outside the package asks for the
+    // elevated run, which copies the helper and registers its task.
+    if otb_shell::outside::word(&args, "--admin-elevate").is_some() {
+        let Ok(_com) = ComApartment::sta() else { return 1 };
+        otb_shell::admin::run_elevate(&args);
+        return 0;
+    }
+    if args.iter().any(|a| a == "--admin-register") {
+        let Ok(_com) = ComApartment::sta() else { return 1 };
+        return otb_shell::admin::run_register(&args);
+    }
     // `--open-panel widgets` (the desktop's right-click entry) and `--settings` ask the running app (`main.cpp:320-335`);
     // with none running, `--settings` starts it with its settings window open.
     // `--open-panel <name>` names any panel in `control::PANELS` (they toggle), for the measurements as well.
@@ -363,6 +374,8 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
     let motion = MotionStyle { hover_grow: settings.hover_grow, ..MotionStyle::default() };
 
     let control = control::ControlWindow::create(&control_class_name())?;
+    // With the support on, the administrator helper starts and learns where Alt+Tab goes.
+    otb_shell::admin::connect(control.hwnd().0 as isize);
     // Order of teardown: the hook, then the dock (feeds, tray, surfaces), then the device.
     let mut hook = None;
     if start_key {
@@ -1299,6 +1312,12 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                             settings_host::desktop_menu(value != 0, panel.content.reply());
                         }
                     }
+                    "admin" => {
+                        if let Some(panel) = &settings_window {
+                            settings_host::admin(value != 0, control.hwnd().0 as isize, panel.content.reply());
+                            say(&otb_i18n::t("Windows 확인을 기다립니다"));
+                        }
+                    }
                     "wallpaper-apply" => {
                         if let Some(panel) = &settings_window {
                             say(&otb_i18n::t(settings_host::apply_wallpaper(panel.content.reply())));
@@ -1502,6 +1521,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                             states.insert("autohide", takeover.as_ref().map_or_else(otb_dock::takeover::windows_auto_hide, |h| h.user_auto_hide()));
                             states.insert("startup", otb_shell::logon::enabled());
                             states.insert("desktop-menu", otb_shell::menu_entry::present());
+                            states.insert("admin", otb_shell::admin::registered());
                         }
                         let look = otb_theme::WindowsLook::read();
                         panel.content.set_dark(style.dark || look.apps_dark);
