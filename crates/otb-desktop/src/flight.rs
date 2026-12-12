@@ -209,6 +209,10 @@ pub struct MediaFlight {
     pulse: Option<Instant>,
     /// A flight landed since the owner last asked (it trims the device then).
     landed: bool,
+    /// The window in front is looked at again once a flight lands: one opened by a restore came to the front while it
+    /// flew (unheard then), and Windows' animation came back for it on landing. Without this every second minimise
+    /// went by unflown.
+    reobserve: bool,
     /// The longest frame of the last flight (ms), and frames drawn (checks).
     pub slowest: f64,
     pub frames: u32,
@@ -246,6 +250,7 @@ impl MediaFlight {
             waiting: 0,
             pulse: None,
             landed: false,
+            reobserve: false,
             slowest: 0.0,
             frames: 0,
         }
@@ -274,9 +279,18 @@ impl MediaFlight {
         self.held == Some(window) && self.armed == Some(window)
     }
 
-    /// When it wants to be woken (the 250 ms pulse that follows the held window while it is in front).
+    /// When it wants to be woken (the 250 ms pulse that follows the held window while it is in front, or at once to
+    /// look at the window in front after a landing).
     pub fn next_wake(&self) -> Option<Duration> {
+        if self.reobserve {
+            return Some(Duration::ZERO);
+        }
         self.pulse.map(|at| at.saturating_duration_since(Instant::now()))
+    }
+
+    /// The window held now (the one that flies, or would).
+    pub fn held(&self) -> Option<HWND> {
+        self.held
     }
 
     /// What the hooks saw; call after dispatching messages.
@@ -304,6 +318,10 @@ impl MediaFlight {
                     }
                 }
             }
+        }
+        if !self.flying && std::mem::take(&mut self.reobserve) {
+            // SAFETY: a plain foreground query.
+            self.observe(comp, hooks, unsafe { GetForegroundWindow() });
         }
         if self.pulse.is_some_and(|at| Instant::now() >= at) {
             // SAFETY: plain window queries.
@@ -616,7 +634,8 @@ impl MediaFlight {
     }
 
     /// Shows the thumbnail where the window was, topmost over everything, and reads that picture back (held only until
-    /// the first frame puts it on the GPU).
+    /// the first frame puts it on the GPU). A large window is read at half size: the read-back and its copy were the
+    /// hitch at a flight's start (millions of pixels at 200 %), and the sheet shrinks at once anyway.
     fn capture(&mut self, comp: &WinComp) -> bool {
         use windows::Win32::Graphics::Gdi::*;
         (self.pixels, self.picture) = (None, None);
@@ -634,19 +653,26 @@ impl MediaFlight {
             let _ = SetWindowPos(plane.hwnd(), Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             let _ = windows::Win32::Graphics::Dwm::DwmFlush();
             let _ = windows::Win32::Graphics::Dwm::DwmFlush();
-            let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: width, biHeight: -height, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
+            let half = width * height > 1_200_000;
+            let (out_w, out_h) = if half { (width / 2, height / 2) } else { (width, height) };
+            let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: out_w, biHeight: -out_h, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
             let screen = GetDC(None);
             let memory = CreateCompatibleDC(Some(screen));
             let mut bits = std::ptr::null_mut();
             let read = match CreateDIBSection(Some(screen), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
                 Ok(bitmap) => {
                     let old = SelectObject(memory, bitmap.into());
-                    let read = BitBlt(memory, 0, 0, width, height, Some(screen), b.left, b.top, SRCCOPY).is_ok();
+                    let read = if half {
+                        SetStretchBltMode(memory, COLORONCOLOR);
+                        StretchBlt(memory, 0, 0, out_w, out_h, Some(screen), b.left, b.top, width, height, SRCCOPY).as_bool()
+                    } else {
+                        BitBlt(memory, 0, 0, width, height, Some(screen), b.left, b.top, SRCCOPY).is_ok()
+                    };
                     let _ = GdiFlush();
                     if read {
-                        let mut pixels = std::slice::from_raw_parts(bits.cast::<u8>(), (width * height * 4) as usize).to_vec();
+                        let mut pixels = std::slice::from_raw_parts(bits.cast::<u8>(), (out_w * out_h * 4) as usize).to_vec();
                         pixels.iter_mut().skip(3).step_by(4).for_each(|a| *a = 255);
-                        self.pixels = Some((pixels, width as u32, height as u32));
+                        self.pixels = Some((pixels, out_w as u32, out_h as u32));
                     }
                     SelectObject(memory, old);
                     let _ = DeleteObject(bitmap.into());
@@ -767,6 +793,7 @@ impl MediaFlight {
         // Windows' own animation comes back at once (the way back switches it off again).
         self.disarm();
         self.landed = true;
+        self.reobserve = true;
         tracing::info!(target: "flight", "{}, slowest frame {:.1} ms, {} frames", if self.restore { "opened" } else { "folded" }, self.slowest, self.frames);
     }
 }

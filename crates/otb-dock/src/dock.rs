@@ -55,7 +55,8 @@ fn slot(piece: Piece) -> usize {
 }
 
 /// Where each app window shown on the dock minimises to: its app's icon on screen (pixels).
-type MinRects = Rc<RefCell<Vec<(isize, RECT)>>>;
+/// (window, the shell's answer, the icon): while the dock is away the answer lies on the edge it comes back from.
+type MinRects = Rc<RefCell<Vec<(isize, RECT, RECT)>>>;
 
 /// `HSHELL_GETMINRECT`: the shell asks where a window minimises to (`lParam` a `SHELLHOOKINFO`).
 const HSHELL_GETMINRECT: usize = 4;
@@ -102,8 +103,8 @@ fn answer_min_rect(info: isize, rects: &MinRects) -> bool {
     // SAFETY: committed, writable memory of this process large enough for the record (checked above).
     unsafe {
         let record = &mut *(info as *mut SHELLHOOKINFO);
-        match rects.borrow().iter().find(|(w, _)| *w == record.hwnd.0 as isize) {
-            Some((_, rect)) => {
+        match rects.borrow().iter().find(|(w, ..)| *w == record.hwnd.0 as isize) {
+            Some((_, rect, _)) => {
                 record.rc = for_window(record.hwnd, *rect);
                 true
             }
@@ -823,7 +824,8 @@ impl Dock {
         let scale = self.surfaces.surface(Piece::Apps).scale();
         for (i, item) in self.items.iter().enumerate() {
             let target = if i < self.layout.visible { self.column(self.layout.item_x(i)) } else { more };
-            let Some(mut rect) = target.map(|slot| icon_square(slot, scale, self.layout.vertical)) else { continue };
+            let Some(icon) = target.map(|slot| icon_square(slot, scale, self.layout.vertical)) else { continue };
+            let mut rect = icon;
             if self.away {
                 let m = self.metrics.monitor;
                 match self.metrics.edge {
@@ -833,14 +835,21 @@ impl Dock {
                     crate::layout::Edge::Right => rect = RECT { left: m.right - 2, right: m.right, ..rect },
                 }
             }
-            table.extend(item.windows.iter().map(|&w| (w as isize, rect)));
+            table.extend(item.windows.iter().map(|&w| (w as isize, rect, icon)));
         }
         *self.min_rects.borrow_mut() = table;
     }
 
-    /// Where `window` minimises to on this dock (its app's icon, screen pixels), when it is on the dock.
+    /// Where `window` minimises to on this dock (its app's icon as shown, screen pixels), when it is on the dock.
     pub fn minimise_target(&self, window: HWND) -> Option<RECT> {
-        self.min_rects.borrow().iter().find(|(w, _)| *w == window.0 as isize).map(|(_, r)| *r)
+        self.min_rects.borrow().iter().find(|(w, ..)| *w == window.0 as isize).map(|(_, _, icon)| *icon)
+    }
+
+    /// An auto-hidden dock comes out (a window flies into one of its icons); it slides away again as after a visit.
+    pub fn reveal(&mut self) {
+        if self.auto_hide && self.away {
+            self.reveal_pending = true;
+        }
     }
 
     fn more_key(&self) -> Option<RECT> {
@@ -1484,7 +1493,7 @@ mod tests {
     fn a_minimising_window_is_given_its_dock_icon() {
         use windows::Win32::UI::WindowsAndMessaging::SHELLHOOKINFO;
         let icon = RECT { left: 600, top: 904, right: 650, bottom: 948 };
-        let rects: MinRects = Rc::new(RefCell::new(vec![(0x1234, icon)]));
+        let rects: MinRects = Rc::new(RefCell::new(vec![(0x1234, icon, icon)]));
         let mut info = Box::new(SHELLHOOKINFO { hwnd: HWND(0x1234 as *mut _), rc: RECT::default() });
         assert!(answer_min_rect(&raw mut *info as isize, &rects));
         assert_eq!(info.rc, icon);

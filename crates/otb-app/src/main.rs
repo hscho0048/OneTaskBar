@@ -1254,6 +1254,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                 genie: genie_on,
                 docks: std::iter::once(&dock).chain(others.iter().map(|(_, d)| d)).collect(),
             };
+            let was_flying = flying.flying();
             // Windows this app opened that the flight folded: out of the capsule again, or as usual.
             for window in otb_dock::actions::take_flight_restores() {
                 let window = windows::Win32::Foundation::HWND(window as *mut _);
@@ -1267,6 +1268,18 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                 flying.refresh(&comp, &feed);
             }
             flying.pump(&comp, &feed);
+            // A window flying into (or out of) a hidden dock's icon: the dock comes out for it, then slides away
+            // again on its own as after any visit.
+            if !was_flying
+                && flying.flying()
+                && let Some(window) = flying.held()
+            {
+                for d in std::iter::once(&mut dock).chain(others.iter_mut().map(|(_, d)| d)) {
+                    if d.minimise_target(window).is_some() {
+                        d.reveal();
+                    }
+                }
+            }
             let now = std::time::Instant::now();
             if flying.flying() {
                 flying.step(&comp, now.duration_since(flight_last).as_secs_f64());
