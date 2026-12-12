@@ -128,7 +128,7 @@ pub fn run(args: &[String]) -> i32 {
         desktop_strip: false,
         extras: 0,
     };
-    let metrics = DockMetrics { monitor: info.rcMonitor, work: info.rcWork, replace: false, edge, spacing: 12.0 };
+    let metrics = DockMetrics { monitor: info.rcMonitor, work: info.rcWork, replace: false, edge, spacing: 12.0, auto_hide: false };
     let mut dock = match Dock::new(&comp, ThemeStyle::default(), monitor, metrics, inputs, MotionStyle::default()) {
         Ok(d) => d,
         Err(e) => {

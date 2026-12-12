@@ -713,7 +713,9 @@ impl Dock {
             return;
         }
         self.auto_hide = on;
-        // Hiding itself, the dock slides over the windows (no band); back, it keeps them clear again.
+        // Hiding itself, the dock slides over the windows (no band) at its gap; back, it keeps them clear again.
+        self.metrics.auto_hide = on;
+        self.relayout = true;
         self.reserve_band();
         tracing::info!(on, "dock auto-hide");
         if on {
@@ -912,6 +914,8 @@ impl Dock {
     /// The monitor's size, work area or scale changed (display settings, taskbar size): the dock lays out and
     /// places itself again on the next frame. Only the screen-derived parts are taken; the row's own inputs stay.
     pub fn set_place(&mut self, metrics: DockMetrics, screen_length: f32) {
+        // Whether the dock hides itself is its own to know.
+        let metrics = DockMetrics { auto_hide: self.auto_hide, ..metrics };
         let same = metrics.monitor == self.metrics.monitor && metrics.work == self.metrics.work && screen_length == self.inputs.screen_width;
         if same {
             return;
@@ -1545,7 +1549,7 @@ mod tests {
         let mut comp = WinComp::new(&device).expect("comp");
         // SAFETY: the primary monitor's handle.
         let monitor = unsafe { windows::Win32::Graphics::Gdi::MonitorFromPoint(POINT { x: 0, y: 0 }, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY) };
-        let metrics = DockMetrics { monitor: Default::default(), work: Default::default(), replace: false, edge: crate::layout::Edge::Bottom, spacing: 12.0 };
+        let metrics = DockMetrics { monitor: Default::default(), work: Default::default(), replace: false, edge: crate::layout::Edge::Bottom, spacing: 12.0, auto_hide: false };
         let pin = Pin { key: "pinned-tool".into(), executable: r"C:\nowhere\tool.exe".into(), ..Default::default() };
         let mut main = Dock::new(&comp, ThemeStyle::default(), monitor, metrics, inputs(), MotionStyle::default()).expect("dock");
         let mut other = Dock::new(&comp, ThemeStyle::default(), monitor, metrics, inputs(), MotionStyle::default()).expect("dock");
@@ -1571,7 +1575,7 @@ mod tests {
         let _com = ComApartment::sta().expect("STA");
         let device = GraphicsDevice::new().expect("device");
         let mut comp = WinComp::new(&device).expect("comp");
-        let metrics = DockMetrics { monitor: Default::default(), work: Default::default(), replace: false, edge: crate::layout::Edge::Bottom, spacing: 12.0 };
+        let metrics = DockMetrics { monitor: Default::default(), work: Default::default(), replace: false, edge: crate::layout::Edge::Bottom, spacing: 12.0, auto_hide: false };
         let mut dock = Dock::new(&comp, ThemeStyle::default(), HMONITOR::default(), metrics, inputs(), MotionStyle::default()).expect("dock");
         let pin = Pin { key: "pinned-tool".into(), executable: r"C:\nowhere\tool.exe".into(), ..Default::default() };
         dock.set_pins(vec![pin], &["pinned-tool".to_owned()]);
@@ -1598,7 +1602,7 @@ mod tests {
         let _com = ComApartment::sta().expect("STA");
         let device = GraphicsDevice::new().expect("device");
         let comp = WinComp::new(&device).expect("comp");
-        let metrics = DockMetrics { monitor: Default::default(), work: Default::default(), replace: false, edge: crate::layout::Edge::Bottom, spacing: 12.0 };
+        let metrics = DockMetrics { monitor: Default::default(), work: Default::default(), replace: false, edge: crate::layout::Edge::Bottom, spacing: 12.0, auto_hide: false };
         let mut dock = Dock::new(&comp, ThemeStyle::default(), HMONITOR::default(), metrics, inputs(), MotionStyle::default()).expect("dock");
         // As if shown, with auto-hide on.
         dock.visible = true;
@@ -1629,7 +1633,7 @@ mod tests {
         let _com = ComApartment::sta().expect("STA");
         let device = GraphicsDevice::new().expect("device");
         let mut comp = WinComp::new(&device).expect("comp");
-        let metrics = DockMetrics { monitor: Default::default(), work: Default::default(), replace: false, edge: crate::layout::Edge::Bottom, spacing: 12.0 };
+        let metrics = DockMetrics { monitor: Default::default(), work: Default::default(), replace: false, edge: crate::layout::Edge::Bottom, spacing: 12.0, auto_hide: false };
         let mut dock = Dock::new(&comp, ThemeStyle::default(), HMONITOR::default(), metrics, inputs(), MotionStyle::default()).expect("dock");
         dock.set_auto_hide(&comp, true);
         // Away (slid out) when a full-screen app comes.
@@ -1661,7 +1665,7 @@ mod tests {
         let device = GraphicsDevice::new().expect("device");
         let mut comp = WinComp::new(&device).expect("comp");
         let monitor = HMONITOR::default();
-        let metrics = DockMetrics { monitor: Default::default(), work: Default::default(), replace: false, edge: crate::layout::Edge::Bottom, spacing: 12.0 };
+        let metrics = DockMetrics { monitor: Default::default(), work: Default::default(), replace: false, edge: crate::layout::Edge::Bottom, spacing: 12.0, auto_hide: false };
         let mut dock = Dock::new(&comp, ThemeStyle::default(), monitor, metrics, inputs(), MotionStyle::default()).expect("dock");
         dock.set_items(&mut comp, &device, row(&["a", "b", "c", "d"])).expect("items");
 

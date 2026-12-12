@@ -75,15 +75,17 @@ pub struct NowBarDock {
 }
 
 /// `NowBarLayout.Fit` (bottom dock): the capsule and the open player, monitor DIPs.
-/// `waiting`: the activity chips after it, which take their room first (`reserve`); the capsule and the chips are
-/// centred together in the room before the start piece.
+/// `waiting`: the activity chips after it, which take their room first (`reserve`). The capsule sits at the screen's
+/// bottom left corner, 12 in (the dock's own gap) on the dock's line, the chips after it (C++ centred the two in the
+/// room before the start piece: the capsule floated somewhere in the middle).
 fn fit(screen_w: f32, start_left: f32, line_top: f32, media_width: f32, waiting: usize) -> (Box2, Box2) {
     let gap = (start_left - 24.0).max(1.0);
     let (_, _, media_room) = crate::activity_chips::plan(gap, true, waiting);
     let taken = gap - media_room;
     let limit = STATUS_WIDTH.min(gap - taken).max(1.0);
     let compact = if limit < 84.0 { COMPACT.min(limit) } else { limit.min(media_width) };
-    let capsule_x = MARGIN + ((gap - compact - taken) / 2.0).max(0.0);
+    let _ = taken;
+    let capsule_x = MARGIN;
     let popup_w = 400.0f32.min(screen_w - 24.0).max(1.0);
     let popup_h = 130.0f32.min((line_top - 8.0 - 12.0).max(100.0));
     let open_x = (capsule_x + compact / 2.0 - popup_w / 2.0).clamp(12.0, (screen_w - popup_w - 12.0).max(12.0));
@@ -718,20 +720,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_capsule_sits_centred_before_the_start_piece_and_the_player_above_it() {
-        // 1440 wide, the start piece at 560, the line at 900.
+    fn the_capsule_sits_in_the_bottom_left_corner_and_the_player_above_it() {
+        // 1440 wide, the start piece at 560, the dock's line at 900.
         let (capsule, open) = fit(1440.0, 560.0, 900.0, 220.0, 0);
         assert_eq!((capsule.w, capsule.h, capsule.y), (220.0, 44.0, 900.0));
-        assert!((capsule.x - (12.0 + (536.0 - 220.0) / 2.0)).abs() < 0.01, "centred in the room before the start piece");
+        assert_eq!(capsule.x, 12.0, "12 in from the left, as the dock's gap");
         assert_eq!((open.w, open.h), (400.0, 130.0));
         assert!((open.y + open.h - (900.0 + 44.0)).abs() < 0.01, "its foot on the capsule's");
-        assert!((open.x + 200.0 - (capsule.x + 110.0)).abs() < 0.01, "centred on the capsule");
+        assert_eq!(open.x, 12.0, "centred on the capsule as far as the screen's edge allows (12 in)");
         // Little room: a round.
         let (round, _) = fit(1440.0, 90.0, 900.0, 220.0, 0);
-        // Two chips waiting: they take 2 x (150 + 8) first; the capsule and they are centred together.
+        // Two chips waiting: they come after the capsule, which stays in the corner.
         let (with, _) = fit(1440.0, 560.0, 900.0, 220.0, 2);
-        assert_eq!(with.w, 220.0);
-        assert!((with.x - (12.0 + (536.0 - 220.0 - 316.0) / 2.0)).abs() < 0.01);
+        assert_eq!((with.w, with.x), (220.0, 12.0));
         assert_eq!(round.w, 44.0);
         assert!(spring(0.2, OMEGA) > 0.99 && spring(0.0, OMEGA) == 0.0);
     }

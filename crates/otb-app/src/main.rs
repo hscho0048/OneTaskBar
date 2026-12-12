@@ -270,7 +270,7 @@ fn dock_place(settings: &DockSettings, monitor: HMONITOR, replace: bool) -> (Doc
         let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
         (info, x as f32 / 96.0)
     };
-    let metrics = DockMetrics { monitor: info.rcMonitor, work: info.rcWork, replace, edge: settings.edge, spacing: settings.spacing };
+    let metrics = DockMetrics { monitor: info.rcMonitor, work: info.rcWork, replace, edge: settings.edge, spacing: settings.spacing, auto_hide: false };
     let along = if !settings.edge.vertical() {
         info.rcMonitor.right - info.rcMonitor.left
     } else if replace {
@@ -755,6 +755,12 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
             let mut start = windows::Win32::Foundation::RECT::default();
             // SAFETY: plain window read.
             let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(dock.hwnd(otb_dock::surfaces::Piece::Start), &mut start) };
+            // The line is the dock pill's top (the start piece sits 2 DIPs lower): the capsule's foot on the dock's.
+            let mut pill = windows::Win32::Foundation::RECT::default();
+            // SAFETY: plain window read.
+            if unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(dock.hwnd(otb_dock::surfaces::Piece::Apps), &mut pill) }.is_ok() && pill.bottom > pill.top {
+                start.top = pill.top;
+            }
             let hidden = dock.away() || now_concealed;
             let line = (monitor.0 as isize, start.left, start.top, hidden);
             if now_line != Some(line) {
