@@ -6,8 +6,12 @@
 //!
 //! Edit mode is in `quick/edit.rs`.
 //!
-//! ponytail: the group's unfold motion, the two-row media card,
-//! the Samsung settings key, the power-mode switch and power saving (its Windows page opens instead) and automatic start come in the next slices.
+//! With Samsung Settings installed its key, with the app's own icon, leads the header keys (`QuickGridState.SamsungIcon`).
+//!
+//! The group unfolds with its toggles coming in one after another (rising and fading in) when animations are on.
+//!
+//! ponytail: the two-row media card, the power-mode switch and power saving (its Windows page opens instead) and
+//! automatic start come in the next slices.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -46,6 +50,7 @@ const CONTROL: f32 = 60.0;
 const CLOCK: i32 = 1;
 const POWER: i32 = 3;
 const HOME: i32 = 4;
+const SAMSUNG: i32 = 16;
 const BATTERY: i32 = 5;
 const EDIT: i32 = 6;
 const NOTICES: i32 = 7;
@@ -125,6 +130,7 @@ fn open(target: &str) {
 /// The Samsung apps the shortcuts start, by a part of their AppsFolder id, else by name (`FindApps`).
 fn find_apps(store: &DataStore) -> HashMap<&'static str, String> {
     const MARKERS: &[(&str, &str, Option<&str>, Option<&str>)] = &[
+        ("samsung-settings", "SamsungSettings", Some("삼성 설정"), Some("Samsung Settings")),
         ("devices", "SamsungMyDevices", Some("주변 기기 연결"), None),
         ("buds", "SAMSUNGELECTRONICSCO.LTD.GalaxyBuds_", Some("Galaxy Buds"), Some("갤럭시 버즈")),
         ("ai-select", "SmartSelect_", None, None),
@@ -158,6 +164,11 @@ pub struct Quick {
     windows_dark: bool,
     awake: bool,
     installed: HashMap<&'static str, String>,
+    /// The Samsung Settings key's icon.
+    icons: otb_dock::paint::DockIcons,
+    /// When the group last unfolded (its toggles come in), and whether the app's animations are on.
+    unfold_at: Option<Instant>,
+    motion: bool,
     audio: AudioState,
     wifi: WifiState,
     light: i32,
@@ -216,6 +227,9 @@ impl Quick {
             windows_dark: false,
             awake: false,
             installed: HashMap::new(),
+            icons: otb_dock::paint::DockIcons::with_capacity(2),
+            unfold_at: None,
+            motion: true,
             audio: AudioState::default(),
             wifi: WifiState::default(),
             light: -1,
@@ -458,7 +472,18 @@ impl Quick {
         }
     }
 
-    fn draw_header(&self, p: &mut Painter<'_, '_>) -> WinResult<()> {
+    /// The app's animations (`Animations` and Windows' own): off, the group unfolds at once.
+    pub fn set_motion(&mut self, on: bool) {
+        self.motion = on;
+    }
+
+    /// Seconds since the group unfolded, while its toggles still come in.
+    fn unfolding(&self) -> Option<f32> {
+        let t = self.unfold_at?.elapsed().as_secs_f32();
+        (t < 0.22 + 0.02 * self.members.len() as f32).then_some(t)
+    }
+
+    fn draw_header(&mut self, p: &mut Painter<'_, '_>) -> WinResult<()> {
         let right = p.width - RIGHT;
         // SAFETY: reads the local time.
         let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
@@ -476,10 +501,26 @@ impl Quick {
         })?;
         // The keys at the right (32, glyph 21).
         let tool = 32.0;
-        let mut x = right - 2.0 - tool * 2.0;
-        for (id, glyph) in [(HOME, "home"), (POWER, "power")] {
+        let samsung = self.installed.get("samsung-settings").cloned();
+        let keys: Vec<(i32, &str)> = samsung.iter().map(|_| (SAMSUNG, "settings")).chain([(HOME, "home"), (POWER, "power")]).collect();
+        let mut x = right - 2.0 - tool * keys.len() as f32;
+        for (id, glyph) in keys {
             let key = Rect::from_ltrb(x, top + (HEADER - tool) / 2.0, x + tool, top + (HEADER + tool) / 2.0);
-            p.press(id, key, |p| p.named(glyph, Point::new(key.left + tool / 2.0, key.top + tool / 2.0), 21.0, ink, None))?;
+            let middle = Point::new(key.left + tool / 2.0, key.top + tool / 2.0);
+            let icon = match (&samsung, id) {
+                (Some(app), SAMSUNG) => {
+                    let source = format!("shell:AppsFolder\\{app}");
+                    self.icons.bitmap_for(&p.dc, app, move || source, (24.0 * p.scale()).round() as u32)
+                }
+                _ => None,
+            };
+            p.press(id, key, |p| match &icon {
+                Some(bitmap) => {
+                    p.bitmap(bitmap, Rect::from_ltrb(middle.x - 12.0, middle.y - 12.0, middle.x + 12.0, middle.y + 12.0));
+                    Ok(())
+                }
+                None => p.named(glyph, middle, 21.0, ink, None),
+            })?;
             x += tool;
         }
         Ok(())
@@ -643,6 +684,7 @@ impl Quick {
         let (ink, soft, on_face, on_ink, inactive) = (p.ink(), p.muted(), otb_theme::on_face_color(p.look, 1.0), otb_theme::on_ink_color(p.look, 1.0), flat_inactive(p.look));
         let members = self.members.clone();
         let group_scroll = self.group_scroll;
+        let unfold = self.unfolding().filter(|_| tall);
         let clip = Rect::from_ltrb(rect.left, rect.top + if tall { 4.0 } else { 0.0 }, rect.right, rect.bottom - if self.contents { 28.0 } else if tall { 18.0 } else { 0.0 });
         p.clipped(clip, |p| {
             for (i, key) in members.iter().enumerate().take(visible.max(0) as usize) {
@@ -665,16 +707,24 @@ impl Quick {
                     p.circle(Point::new(cx, cy), size / 2.0, if on { on_face } else { inactive })?;
                     p.named(glyph, Point::new(cx, cy), size * 0.5, if on { on_ink } else { ink }, None)
                 };
-                if self.contents {
-                    self.member_rects.push((key.clone(), Rect::from_ltrb(cx - cell / 2.0, cy - size / 2.0, cx + cell / 2.0, cy + size / 2.0 + if tall { 22.0 } else { 0.0 })));
-                    body(p)?;
-                } else {
-                    p.press(TOGGLES + i as i32, circle, body)?;
-                }
-                if tall {
-                    let name = otb_i18n::t(spec.title);
-                    p.label(&name, 11.0, 400, TextAlign::Center, Rect::from_ltrb(cx - cell / 2.0, cy + size / 2.0 + 6.0, cx + cell / 2.0, cy + size / 2.0 + 22.0), soft)?;
-                }
+                // Unfolding: each toggle a little after the one before, rising 10 DIPs and fading in.
+                let k = unfold.map_or(1.0, |t| {
+                    let t = ((t - 0.02 * i as f32) / 0.22).clamp(0.0, 1.0);
+                    1.0 - (1.0 - t).powi(3)
+                });
+                p.moved(0.0, 10.0 * (1.0 - k), k, |p| {
+                    if self.contents {
+                        self.member_rects.push((key.clone(), Rect::from_ltrb(cx - cell / 2.0, cy - size / 2.0, cx + cell / 2.0, cy + size / 2.0 + if tall { 22.0 } else { 0.0 })));
+                        body(p)?;
+                    } else {
+                        p.press(TOGGLES + i as i32, circle, body)?;
+                    }
+                    if tall {
+                        let name = otb_i18n::t(spec.title);
+                        p.label(&name, 11.0, 400, TextAlign::Center, Rect::from_ltrb(cx - cell / 2.0, cy + size / 2.0 + 6.0, cx + cell / 2.0, cy + size / 2.0 + 22.0), soft)?;
+                    }
+                    Ok(())
+                })?;
             }
             Ok(())
         })?;
@@ -808,6 +858,7 @@ impl PanelContent for Quick {
 
     fn bind(&mut self, window: HWND) {
         self.window = window.0 as isize;
+        self.icons.set_wake(window);
     }
 
     fn load(&mut self) {
@@ -845,10 +896,12 @@ impl PanelContent for Quick {
 
     fn released(&mut self) {
         self.card.release();
+        self.icons = otb_dock::paint::DockIcons::with_capacity(2);
+        self.icons.set_wake(HWND(self.window as *mut _));
     }
 
     fn poll(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.icons.take_arrived();
         if let Some(s) = self.subs.audio.as_ref().and_then(|s| s.receiver().try_iter().last())
             && self.dragging != Some(1)
         {
@@ -897,6 +950,14 @@ impl PanelContent for Quick {
         let x = sw - w - 12.0;
         let y = sh - h - if at.vertical { 0.0 } else { at.band } - 8.0;
         Point::new(x.min(sw - w - 12.0).max(12.0), y.min(sh - h - 12.0).max(12.0))
+    }
+
+    /// The group's toggles coming in.
+    fn step(&mut self, _seconds: f64) -> bool {
+        if self.unfolding().is_none() {
+            self.unfold_at = None;
+        }
+        self.unfold_at.is_some()
     }
 
     fn due(&self) -> Option<Instant> {
@@ -1038,6 +1099,7 @@ impl PanelContent for Quick {
             EXPAND => {
                 self.expanded = !self.expanded;
                 self.group_scroll = 0.0;
+                self.unfold_at = (self.expanded && self.motion).then(Instant::now);
             }
             EDIT => self.set_editing(!self.editing),
             CLOCK => self.requests.push(QuickRequest::Calendar),
@@ -1051,6 +1113,12 @@ impl PanelContent for Quick {
             HOME => {
                 self.requests.push(QuickRequest::Settings);
                 self.close = true;
+            }
+            SAMSUNG => {
+                if let Some(app) = self.installed.get("samsung-settings") {
+                    otb_dock::actions::launch(format!("shell:AppsFolder\\{app}"), false);
+                    self.close = true;
+                }
             }
             BATTERY => self.requests.push(QuickRequest::Page(crate::detail::Page::Power)),
             MEDIA_SHUFFLE | MEDIA_PREVIOUS | MEDIA_NEXT => {

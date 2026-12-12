@@ -1471,6 +1471,7 @@ fn run_dock(start_key: bool, replace: Option<std::path::PathBuf>) -> windows::co
                             detail.iter_mut().for_each(|d| d.hide_now());
                         }
                         panel.set_look(style, motion);
+                        panel.content.set_motion(motion);
                         panel.set_owned(vec![status]);
                         if let Err(e) = panel.toggle(&mut comp, &device, dock_side(&settings)) {
                             tracing::warn!(%e, "quick settings not shown");
