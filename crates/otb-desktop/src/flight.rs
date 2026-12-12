@@ -413,7 +413,10 @@ impl MediaFlight {
         match hooks.target_for(window, monitor) {
             Some((capsule, recipient)) => self.begin(comp, false, capsule, recipient),
             None => {
+                // Already minimised: Windows' own animation cannot be had back for this one; it is put back on for the
+                // next time (the window stays held, unarmed).
                 tracing::info!(target: "flight", "minimise not flown: no target for this window");
+                self.disarm();
                 false
             }
         }

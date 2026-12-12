@@ -822,29 +822,51 @@ impl Dock {
     /// the same place flattened onto the screen edge it comes back from.
     fn refresh_min_rects(&self) {
         let mut table = Vec::new();
-        let more = self.more_key();
-        let scale = self.surfaces.surface(Piece::Apps).scale();
         for (i, item) in self.items.iter().enumerate() {
-            let target = if i < self.layout.visible { self.column(self.layout.item_x(i)) } else { more };
-            let Some(icon) = target.map(|slot| icon_square(slot, scale, self.layout.vertical)) else { continue };
-            let mut rect = icon;
-            if self.away {
-                let m = self.metrics.monitor;
-                match self.metrics.edge {
-                    crate::layout::Edge::Bottom => rect = RECT { top: m.bottom - 2, bottom: m.bottom, ..rect },
-                    crate::layout::Edge::Top => rect = RECT { top: m.top, bottom: m.top + 2, ..rect },
-                    crate::layout::Edge::Left => rect = RECT { left: m.left, right: m.left + 2, ..rect },
-                    crate::layout::Edge::Right => rect = RECT { left: m.right - 2, right: m.right, ..rect },
-                }
-            }
+            let Some((rect, icon)) = self.icon_of(i) else { continue };
             table.extend(item.windows.iter().map(|&w| (w as isize, rect, icon)));
         }
         *self.min_rects.borrow_mut() = table;
     }
 
-    /// Where `window` minimises to on this dock (its app's icon as shown, screen pixels), when it is on the dock.
+    /// App `index`'s minimise targets: the shell's answer (on the edge while the dock is away) and its icon as shown.
+    fn icon_of(&self, index: usize) -> Option<(RECT, RECT)> {
+        let scale = self.surfaces.surface(Piece::Apps).scale();
+        let slot = if index < self.layout.visible { self.column(self.layout.item_x(index)) } else { self.more_key() }?;
+        let icon = icon_square(slot, scale, self.layout.vertical);
+        let mut rect = icon;
+        if self.away {
+            let m = self.metrics.monitor;
+            match self.metrics.edge {
+                crate::layout::Edge::Bottom => rect = RECT { top: m.bottom - 2, bottom: m.bottom, ..rect },
+                crate::layout::Edge::Top => rect = RECT { top: m.top, bottom: m.top + 2, ..rect },
+                crate::layout::Edge::Left => rect = RECT { left: m.left, right: m.left + 2, ..rect },
+                crate::layout::Edge::Right => rect = RECT { left: m.right - 2, right: m.right, ..rect },
+            }
+        }
+        Some((rect, icon))
+    }
+
+    /// Where `window` minimises to on this dock (its app's icon as shown, screen pixels), when its app is on the dock:
+    /// from the table, else the item that lists it, else the item its app belongs to (a window the row has not read
+    /// yet, or one whose app id came late). Every window of an app goes to that app's icon.
     pub fn minimise_target(&self, window: HWND) -> Option<RECT> {
-        self.min_rects.borrow().iter().find(|(w, ..)| *w == window.0 as isize).map(|(_, _, icon)| *icon)
+        if let Some(icon) = self.min_rects.borrow().iter().find(|(w, ..)| *w == window.0 as isize).map(|(_, _, icon)| *icon) {
+            return Some(icon);
+        }
+        let handle = window.0 as usize;
+        let index = self.items.iter().position(|i| i.windows.contains(&handle)).or_else(|| {
+            let seen = crate::app_windows::list_app_windows(false).into_iter().find(|w| w.handle == handle)?;
+            self.items.iter().position(|i| crate::state::belongs(i, &seen))
+        })?;
+        let (_, icon) = self.icon_of(index)?;
+        tracing::info!(target: "flight", key = %self.items[index].key, "minimise target found past the table");
+        Some(icon)
+    }
+
+    /// The table's size and the row's (the flight's log when a window has no target).
+    pub fn target_counts(&self) -> (usize, usize) {
+        (self.min_rects.borrow().len(), self.items.len())
     }
 
     /// An auto-hidden dock comes out (a window flies into one of its icons); it slides away again as after a visit.

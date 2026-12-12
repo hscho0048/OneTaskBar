@@ -400,9 +400,31 @@ impl otb_desktop::flight::FlightHooks for FlightFeed<'_> {
 
     fn target_for(&self, window: windows::Win32::Foundation::HWND, monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> Option<(windows::Win32::Foundation::RECT, windows::Win32::Foundation::HWND)> {
         if self.playing(window) {
-            return self.target(monitor);
+            // The capsule (also while hidden with the dock), else the app's icon on a dock.
+            if let Some(capsule) = self.target(monitor) {
+                return Some(capsule);
+            }
+            tracing::info!(target: "flight", bar = self.bar.is_some(), shown = self.bar.is_some_and(|b| b.shown()), monitor = monitor.0 as usize, "no capsule for the playing window: its dock icon instead");
         }
-        self.icon(window)
+        let found = self.icon(window);
+        if found.is_none() {
+            // Which window has no place, and what the docks hold, for the log.
+            let seen = otb_dock::app_windows::list_app_windows(false).into_iter().find(|w| w.handle == window.0 as usize);
+            let title: String = seen.as_ref().map_or(String::new(), |w| w.title.chars().take(32).collect());
+            let counts: Vec<(usize, usize)> = self.docks.iter().map(|d| d.target_counts()).collect();
+            tracing::info!(
+                target: "flight",
+                hwnd = window.0 as usize,
+                listed = seen.is_some(),
+                exe = %seen.as_ref().map_or("", |w| w.executable.as_str()),
+                app_id = %seen.as_ref().map_or("", |w| w.app_id.as_str()),
+                %title,
+                genie = self.genie,
+                ?counts,
+                "no target: (table, row) per dock"
+            );
+        }
+        found
     }
 }
 

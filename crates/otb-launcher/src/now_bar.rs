@@ -115,6 +115,9 @@ pub struct NowBar {
     /// The last playing track, kept through a pause between two tracks.
     held: Option<(MediaState, Instant)>,
     dock: Option<NowBarDock>,
+    /// The dock's line when it was last shown: where the capsule goes while the dock is away (a window flying in
+    /// brings the dock, and the capsule with it, back).
+    last_dock: Option<NowBarDock>,
     enabled: bool,
     outlined: bool,
     media_width: f32,
@@ -178,6 +181,7 @@ impl NowBar {
             device: String::new(),
             held: None,
             dock: None,
+            last_dock: None,
             enabled: true,
             outlined: true,
             media_width: 220.0,
@@ -223,6 +227,9 @@ impl NowBar {
     /// The dock's line moved or the dock went away (`None`: concealed, a side or top dock, the Dex bar).
     pub fn set_dock(&mut self, dock: Option<NowBarDock>) {
         self.dock = dock;
+        if dock.is_some() {
+            self.last_dock = dock;
+        }
         self.watch();
         if self.shown {
             self.refresh(Instant::now());
@@ -267,12 +274,14 @@ impl NowBar {
     }
 
     /// The capsule on `monitor` in screen pixels while it shows there: where a minimising media window flies to.
+    /// Where a playing window folds to on `monitor`: the capsule's place, also while it is hidden with the dock (from
+    /// the dock's last line; the dock and the capsule come back as the window flies in).
     pub fn flight_target(&self, monitor: HMONITOR) -> Option<RECT> {
-        let dock = self.dock?;
-        if !self.shown || dock.monitor != monitor {
+        let dock = self.dock.or(self.last_dock)?;
+        if dock.monitor != monitor {
             return None;
         }
-        let (capsule, _) = self.boxes()?;
+        let (capsule, _) = Self::boxes_on(dock, self.surface.scale(), self.media_width, self.waiting);
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         // SAFETY: an initialised info block.
         let _ = unsafe { GetMonitorInfoW(dock.monitor, &mut info) };
@@ -350,13 +359,15 @@ impl NowBar {
 
     /// The boxes for the dock's line now.
     fn boxes(&self) -> Option<(Box2, Box2)> {
-        let dock = self.dock?;
+        Some(Self::boxes_on(self.dock?, self.surface.scale(), self.media_width, self.waiting))
+    }
+
+    fn boxes_on(dock: NowBarDock, s: f32, media_width: f32, waiting: usize) -> (Box2, Box2) {
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         // SAFETY: an initialised info block.
         let _ = unsafe { GetMonitorInfoW(dock.monitor, &mut info) };
-        let s = self.surface.scale();
         let m = info.rcMonitor;
-        Some(fit((m.right - m.left) as f32 / s, (dock.start.left - m.left) as f32 / s, (dock.start.top - m.top) as f32 / s, self.media_width, self.waiting))
+        fit((m.right - m.left) as f32 / s, (dock.start.left - m.left) as f32 / s, (dock.start.top - m.top) as f32 / s, media_width, waiting)
     }
 
     /// Shows, moves or hides the bar for the track now (`Refresh`).
