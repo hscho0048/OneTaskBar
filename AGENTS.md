@@ -1,23 +1,28 @@
 # One TaskBar development map
 
-Windows x64, C# 5, .NET Framework 4.8, WPF plus Win32/WinRT. `Build.ps1` compiles every `src/*.cs`; there is no project file or package restore.
+Windows x64, Rust 2024 Cargo workspace (`crates/`), windows-rs 0.62 for Win32/WinRT/Direct2D/DirectComposition. The C++ and C# apps were removed; their last source is the local tag `archive/legacy-cpp-csharp`. Migration status and deliberate differences live in `docs/RUST_MIGRATION_REFACTOR_PLAN.md` §9.
 
 Start with the relevant row in `docs/DEBUGGING.md`. Search exact symbols with `rg -n`; read individual methods instead of dumping compressed legacy files or all probe reports.
 
 | Area | Entry points |
 | --- | --- |
-| Quick settings | `QuickWindow.cs`; `QuickGridSurface.cs` constructs, `QuickGridEditing.cs` edits, `QuickGridState.cs` refreshes, `QuickWidgetTile.cs` renders |
-| Widget layout | `QuickWidgetModel.cs` stores/places; `QuickWidgetBoard.cs` handles gestures and animations |
-| Toggle definitions | `QuickActionCatalog.cs`, `QuickSettingCatalog.cs`, `QuickSettingIcons.cs`, `QuickToggleOrder.cs` |
-| Colors and blur | `PanelMaterial.cs`, `Glass95.cs`, `AppTheme.cs`, `LiveBackdrop.cs` |
-| Dock / fullscreen | `Windows.cs`, `DockGeometry.cs`, `FullscreenVisibility.cs`, `DesktopIntegration.cs` |
-| Output / HUD / media | `AudioOutputView.cs`, `DetailWindow.cs`, `MediaPlayerView.cs`, `MediaPlayerModern.cs`, `NowBar.cs` |
-| Launcher | `StartWindow.cs`, `SearchWindow.cs`, `SearchNavigation.cs`, `LauncherLayout.cs` |
-| Notifications | `NotificationService.cs`, `NotificationStack.cs`, `NotificationSwipe.cs`, `NotificationBanners.cs`, `NotificationAudio.cs`, `BudsConnection.cs` |
-| Preferences / settings | `Preferences.cs`, `SettingsWindow.cs`, `SettingsPages.cs`, `SettingsPersonalization.cs` |
-| Runtime | `Shell.cs`, `RuntimeCadence.cs`, `Startup.cs`, `MemoryChecks.cs` |
+| Owner loop, startup, panels wiring | `otb-app` |
+| Dock, taskbar takeover, tray | `otb-dock` |
+| Panels: start, search, quick settings, calendar, notifications, overview | `otb-launcher` |
+| Desktop widgets, fullscreen tiles, media flight | `otb-desktop`, `otb-widgets` |
+| Dynamic Island | `otb-island` |
+| Settings window, icon editor | `otb-settings` |
+| Colors, curvature (G2 / Pill / Circle) | `otb-theme` |
+| Surfaces, D2D/DComp, frame pacing | `otb-gfx` |
+| Persisted data (settings, pins, widgets) | `otb-storage` |
+| System state, WinRT services | `otb-system`, `otb-winrt` |
+| Shell actions, install-only actions | `otb-shell`, `otb-helper` |
+| Emergency restore guard | `otb-guard`, `otb-guard-bin` |
+| Search index, activity | `otb-search`, `otb-activity` |
+| Strings (ko/en/ja/zh) | `otb-i18n`, `assets/i18n` |
+| Isolated fixtures, captures | `otb-qa` |
 
-Build: `./Build.ps1 -SkipTests`. Run relevant isolated fixtures: `./tools/Test-UI.ps1 -Area Quick` (or `-List`). CI uses the same runner with `-Area All`. Read its `summary.json` first and only the failed probe's JSON. Report directories and fixture settings live under ignored `.qa-data/`.
+Check a crate: `cargo clippy -p <crate> --all-targets -- -D warnings` and `cargo test -p <crate>`. Build: `./Build.ps1 -SkipTests`. Run isolated fixtures: `./tools/Test-UI.ps1 -Area All` (or `-List`). CI uses the same runner with `-Area All`. Read its `summary.json` first and only the failed probe's JSON. Report directories and fixture settings live under ignored `.qa-data/`.
 
 Starting with stable 9.5.0, all former beta features are available alongside UI 8.5/9.0. `ReleaseFeatures.GlassUI` is version-based; the release channel changes labels, not feature availability. Preserve persisted widget/toggle keys, pins, settings and the disabled-by-default options during changes. The Windows notification identity has a separate version floor in `Package.appxmanifest` so a switch from the older 9.5.x beta numbering never requires an identity downgrade or consent reset.
 
