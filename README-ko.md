@@ -6,7 +6,7 @@
 
 **Windows 11 작업표시줄을 독 · 시작 화면 · 빠른 설정 · 알림센터로 바꾸는 앱**
 
-C++ · Win32 · DirectX
+Rust · Win32 · DirectX
 
 [![최신 버전](https://img.shields.io/github/v/release/Bundelldebug/OneTaskBar?label=%EC%B5%9C%EC%8B%A0%20%EB%B2%84%EC%A0%84)](https://github.com/Bundelldebug/OneTaskBar/releases/latest)
 [![다운로드 수](https://img.shields.io/github/downloads/Bundelldebug/OneTaskBar/total?label=%EB%8B%A4%EC%9A%B4%EB%A1%9C%EB%93%9C)](https://github.com/Bundelldebug/OneTaskBar/releases)
@@ -143,12 +143,12 @@ C++ · Win32 · DirectX
 
 **이전 C# 버전에서 넘어오기:** 설정, 고정 앱, 위젯을 이어서 씁니다. 설치 화면의 `이전 C# 버전 삭제` 또는 설정 → 소프트웨어 정보에서 이전 버전을 지울 수 있고, 설정 데이터는 남습니다.
 
-**제거:** 설치 폴더의 `Uninstall.cmd`를 실행합니다. 관리자 권한 창 지원이나 바탕화면 메뉴 항목을 켰다면 먼저 설정에서 끄세요.
+**제거:** 설치 폴더의 `Uninstall.cmd`를 실행합니다. 관리자 권한 창 지원을 켰다면 먼저 설정에서 끄세요.
 
 ## 처음 사용하기
 
 - **설정 열기:** 빠른 설정 위쪽의 집 모양 버튼을 누릅니다.
-- **알림 연결(선택):** 알림센터의 `Windows 알림 연결` 버튼이나 설정 → 패널 선택에서 연결합니다. 관리자 승인이 한 번 필요합니다.
+- **알림 연결(선택):** 알림센터의 `Windows 알림 연결` 버튼이나 설정 → 패널 선택에서 연결합니다. 관리자 권한은 요청하지 않으며, Windows가 요구하면 앱이 알려 줍니다.
 - **Windows 기본 화면 함께 쓰기:** 시작 버튼, Windows 키, 검색, Alt+Tab, 작업 보기, 알림센터는 설정에서 Windows 기본 화면을 고를 수 있습니다.
 
 ## 단축키
@@ -185,13 +185,13 @@ Windows 키, 검색, Alt+Tab, 작업 보기는 설정에 따라 Windows 기본 �
 
 ## 빌드
 
-앱 소스는 [`native/`](native/)에 있습니다. MinGW-w64(WinLibs의 `g++`, `cmake`, `ninja`)가 필요합니다.
+앱은 Rust로 작성되어 있습니다([`crates/`](crates/)). `rust-toolchain.toml`의 Rust 도구 모음(rustup이 설치)과 Windows SDK가 필요합니다.
 
 ```powershell
-./native/Build-Native.ps1
+./Build.ps1
 ```
 
-결과물은 `native/out/OneTaskBarNative.exe`입니다. 루트의 `src/`는 이전 C#(.NET Framework) 버전의 소스입니다.
+결과물은 `dist/OneTaskBarNative.exe`와 가드 `OneTaskBarGuard.exe`입니다. 설치 프로그램과 포터블 ZIP은 `packaging/Build-Package.ps1`로 만듭니다. 이전 C++·C# 버전은 기록(태그 `archive/legacy-cpp-csharp`)에 있습니다.
 
 ## 라이선스
 

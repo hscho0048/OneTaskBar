@@ -1,0 +1,21 @@
+[package]
+name = "otb-guard-bin"
+version.workspace = true
+edition.workspace = true
+build = "../otb-app/build.rs"
+license.workspace = true
+description = "Transactional crash-recovery guard, emergency hotkey, and out-of-process minidump writer"
+
+[[bin]]
+name = "OneTaskBarGuard"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+otb-core = { path = "../otb-core" }
+otb-guard = { path = "../otb-guard" }
+otb-storage = { path = "../otb-storage" }
+tracing.workspace = true
+windows.workspace = true

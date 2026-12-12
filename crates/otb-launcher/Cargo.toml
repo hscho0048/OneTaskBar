@@ -1,0 +1,34 @@
+[package]
+name = "otb-launcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Launcher panels, StartMenu, AppDrawer, Search, QuickPanel, DetailPanel, Notice, NowBar, Overview"
+
+[lints]
+workspace = true
+
+[dependencies]
+otb-core = { path = "../otb-core" }
+otb-i18n = { path = "../otb-i18n" }
+otb-search = { path = "../otb-search" }
+otb-storage = { path = "../otb-storage" }
+otb-winrt = { path = "../otb-winrt" }
+otb-system = { path = "../otb-system" }
+zeroize.workspace = true
+otb-shell = { path = "../otb-shell" }
+otb-activity = { path = "../otb-activity" }
+otb-gfx = { path = "../otb-gfx" }
+otb-theme = { path = "../otb-theme" }
+otb-widgets = { path = "../otb-widgets" }
+otb-dock = { path = "../otb-dock" }
+otb-desktop = { path = "../otb-desktop" }
+parking_lot.workspace = true
+tracing.workspace = true
+windows.workspace = true
+windows-core.workspace = true
+windows-numerics.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

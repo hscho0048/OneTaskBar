@@ -1,0 +1,25 @@
+[package]
+name = "otb-settings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SettingsWindow, 13 declarative page modules, Art preview, IconStudio"
+
+[lints]
+workspace = true
+
+[dependencies]
+otb-core = { path = "../otb-core" }
+otb-i18n = { path = "../otb-i18n" }
+otb-storage = { path = "../otb-storage" }
+otb-system = { path = "../otb-system" }
+otb-shell = { path = "../otb-shell" }
+otb-gfx = { path = "../otb-gfx" }
+otb-theme = { path = "../otb-theme" }
+otb-widgets = { path = "../otb-widgets" }
+otb-launcher = { path = "../otb-launcher" }
+otb-desktop = { path = "../otb-desktop" }
+serde_json.workspace = true
+windows.workspace = true
+windows-core.workspace = true
+tracing.workspace = true

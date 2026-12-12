@@ -1,0 +1,25 @@
+[package]
+name = "otb-island"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Dynamic Island state machine, G2 morph, Mac and Squircle renderers"
+
+[lints]
+workspace = true
+
+[dependencies]
+otb-core = { path = "../otb-core" }
+otb-i18n = { path = "../otb-i18n" }
+otb-guard = { path = "../otb-guard" }
+otb-winrt = { path = "../otb-winrt" }
+otb-system = { path = "../otb-system" }
+otb-activity = { path = "../otb-activity" }
+otb-shell = { path = "../otb-shell" }
+otb-gfx = { path = "../otb-gfx" }
+otb-theme = { path = "../otb-theme" }
+otb-widgets = { path = "../otb-widgets" }
+windows.workspace = true
+windows-core.workspace = true
+windows-numerics.workspace = true
+tracing.workspace = true

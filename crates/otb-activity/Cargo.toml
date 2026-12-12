@@ -1,0 +1,24 @@
+[package]
+name = "otb-activity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Live activities, Windows Clock hive parser, and 7-module LiveSources coordinator"
+
+[lints]
+workspace = true
+
+[dependencies]
+otb-core = { path = "../otb-core" }
+otb-i18n = { path = "../otb-i18n" }
+otb-storage = { path = "../otb-storage" }
+otb-system = { path = "../otb-system" }
+otb-winrt = { path = "../otb-winrt" }
+crossbeam-channel.workspace = true
+parking_lot.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+windows.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

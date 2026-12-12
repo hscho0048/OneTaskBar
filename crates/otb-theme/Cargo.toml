@@ -1,0 +1,17 @@
+[package]
+name = "otb-theme"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "G2 continuous corner engine, RadiusToken, PaintCache, Material, FluidLook, Glyphs, IconShape"
+
+[lints]
+workspace = true
+
+[dependencies]
+otb-core = { path = "../otb-core" }
+otb-gfx = { path = "../otb-gfx" }
+parking_lot.workspace = true
+windows.workspace = true
+windows-core.workspace = true
+windows-numerics.workspace = true

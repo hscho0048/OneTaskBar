@@ -29,3 +29,4 @@ native-notification-action-lease.json
 CLAUDE.local.md
 /native/.build/
 /native/out/
+/target/

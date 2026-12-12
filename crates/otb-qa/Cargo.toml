@@ -1,0 +1,35 @@
+[package]
+name = "otb-qa"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Dedicated integration tests, probes, and screenshot QA runner (excluded from production)"
+
+[[bin]]
+name = "otb-qa"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+otb-core = { path = "../otb-core" }
+otb-i18n = { path = "../otb-i18n" }
+otb-search = { path = "../otb-search" }
+otb-storage = { path = "../otb-storage" }
+otb-guard = { path = "../otb-guard" }
+otb-winrt = { path = "../otb-winrt" }
+otb-system = { path = "../otb-system" }
+otb-shell = { path = "../otb-shell" }
+otb-activity = { path = "../otb-activity" }
+otb-gfx = { path = "../otb-gfx" }
+otb-theme = { path = "../otb-theme" }
+otb-widgets = { path = "../otb-widgets" }
+otb-dock = { path = "../otb-dock" }
+otb-island = { path = "../otb-island" }
+otb-launcher = { path = "../otb-launcher" }
+otb-desktop = { path = "../otb-desktop" }
+otb-settings = { path = "../otb-settings" }
+windows.workspace = true
+windows-numerics.workspace = true
+serde_json.workspace = true

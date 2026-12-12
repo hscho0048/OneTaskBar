@@ -1,0 +1,18 @@
+[package]
+name = "otb-gfx"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "D3D11/D2D1.1/DirectWrite/WIC device, Windows.UI.Composition, shrinkable Surface, SlotMap FrameClock, non-blocking FramePacer"
+
+[lints]
+workspace = true
+
+[dependencies]
+otb-core = { path = "../otb-core" }
+parking_lot.workspace = true
+slotmap.workspace = true
+tracing.workspace = true
+windows.workspace = true
+windows-core.workspace = true
+windows-numerics.workspace = true
