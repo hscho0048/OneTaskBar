@@ -324,7 +324,8 @@ impl PanelContent for Gallery {
         let extent = items.last().map_or(0.0, |(r, ..)| r.bottom - list.top + GAP);
         self.scroll = self.scroll.clamp(0.0, (extent - list.height()).max(0.0));
         let scroll = self.scroll;
-        p.clipped(list, |p| {
+        let most = (extent - list.height()).max(0.0);
+        p.scrolled(list, (scroll > 0.5, scroll < most - 0.5), |p| {
             for (r, choice, category) in items {
                 let key = Rect::from_ltrb(r.left, r.top - scroll, r.right, r.bottom - scroll);
                 if key.bottom < list.top || key.top > list.bottom {

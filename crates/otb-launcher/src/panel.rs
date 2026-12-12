@@ -1123,6 +1123,36 @@ impl Painter<'_, '_> {
         out
     }
 
+    /// A scrolled view (`view`) whose edges fade over 16 DIPs where more lies beyond them (`more`: above, below)
+    /// instead of a hard cut through what scrolled past; otherwise [`Painter::clipped`].
+    pub fn scrolled(&mut self, view: Rect, more: (bool, bool), body: impl FnOnce(&mut Self) -> WinResult<()>) -> WinResult<()> {
+        if !more.0 && !more.1 {
+            return self.clipped(view, body);
+        }
+        const FADE: f32 = 16.0;
+        let h = view.height().max(1.0);
+        let edge = (FADE / h).min(0.5);
+        let (clear, solid) = (Color::new(0.0, 0.0, 0.0, 0.0), Color::new(0.0, 0.0, 0.0, 1.0));
+        let stops = [(0.0, if more.0 { clear } else { solid }), (edge, solid), (1.0 - edge, solid), (1.0, if more.1 { clear } else { solid })];
+        let mask = otb_theme::linear_gradient(&mut self.dc, &stops, (0.0, view.top), (0.0, view.bottom), 1.0)?;
+        let params = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: D2D_RECT_F { left: view.left, top: view.top, right: view.right, bottom: view.bottom },
+            geometricMask: std::mem::ManuallyDrop::new(None),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2::identity(),
+            opacity: 1.0,
+            opacityBrush: std::mem::ManuallyDrop::new(Some(windows::core::Interface::cast(&mask)?)),
+            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+        };
+        // SAFETY: the layer is popped below on the same context.
+        unsafe { self.dc.ctx.PushLayer(&params, None) };
+        drop(std::mem::ManuallyDrop::into_inner(params.opacityBrush));
+        let out = self.clipped(view, body);
+        // SAFETY: pops the layer pushed above.
+        unsafe { self.dc.ctx.PopLayer() };
+        out
+    }
+
     /// [`Painter::clipped`] cut to a G2 rounded `view` of `radius` (a list in a rounded card): rows scrolled past it
     /// follow the card's corners instead of a square edge.
     pub fn clipped_g2(&mut self, view: Rect, radius: f32, body: impl FnOnce(&mut Self) -> WinResult<()>) -> WinResult<()> {

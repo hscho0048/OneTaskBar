@@ -567,7 +567,8 @@ impl PanelContent for Search {
         let selected = self.selected;
         let inactive = Color::from_rgba8(0x18, 0x26, 0x34, 0x47);
         let mark = (wash(p, 0x35), wash(p, 0xA0));
-        p.clipped(Rect::from_ltrb(0.0, top, p.width - LEFT, bottom), |p| {
+        let most = (self.content_height - self.view_height).max(0.0);
+        p.scrolled(Rect::from_ltrb(0.0, top, p.width - LEFT, bottom), (scroll > 0.5, scroll < most - 0.5), |p| {
             for card in cards {
                 p.card(card, CARD_RADIUS)?;
             }

@@ -128,7 +128,8 @@ impl AppList {
         let pixels = (32.0 * p.scale()).round() as u32;
         let first = (self.scroll / ROW) as usize;
         let rows = (self.view / ROW) as usize + 2;
-        p.clipped(list, |p| {
+        let most = (self.shown.len() as f32 * ROW - self.view).max(0.0);
+        p.scrolled(list, (self.scroll > 0.5, self.scroll < most - 0.5), |p| {
             for (i, app) in self.shown.iter().enumerate().skip(first).take(rows) {
                 let top = list.top + i as f32 * ROW - self.scroll;
                 let row = Rect::from_ltrb(list.left, top, list.right, top + ROW);

@@ -337,7 +337,8 @@ impl PanelContent for Drawer {
         self.scroll = self.scroll.clamp(0.0, self.scroll_most);
         let scroll = self.scroll;
         let show_hidden = self.show_hidden;
-        p.clipped(Rect::from_ltrb(0.0, top, p.width, bottom), |p| {
+        let most = self.scroll_most;
+        p.scrolled(Rect::from_ltrb(0.0, top, p.width, bottom), (scroll > 0.5, scroll < most - 0.5), |p| {
             for (i, node) in list.iter().enumerate() {
                 let x = grid_left + (i % columns) as f32 * cell_w;
                 let y = top + (i / columns) as f32 * CELL_HEIGHT - scroll;

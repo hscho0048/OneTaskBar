@@ -795,7 +795,8 @@ impl PanelContent for Detail {
         let scroll = self.scroll;
         let mut volume_rect = Rect::from_ltrb(0.0, 0.0, 0.0, 0.0);
         let this = &*self;
-        p.clipped(Rect::from_ltrb(0.0, list_top, p.width, list_bottom), |p| {
+        let most = (self.list_height - self.view_height).max(0.0);
+        p.scrolled(Rect::from_ltrb(0.0, list_top, p.width, list_bottom), (scroll > 0.5, scroll < most - 0.5), |p| {
             let mut y = list_top - scroll;
             for (row, h, before, after) in rows {
                 y += before;

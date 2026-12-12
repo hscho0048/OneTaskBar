@@ -573,7 +573,8 @@ impl Quick {
         let dragged = self.drag.as_ref().filter(|d| !d.member).map(|d| d.key.clone());
         let mut order: Vec<usize> = (0..shown.len()).collect();
         order.sort_by_key(|&i| Some(&shown[i].key) == dragged.as_ref());
-        p.clipped(self.view, |p| {
+        let most = (self.board_height - self.view.height()).max(0.0);
+        p.scrolled(self.view, (scroll > 0.5, scroll < most - 0.5), |p| {
             for i in order {
                 let slot = &shown[i];
                 let w = if slot.columns == 1 { (step - GAP).min(row_step - GAP) } else { slot.columns as f32 * step - GAP };

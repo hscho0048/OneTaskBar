@@ -482,7 +482,8 @@ impl Notices {
         self.list_height = total;
         self.scroll = self.scroll.clamp(0.0, (total - self.view.height()).max(0.0));
         let scroll = self.scroll;
-        p.clipped(self.view, |p| {
+        let most = (total - self.view.height()).max(0.0);
+        p.scrolled(self.view, (scroll > 0.5, scroll < most - 0.5), |p| {
             if playing {
                 let media = self.media.clone();
                 let device = self.device.clone();

@@ -275,7 +275,8 @@ impl Settings {
         let ctx = Rc::clone(&self.ctx);
         let sections: Vec<(String, &'static str, String)> = self.sections.iter().map(|s| (s.name.clone(), s.icon, s.summary.clone())).collect();
         let query_empty = self.query.trim().is_empty();
-        p.clipped(view_rect, |p| {
+        let list_most = (self.list_extent - (LIST_BOTTOM - BODY)).max(0.0);
+        p.scrolled(view_rect, (list_scroll > 0.5, list_scroll < list_most - 0.5), |p| {
             let mut y = BODY - list_scroll;
             p.label(&otb_i18n::t("UI 버전"), 13.0, 400, TextAlign::Leading, Rect::from_ltrb(43.0, y, right, y + 19.0), pal.muted)?;
             y += 26.0;
@@ -384,7 +385,8 @@ impl Settings {
         let state = Rc::clone(&self.view);
         let arrival = self.arrival();
         let spots = &mut self.spots;
-        p.clipped(view, |p| {
+        let (scroll, most) = (self.page_scroll, (self.page_extent - (BODY_BOTTOM - BODY)).max(0.0));
+        p.scrolled(view, (scroll > 0.5, scroll < most - 0.5), |p| {
             let k = arrival.map_or(1.0, |t| arrived(t, 0));
             p.moved(0.0, 12.0 * (1.0 - k), k, |p| p.label(&name, 28.0, 700, TextAlign::Leading, Rect::from_ltrb(PAGE_LEFT + 8.0, y, right, y + 36.0), pal.text))?;
             let mut painter = BlockPainter { p, palette: pal, state, spots, draw: true, editor: Some(&editor), arrival };
