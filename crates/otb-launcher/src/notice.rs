@@ -8,8 +8,11 @@
 //! nothing else does. Access is never asked for unless "Windows 알림 연결" is pressed. Previews show a sample list
 //! ([`Notices::probe_sample`]) that removes only from itself.
 //!
-//! ponytail: the senders' logos and pictures, the media card at the top, the right-click "삭제" menu, the cards'
-//! unfold motion and the unseen count for the dock clock's badge come in the next slices.
+//! A capsule shows its sender's logo (the installed app's icon); a right click offers "삭제" for one notification
+//! and "이 앱의 알림 모두 지우기" for a folded group — the user's own act, as a swipe.
+//!
+//! ponytail: the pictures a notification brings and the logo on unfolded cards, the cards' unfold motion and the
+//! unseen count for the dock clock's badge are not drawn yet.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -168,6 +171,9 @@ pub struct Notices {
     device: String,
     card: crate::media_card::MediaCard,
     wave_due: Option<Instant>,
+    /// The senders' logos, and the right-click menu (its items, where, for which card).
+    icons: otb_dock::paint::DockIcons,
+    menu: Option<(Vec<otb_widgets::glass_menu::GlassMenuItem>, windows::Win32::Foundation::POINT, i32)>,
 }
 
 impl Notices {
@@ -196,7 +202,18 @@ impl Notices {
             device: String::new(),
             card: crate::media_card::MediaCard::new(MEDIA_IDS),
             wave_due: None,
+            icons: otb_dock::paint::DockIcons::with_capacity(16),
+            menu: None,
         }
+    }
+
+    /// The sender's logo (`NoticePanel::Logo`: the installed app's icon), 42 DIPs.
+    fn logo(&mut self, p: &Painter<'_, '_>, item: &NotificationItem) -> Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap> {
+        if item.app_id.is_empty() || self.probe {
+            return None;
+        }
+        let source = format!("shell:AppsFolder\\{}", item.app_id);
+        self.icons.bitmap_for(&p.dc, &item.app_id, move || source, (42.0 * p.scale()).round() as u32)
     }
 
     pub fn take_requests(&mut self) -> Vec<NoticeRequest> {
@@ -372,7 +389,10 @@ impl Notices {
             return Ok(4.0 + height + 7.0);
         }
         let right_column = if grouped { 28.0 } else { 12.0 };
-        let (text_left, text_right) = (left + 16.0, right - if grouped { 17.0 } else { 39.0 } - right_column);
+        let logo = if draw { self.logo(p, &item) } else { None };
+        // The column is kept while the icon is still being read, so the text does not move when it comes.
+        let icon_column = if item.app_id.is_empty() || self.probe { 0.0 } else { 53.0 };
+        let (text_left, text_right) = (left + 16.0 + icon_column, right - if grouped { 17.0 } else { 39.0 } - right_column);
         let time = time_of(item.created_ticks);
         let time_w = p.text_width(&time, 10.0, 400) + 1.0;
         let title_h = 19.0;
@@ -389,6 +409,10 @@ impl Notices {
         self.swiped(p, id, card, |p| {
             p.press(id, card, |p| {
                 self.paint_card(p, card, 64.0f32.min(height / 2.0), face)?;
+                if let Some(logo) = &logo {
+                    let mid = (card.top + card.bottom) / 2.0;
+                    p.bitmap(logo, Rect::from_ltrb(left + 16.0, mid - 21.0, left + 58.0, mid + 21.0));
+                }
                 let y = (card.top + card.bottom) / 2.0 - content / 2.0;
                 p.label(&time, 10.0, 400, TextAlign::Trailing, Rect::from_ltrb(text_right - time_w, y + 1.0, text_right, y + 1.0 + title_h), soft)?;
                 p.label(&item.title, 14.0, 600, TextAlign::Leading, Rect::from_ltrb(text_left, y, text_right - time_w - 8.0, y + title_h), ink)?;
@@ -512,6 +536,32 @@ impl Notices {
 impl PanelContent for Notices {
     fn bind(&mut self, window: HWND) {
         self.window = window.0 as isize;
+        self.icons.set_wake(window);
+    }
+
+    /// A right click (`NoticePanel::Menu`): one notification can be deleted; a folded group offers its app's all.
+    fn context(&mut self, id: i32) {
+        let targets = self.targets(id);
+        if targets.is_empty() {
+            return;
+        }
+        let label = if id < ITEMS && targets.len() > 1 { "이 앱의 알림 모두 지우기" } else { "삭제" };
+        let mut at = windows::Win32::Foundation::POINT::default();
+        // SAFETY: a plain pointer read.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut at) };
+        self.menu = Some((vec![otb_widgets::glass_menu::GlassMenuItem::action(1, otb_i18n::t(label))], at, id));
+    }
+
+    fn take_menu(&mut self) -> Option<(Vec<otb_widgets::glass_menu::GlassMenuItem>, windows::Win32::Foundation::POINT)> {
+        self.menu.as_ref().map(|(items, at, _)| (items.clone(), *at))
+    }
+
+    fn menu_chosen(&mut self, choice: i32) {
+        let Some((_, _, id)) = self.menu.take() else { return };
+        if choice == 1 {
+            let targets = self.targets(id);
+            self.remove(&targets);
+        }
     }
 
     fn load(&mut self) {
@@ -543,10 +593,12 @@ impl PanelContent for Notices {
 
     fn released(&mut self) {
         self.card.release();
+        self.icons = otb_dock::paint::DockIcons::with_capacity(16);
+        self.icons.set_wake(HWND(self.window as *mut _));
     }
 
     fn poll(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.icons.take_arrived();
         if let Some(s) = self.feed.as_ref().and_then(|s| s.receiver().try_iter().last())
             && !self.probe
         {
