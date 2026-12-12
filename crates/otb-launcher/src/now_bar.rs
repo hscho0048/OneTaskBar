@@ -261,6 +261,11 @@ impl NowBar {
         if self.media.active { &self.media.app_id } else { "" }
     }
 
+    /// The playing track's title, empty when nothing plays or the player gave none.
+    pub fn playing_title(&self) -> &str {
+        if self.media.active { &self.media.title } else { "" }
+    }
+
     /// The capsule on `monitor` in screen pixels while it shows there: where a minimising media window flies to.
     pub fn flight_target(&self, monitor: HMONITOR) -> Option<RECT> {
         let dock = self.dock?;

@@ -339,13 +339,42 @@ impl FlightFeed<'_> {
         self.docks.iter().find_map(|d| d.minimise_target(window).map(|r| (r, d.hwnd(otb_dock::surfaces::Piece::Apps))))
     }
 
+    /// The playing app's window. Windows does not say which of an app's windows plays, so with several (a browser's)
+    /// only the one whose title carries the track's title counts; the others fold into their dock icon.
     fn media_window(&self, window: windows::Win32::Foundation::HWND) -> bool {
-        let Some(app) = self.bar.map(|b| b.playing_app().to_lowercase()).filter(|a| !a.is_empty()) else { return false };
-        otb_dock::app_windows::list_app_windows(false).iter().any(|w| {
-            let exe = std::path::Path::new(&w.executable).file_name().map(|f| f.to_string_lossy().to_lowercase()).unwrap_or_default();
-            w.handle == window.0 as usize && (w.app_id.to_lowercase() == app || exe == app)
-        })
+        let Some(bar) = self.bar else { return false };
+        let app = bar.playing_app().to_lowercase();
+        if app.is_empty() {
+            return false;
+        }
+        let windows = otb_dock::app_windows::list_app_windows(false);
+        let mine: Vec<usize> = windows
+            .iter()
+            .filter(|w| {
+                let exe = std::path::Path::new(&w.executable).file_name().map(|f| f.to_string_lossy().to_lowercase()).unwrap_or_default();
+                w.app_id.to_lowercase() == app || exe == app
+            })
+            .map(|w| w.handle)
+            .collect();
+        if !mine.contains(&(window.0 as usize)) {
+            return false;
+        }
+        mine.len() == 1 || title_carries(&window_title(window), bar.playing_title())
     }
+}
+
+/// A window's title (`GetWindowTextW`), empty when it has none.
+fn window_title(window: windows::Win32::Foundation::HWND) -> String {
+    let mut buffer = [0u16; 512];
+    // SAFETY: fills a local buffer with at most its length.
+    let length = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(window, &mut buffer) };
+    String::from_utf16_lossy(&buffer[..length.max(0) as usize])
+}
+
+/// True when `title` contains the track's title (case ignored); never for an empty track title.
+fn title_carries(title: &str, track: &str) -> bool {
+    let track = track.trim();
+    !track.is_empty() && title.to_lowercase().contains(&track.to_lowercase())
 }
 
 impl otb_desktop::flight::FlightHooks for FlightFeed<'_> {
@@ -1921,5 +1950,17 @@ fn save_reorder(store: &DataStore, change: &otb_dock::drag::DockReorder) {
     match store.set_dock_order(&change.before, &change.order) {
         Ok(changed) => tracing::info!(changed, "dock order saved"),
         Err(error) => tracing::warn!(%error, "dock order not saved"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::title_carries;
+
+    #[test]
+    fn only_the_window_titled_with_the_track_is_the_playing_one() {
+        assert!(title_carries("Lofi Beats - YouTube - Chrome", "lofi beats"));
+        assert!(!title_carries("Inbox - Gmail - Chrome", "Lofi Beats"));
+        assert!(!title_carries("Anything", "  "), "no track title, no match");
     }
 }
