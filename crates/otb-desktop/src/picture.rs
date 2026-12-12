@@ -43,6 +43,8 @@ pub struct Look<'a> {
     pub dark_theme: bool,
     /// The widget's blur cache (`Canvas::blurred`).
     pub backdrop: Option<&'a windows::Win32::Graphics::Direct2D::ID2D1Bitmap>,
+    /// Part of a selection: a blue wash and ring over the card.
+    pub selected: bool,
 }
 
 /// Draws `tile` on its card into `canvas` (`w` x `h` DIPs at `scale`); returns where the tile lies (x, y, scale) and
@@ -89,11 +91,29 @@ pub fn paint(kit: &mut Kit, canvas: &mut Canvas, tile: &mut WidgetTile, look: Lo
             let mut p = TilePainter { dc: &mut *dc, write: &*write, formats: &mut *formats, glyphs: &mut *glyphs, spots: &mut spots };
             p.placed(tx, ty, inside, |p| tile.draw(p, &scheme, now))
         });
+        let drawn = drawn.and_then(|()| if look.selected { selection(dc, w, h, radius) } else { Ok(()) });
         // SAFETY: pops the layer pushed above.
         unsafe { dc.ctx.PopLayer() };
         drawn
     })?;
     Ok(((tx, ty, inside), spots))
+}
+
+/// The selection over a card (`WidgetPresent.cpp`): a blue wash, a 3 px blue ring and a thin white one inside it.
+fn selection(dc: &mut otb_theme::DrawCtx<'_>, w: f32, h: f32, radius: f32) -> WinResult<()> {
+    use otb_theme::{CornerShape, build_contour, to_d2d_color};
+    let shape = |inset: f32| build_contour(Rect::from_ltrb(inset, inset, w - inset, h - inset), CornerShape::g2((radius - inset).max(0.0))).to_d2d_geometry(dc.factory);
+    let colour = |a: u8, r: u8, g: u8, b: u8| to_d2d_color(otb_core::Color::new(f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0, f32::from(a) / 255.0));
+    // SAFETY: drawing on the canvas's context inside its BeginDraw.
+    unsafe {
+        let brush = dc.ctx.CreateSolidColorBrush(&colour(46, 92, 160, 255), None)?;
+        dc.ctx.FillGeometry(&shape(0.0)?, &brush, None);
+        brush.SetColor(&colour(255, 74, 144, 255));
+        dc.ctx.DrawGeometry(&shape(1.5)?, &brush, 3.0, None);
+        brush.SetColor(&colour(230, 255, 255, 255));
+        dc.ctx.DrawGeometry(&shape(3.5)?, &brush, 1.0, None);
+    }
+    Ok(())
 }
 
 /// Saves premultiplied BGRA pixels as a PNG (checks and pictures).

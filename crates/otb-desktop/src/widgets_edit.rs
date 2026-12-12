@@ -34,7 +34,7 @@ fn span_label(span: &str) -> String {
 }
 
 /// Edits the rows of desktop-widgets.json under the store's locks; false when nothing could be written.
-fn edit_rows(change: impl FnOnce(&mut Vec<Value>)) -> bool {
+pub(crate) fn edit_rows(change: impl FnOnce(&mut Vec<Value>)) -> bool {
     let edited = otb_storage::DataStore::from_env().edit_json_value(
         FILE,
         || Value::Array(Vec::new()),
@@ -108,6 +108,14 @@ impl DesktopWidgets {
                 return;
             }
             self.widgets[index].grabbed = Some((grabbed, start, true));
+            if self.widgets[index].selected {
+                self.mark_group();
+            }
+        }
+        // A selected group moves as one.
+        if self.widgets[index].selected && self.selection().len() > 1 {
+            self.drag_group(index, POINT { x: start.x + dx, y: start.y + dy }, pointer);
+            return;
         }
         let screens: Vec<_> = self.screens.iter().map(|s| s.screen.clone()).collect();
         let target = crate::screens::at(&screens, pointer);
@@ -130,6 +138,10 @@ impl DesktopWidgets {
 
     /// A drop: a widget left over another moves to the nearest free place; then its place (and monitor) is saved.
     pub(crate) fn drop_widget(&mut self, index: usize) {
+        if self.widgets[index].selected && self.selection().len() > 1 {
+            self.drop_group();
+            return;
+        }
         let at = self.widgets[index].area();
         let blocked = self.others(index);
         if blocked.iter().any(|o| at.touches(o)) {
@@ -250,7 +262,7 @@ impl DesktopWidgets {
     }
 
     /// Sets (or, when empty, removes) one field of a row.
-    fn set_field(&mut self, id: &str, field: &str, value: &str) {
+    pub(crate) fn set_field(&mut self, id: &str, field: &str, value: &str) {
         self.rebuild_pending |= edit_rows(|rows| {
             for row in rows.iter_mut().filter(|r| row_id(r) == id) {
                 if let Some(map) = row.as_object_mut() {
@@ -318,6 +330,10 @@ impl DesktopWidgets {
     /// The owner ran the menu: `choice` (0 for none) for the widget it was opened on.
     pub fn menu_chosen(&mut self, choice: i32) {
         let Some((_, at, id)) = self.menu.take() else { return };
+        if id == crate::selection::GROUP {
+            self.group_chosen(choice);
+            return;
+        }
         let Some(index) = self.widgets.iter().position(|w| w.row.id == id) else { return };
         match choice {
             ARRANGE => {

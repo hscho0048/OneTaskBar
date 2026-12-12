@@ -47,6 +47,8 @@ pub fn run(args: &[String]) -> i32 {
             bare: false,
             dark_theme: false,
             backdrop: back.as_ref(),
+            // The clock shows the selection ring as well.
+            selected: kind.key == "clock-digital",
         };
         // SAFETY: plain clock read.
         let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };

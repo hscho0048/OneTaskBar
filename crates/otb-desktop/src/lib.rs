@@ -12,6 +12,7 @@ pub mod layout;
 pub mod picture;
 pub mod scheme;
 pub mod screens;
+mod selection;
 pub mod tile_paint;
 pub mod tiles;
 pub mod tiles_action;

@@ -8,7 +8,11 @@
 //!
 //! Moving, sizes, colours, adding, tidying and removing live in `widgets_edit.rs`.
 //!
-//! ponytail: no arrival / press motion, group selection or gallery yet.
+//! Group selection (Ctrl+click, a drag across the empty desktop) lives in `selection.rs`. A widget not shown before
+//! fades in, one after another, with the Fluid look and animations on (C++ grew it out of a ring: the window here is a
+//! layered one, so its whole-window opacity is the cheap motion, with no redraw per frame).
+//!
+//! ponytail: no press spring (C++ scaled a pressed widget to 0.95).
 
 use std::cell::RefCell;
 use std::sync::mpsc;
@@ -40,6 +44,10 @@ const TIMER: usize = 1;
 const RECHECK: usize = 2;
 /// A worker's result is in (the photo, the icons, the weather).
 const ARRIVED: u32 = WM_APP + 41;
+/// A widget arriving: its opacity steps.
+const FADE: usize = 3;
+const ARRIVAL_SECONDS: f32 = 0.62;
+const ARRIVAL_STAGGER: f32 = 0.07;
 
 /// What happened to a widget window, queued by its window procedure.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -52,6 +60,7 @@ enum Event {
     Menu,
     Wheel(i32),
     Arrived,
+    Fade,
 }
 
 thread_local! {
@@ -80,6 +89,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             WM_TIMER if w.0 == TIMER => {
                 let _ = KillTimer(Some(window), TIMER);
                 queue(window, Event::Timer);
+                LRESULT(0)
+            }
+            WM_TIMER if w.0 == FADE => {
+                queue(window, Event::Fade);
                 LRESULT(0)
             }
             WM_TIMER if w.0 == RECHECK => {
@@ -166,6 +179,11 @@ pub(crate) struct Widget {
     painted: u32,
     /// Covered: no timer until the cover is gone.
     asleep: bool,
+    /// Part of the selection, and where it stood when a group grab began.
+    pub(crate) selected: bool,
+    pub(crate) group_start: POINT,
+    /// Arriving: when its fade begins.
+    arrives: Option<Instant>,
 }
 
 impl Widget {
@@ -323,6 +341,17 @@ fn covered(widget: HWND) -> bool {
     }
 }
 
+/// A widget's opacity while it arrives (eased), 1 once it has.
+fn arrival(begins: Option<Instant>) -> f32 {
+    let Some(begins) = begins else { return 1.0 };
+    let now = Instant::now();
+    if now < begins {
+        return 0.0;
+    }
+    let t = (now.duration_since(begins).as_secs_f32() / ARRIVAL_SECONDS).min(1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
 /// The PC's battery as the gauges show it (none without one).
 pub fn pc_level() -> Option<crate::tiles_clock::Level> {
     let mut power = windows::Win32::System::Power::SYSTEM_POWER_STATUS::default();
@@ -407,6 +436,15 @@ pub struct DesktopWidgets {
     /// Timer wake-ups handled (checks), and a check's stand-in for a covering window.
     wakes: u32,
     assume_covered: Option<bool>,
+    /// The selected ids (kept over a rebuild), the raw-input watcher on the real desktop, the marquee's start and
+    /// whether it moved.
+    pub(crate) chosen: std::collections::HashSet<String>,
+    pub(crate) watcher: Option<crate::selection::Watcher>,
+    pub(crate) marquee: Option<(POINT, bool)>,
+    /// The ids shown so far, and whether a new one arrives with the fade; the arrivals of this build so far.
+    seen: std::collections::HashSet<String>,
+    arrive: bool,
+    arriving: u32,
 }
 
 impl Drop for DesktopWidgets {
@@ -501,9 +539,19 @@ impl DesktopWidgets {
             signature: Self::signature(),
             wakes: 0,
             assume_covered: None,
+            chosen: Default::default(),
+            watcher: None,
+            marquee: None,
+            seen: Default::default(),
+            arrive: style.fluid && settings.animations && !settings.light_effects,
+            arriving: 0,
         };
         for row in crate::layout::rows(&file) {
             host.add(row);
+        }
+        // Only on the real desktop: checks give the widgets a window of their own.
+        if crate::host::desktop_view() == Some(view) {
+            host.watcher = crate::selection::Watcher::start();
         }
         tracing::info!(target: "widgets", "shown {}", host.widgets.len());
         Some(host)
@@ -513,6 +561,7 @@ impl DesktopWidgets {
     pub(crate) fn rebuild(&mut self) {
         self.unhook();
         self.widgets.clear();
+        self.arriving = 0;
         let file = otb_storage::DataStore::from_env().load_value(crate::layout::FILE).ok().flatten().unwrap_or_default();
         for row in crate::layout::rows(&file) {
             self.add(row);
@@ -574,6 +623,12 @@ impl DesktopWidgets {
             }
         };
         let index = self.widgets.len();
+        let selected = self.chosen.contains(&row.id);
+        let arrives = (self.seen.insert(row.id.clone()) && self.arrive).then(|| {
+            let delay = ARRIVAL_STAGGER * self.arriving as f32;
+            self.arriving += 1;
+            Instant::now() + std::time::Duration::from_secs_f32(delay)
+        });
         self.widgets.push(Widget {
             row,
             window,
@@ -598,9 +653,16 @@ impl DesktopWidgets {
             opened: None,
             painted: 0,
             asleep: false,
+            selected,
+            group_start: POINT::default(),
+            arrives,
         });
         self.ask(index);
         self.paint(index);
+        if arrives.is_some() {
+            // SAFETY: a timer on this widget's own window.
+            unsafe { SetTimer(Some(window), FADE, 16, None) };
+        }
     }
 
     /// Asks the worker for what the widget shows from disk or the shell (the dock's icons, a photo).
@@ -684,7 +746,7 @@ impl DesktopWidgets {
             kit,
             canvas,
             &mut widget.tile,
-            Look { card: *look, tint: screen.scheme, colours, bare: widget.row.bare, dark_theme: *dark_card, backdrop: widget.blurred.as_ref() },
+            Look { card: *look, tint: screen.scheme, colours, bare: widget.row.bare, dark_theme: *dark_card, backdrop: widget.blurred.as_ref(), selected: widget.selected },
             scale,
             &now,
         );
@@ -692,7 +754,7 @@ impl DesktopWidgets {
             Ok((place, spots)) => {
                 widget.place = place;
                 widget.spots = spots;
-                if let Err(e) = canvas.present(widget.window, widget.at, 1.0) {
+                if let Err(e) = canvas.present(widget.window, widget.at, arrival(widget.arrives)) {
                     tracing::debug!(target: "widgets", "present: {e}");
                 }
                 widget.tile.next_change(&now)
@@ -753,6 +815,7 @@ impl DesktopWidgets {
     /// Handles what the widgets' windows queued, and what the worker finished. Call after dispatching messages.
     pub fn pump(&mut self) {
         self.wake_uncovered();
+        self.watch();
         let events = EVENTS.with(|e| std::mem::take(&mut *e.borrow_mut()));
         self.handle(events);
         if std::mem::take(&mut self.rebuild_pending) {
@@ -802,6 +865,7 @@ impl DesktopWidgets {
                         self.click(index, at);
                     }
                 }
+                Event::Menu if self.widgets[index].selected && self.selection().len() > 1 => self.group_menu(),
                 Event::Menu => self.open_menu(index),
                 Event::Wheel(steps) => {
                     if crate::tiles_action::scroll(&mut self.widgets[index].tile, steps) {
@@ -811,6 +875,18 @@ impl DesktopWidgets {
                 Event::Arrived => {
                     self.take_done();
                     self.paint(index);
+                }
+                Event::Fade => {
+                    let widget = &mut self.widgets[index];
+                    let shown = arrival(widget.arrives);
+                    if shown >= 1.0 {
+                        widget.arrives = None;
+                        // SAFETY: the widget's own window.
+                        let _ = unsafe { KillTimer(Some(window), FADE) };
+                    }
+                    if let Some(canvas) = &widget.canvas {
+                        let _ = canvas.present(widget.window, widget.at, shown);
+                    }
                 }
             }
         }
@@ -939,6 +1015,16 @@ impl DesktopWidgets {
 
     /// A click: a tile's own key does its job; anywhere else opens the widget's app (once per double click).
     fn click(&mut self, index: usize, at: POINT) {
+        // Ctrl adds to the selection or takes from it; a click while widgets are selected only lets them go.
+        if crate::selection::ctrl_down() {
+            let on = !self.widgets[index].selected;
+            self.select(index, on);
+            return;
+        }
+        if !self.chosen.is_empty() || self.widgets.iter().any(|w| w.selected) {
+            self.clear_selection();
+            return;
+        }
         let widget = &self.widgets[index];
         let scale = self.screens[widget.screen].screen.scale;
         let (tx, ty, k) = widget.place;
