@@ -400,7 +400,11 @@ impl otb_desktop::flight::FlightHooks for FlightFeed<'_> {
 
     fn target_for(&self, window: windows::Win32::Foundation::HWND, monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> Option<(windows::Win32::Foundation::RECT, windows::Win32::Foundation::HWND)> {
         if self.playing(window) {
-            return self.target(monitor);
+            // The capsule (also while hidden with the dock), else the app's icon on a dock.
+            if let Some(capsule) = self.target(monitor) {
+                return Some(capsule);
+            }
+            tracing::info!(target: "flight", bar = self.bar.is_some(), shown = self.bar.is_some_and(|b| b.shown()), monitor = monitor.0 as usize, "no capsule for the playing window: its dock icon instead");
         }
         let found = self.icon(window);
         if found.is_none() {
